@@ -469,7 +469,7 @@ pub trait Firewall {
 - 릴리스 프로필: `lto = "thin"`, `codegen-units = 1`, `strip = true`. `panic`은 기본값(`unwind`)이라 세션 하나의 패닉이 전체를 죽이지 않는다.
 - 빌드 순서: `npm ci && npm run build` (web/) → `cargo build --release`. `web/dist`가 없으면 `daemun-web`의 `build.rs`가 안내 메시지와 함께 실패한다.
 - 배포 형태: zip(포터블: `daemun.exe`, `daemun-agent.exe`, LICENSE, THIRDPARTY.md)과 해시 파일. MSI는 없다.
-- CI: GitHub Actions `ci.yml` 하나(`windows-latest`). 모든 push·PR에 `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo deny check`, `svelte-check`, npm 라이선스 검사. `v*` 태그면 패키징한 뒤 GitHub 릴리스 **초안**을 만든다.
+- CI: GitHub Actions `ci.yml` 하나(`windows-latest`). 문서만 바뀐 경우(`*.md`, `docs/`, `design/`, `LICENSE`)를 뺀 모든 push·PR에 `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo deny check`, `svelte-check`, npm 라이선스 검사. `v*` 태그면 패키징한 뒤 GitHub 릴리스 **초안**을 만든다.
 - 통합 테스트: 테스트에서 서버를 임의 포트로 띄우고 russh 클라이언트 + russh-sftp 클라이언트로 업로드/다운로드/경로 탈출 시도(`..`, `\`, `:`, `CON`, 정션)를 검증.
 
 **라이선스 검사와 고지**
