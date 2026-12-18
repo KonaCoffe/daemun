@@ -17,12 +17,73 @@ pub fn restrict_data_dir(_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Makes the data folder safe to keep secrets in, in every mode and before anything is
+/// written to it: creates it, locks it as `restrict_data_dir` does, and refuses it when
+/// someone other than an administrator placed something there first. Unelevated, the
+/// account running Daemun keeps access too, or it could not read its own folder.
+/// Cheap once locked: only the folder's owner and access list are read.
+#[cfg(windows)]
+pub fn secure_data_dir(path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    std::fs::create_dir_all(path)
+        .with_context(|| format!("cannot create the data folder {}", path.display()))?;
+    let me = if is_elevated()? {
+        None
+    } else {
+        Some(win::current_user_sid()?)
+    };
+    let dacl = match &me {
+        None => DATA_DIR_DACL.to_string(),
+        Some(sid) => format!("{DATA_DIR_DACL}(A;OICI;FA;;;{sid})"),
+    };
+    let (owner, current) = win::owner_and_dacl(path).with_context(|| match me {
+        None => format!("cannot read the permissions of {}", path.display()),
+        Some(_) => format!(
+            "the data folder {} is open to administrators only; use an elevated \
+             (Administrator) terminal",
+            path.display()
+        ),
+    })?;
+    let trusted = |sid: &str| win::is_admin_sid(sid) || me.as_deref() == Some(sid);
+    // The system adds AI (auto-inherited) when it stores a protected list.
+    if trusted(&owner) && current.replacen("D:PAI(", "D:P(", 1) == dacl {
+        return Ok(());
+    }
+    if me.is_some() && !trusted(&owner) {
+        // Its owner could undo the lock whenever it liked; only an administrator can take it.
+        anyhow::bail!(
+            "the data folder {} belongs to {owner}, not this account; use an elevated \
+             (Administrator) terminal",
+            path.display()
+        );
+    }
+    let owner = if me.is_none() { "O:BA" } else { "" };
+    win::set_security(path, &format!("{owner}{dacl}"))?;
+    // Locked now, so nothing new can appear. A non-admin may have placed accounts or a host
+    // key before; Daemun must not trust them.
+    if let Some((found, owner)) = win::foreign_owned_but(path, me.as_deref())? {
+        anyhow::bail!(
+            "{} is owned by {owner}, not an administrator, so Daemun will not trust it. \
+             Remove it, or make Administrators its owner \
+             (icacls \"{}\" /setowner *S-1-5-32-544 /T) from an elevated terminal",
+            found.display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn secure_data_dir(_path: &Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
 /// Protected; SYSTEM and Administrators full control, inherited by files and folders.
 #[cfg(windows)]
 const DATA_DIR_DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 #[cfg(windows)]
-pub use win::{changeable_by_others, foreign_owned, is_elevated};
+pub use win::{changeable_by_others, foreign_owned, is_elevated, process_is_trusted};
 
 #[cfg(windows)]
 mod win {
@@ -32,16 +93,20 @@ mod win {
     use anyhow::{Context, bail};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
     use windows::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
     };
     use windows::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorDacl,
         GetSecurityDescriptorOwner, GetTokenInformation, OBJECT_SECURITY_INFORMATION,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+        PSID, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+        TokenElevation, TokenGroups, TokenUser,
     };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::core::{BOOL, PCWSTR, PWSTR};
 
     fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -112,9 +177,16 @@ mod win {
     /// The owner and DACL of `path` as SDDL.
     #[cfg(test)]
     pub fn read_sddl(path: &Path) -> anyhow::Result<String> {
-        let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        sddl(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
+    }
+
+    /// The owner SID and the DACL (as SDDL, `D:...`) of `path`.
+    pub fn owner_and_dacl(path: &Path) -> anyhow::Result<(String, String)> {
+        Ok((owner_sid(path)?, sddl(path, DACL_SECURITY_INFORMATION)?))
+    }
+
+    fn sddl(path: &Path, info: OBJECT_SECURITY_INFORMATION) -> anyhow::Result<String> {
         let sd = named_security(path, info, None, None)?;
-        use windows::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
         let mut s = PWSTR::null();
         unsafe {
             ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -184,14 +256,89 @@ mod win {
         Ok(take_pwstr(s))
     }
 
+    /// Closes a handle on drop.
+    struct Owned(HANDLE);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// One class of token information, in a buffer aligned for the structs it holds.
+    fn token_info(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> anyhow::Result<Vec<u64>> {
+        let mut len = 0;
+        // Fails with ERROR_INSUFFICIENT_BUFFER, telling the size.
+        let _ = unsafe { GetTokenInformation(token, class, None, 0, &mut len) };
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        unsafe {
+            GetTokenInformation(
+                token,
+                class,
+                Some(buf.as_mut_ptr().cast()),
+                (buf.len() * 8) as u32,
+                &mut len,
+            )
+        }
+        .context("read a process token")?;
+        Ok(buf)
+    }
+
+    fn token_user(token: HANDLE) -> anyhow::Result<String> {
+        let buf = token_info(token, TokenUser)?;
+        let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+        sid_string(user.User.Sid)
+    }
+
+    /// The SID of the account this process runs as.
+    pub fn current_user_sid() -> anyhow::Result<String> {
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }?;
+        let token = Owned(token);
+        token_user(token.0)
+    }
+
+    /// Whether process `pid` runs as SYSTEM, with Administrators enabled in its token
+    /// (elevated), or as the same account as this process: someone the CLI may hand
+    /// passwords to. Anyone else serving Daemun's pipe is squatting on it.
+    pub fn process_is_trusted(pid: u32) -> anyhow::Result<bool> {
+        const SE_GROUP_ENABLED: u32 = 0x4;
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .with_context(|| format!("open process {pid}"))?;
+        let process = Owned(process);
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }
+            .with_context(|| format!("open the token of process {pid}"))?;
+        let token = Owned(token);
+        let user = token_user(token.0)?;
+        if user == ADMIN_SIDS[0] || user == current_user_sid()? {
+            return Ok(true);
+        }
+        let buf = token_info(token.0, TokenGroups)?;
+        let groups = unsafe { &*buf.as_ptr().cast::<TOKEN_GROUPS>() };
+        let groups = unsafe {
+            std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize)
+        };
+        for g in groups {
+            // Unelevated, Administrators is in the token for deny only, not enabled.
+            if g.Attributes & SE_GROUP_ENABLED != 0 && sid_string(g.Sid)? == ADMIN_SIDS[1] {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// SYSTEM, Administrators, TrustedInstaller.
     const ADMIN_SIDS: [&str; 3] = [
         "S-1-5-18",
         "S-1-5-32-544",
         "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
     ];
-    /// Everyone, Authenticated Users, Users, INTERACTIVE.
-    const BROAD_SIDS: [&str; 4] = ["S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-4"];
+    /// OWNER RIGHTS: whatever the owner may do, and the owner is checked on its own.
+    const OWNER_RIGHTS: &str = "S-1-3-4";
+
+    pub fn is_admin_sid(sid: &str) -> bool {
+        ADMIN_SIDS.contains(&sid)
+    }
 
     fn owner_sid(path: &Path) -> anyhow::Result<String> {
         let mut owner = PSID::default();
@@ -203,13 +350,21 @@ mod win {
     /// not SYSTEM, Administrators or TrustedInstaller, with that owner: something a
     /// non-admin may have placed. Check after locking the folder, so nothing new appears.
     pub fn foreign_owned(root: &Path) -> anyhow::Result<Option<(std::path::PathBuf, String)>> {
+        foreign_owned_but(root, None)
+    }
+
+    /// `foreign_owned`, also trusting `also` (the unelevated account running Daemun).
+    pub fn foreign_owned_but(
+        root: &Path,
+        also: Option<&str>,
+    ) -> anyhow::Result<Option<(std::path::PathBuf, String)>> {
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             for ent in std::fs::read_dir(&dir)? {
                 let ent = ent?;
                 let path = ent.path();
                 let owner = owner_sid(&path)?;
-                if !ADMIN_SIDS.contains(&owner.as_str()) {
+                if !is_admin_sid(&owner) && also != Some(owner.as_str()) {
                     return Ok(Some((path, owner)));
                 }
                 if ent.file_type()?.is_dir() {
@@ -221,14 +376,24 @@ mod win {
     }
 
     /// Why someone other than an administrator could change `path`, if anyone can: its
-    /// owner, or an entry that lets a broad group write, delete or re-permission it.
+    /// owner, or an entry that lets any account but SYSTEM, Administrators or
+    /// TrustedInstaller write, delete or re-permission it. An allowlist, so a single user
+    /// or a group like Backup Operators given write access counts too.
     pub fn changeable_by_others(path: &Path) -> anyhow::Result<Option<String>> {
         const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
         const INHERIT_ONLY_ACE: u8 = 0x08;
-        // FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_DELETE_CHILD, DELETE, WRITE_DAC,
-        // WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE.
-        const CHANGE: u32 =
-            0x2 | 0x4 | 0x40 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x1000_0000 | 0x4000_0000;
+        // FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA, FILE_DELETE_CHILD,
+        // FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE.
+        const CHANGE: u32 = 0x2
+            | 0x4
+            | 0x10
+            | 0x40
+            | 0x100
+            | 0x1_0000
+            | 0x4_0000
+            | 0x8_0000
+            | 0x1000_0000
+            | 0x4000_0000;
 
         let mut owner = PSID::default();
         let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -239,7 +404,7 @@ mod win {
             Some(&mut dacl),
         )?;
         let owner = sid_string(owner)?;
-        if !ADMIN_SIDS.contains(&owner.as_str()) {
+        if !is_admin_sid(&owner) {
             return Ok(Some(format!("it is owned by {owner}")));
         }
         if dacl.is_null() {
@@ -257,7 +422,7 @@ mod win {
                 continue;
             }
             let sid = sid_string(PSID((&raw const ace.SidStart).cast_mut().cast()))?;
-            if BROAD_SIDS.contains(&sid.as_str()) {
+            if !is_admin_sid(&sid) && sid != OWNER_RIGHTS {
                 return Ok(Some(format!("{sid} may change it")));
             }
         }
@@ -305,6 +470,42 @@ mod tests {
             changeable_by_others(&windir.join("System32")).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn write_access_for_any_non_admin_is_changeable() {
+        if !is_elevated().unwrap() {
+            return; // setting Administrators as the owner needs elevation
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bin");
+        std::fs::create_dir(&dir).unwrap();
+        win::set_security(&dir, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)").unwrap();
+        assert_eq!(changeable_by_others(&dir).unwrap(), None);
+        // Backup Operators is no broad group, but may now write into the folder.
+        win::set_security(&dir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x2;;;BO)").unwrap();
+        let why = changeable_by_others(&dir).unwrap().unwrap();
+        assert!(why.contains("S-1-5-32-551"), "{why}");
+    }
+
+    #[test]
+    fn data_dir_is_secured_once_and_then_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        secure_data_dir(&dir).unwrap();
+        // This account can still use the folder, elevated or not.
+        std::fs::write(dir.join("users.toml"), "x").unwrap();
+        let first = win::read_sddl(&dir).unwrap();
+        secure_data_dir(&dir).unwrap();
+        assert_eq!(win::read_sddl(&dir).unwrap(), first);
+        assert!(
+            first.contains("(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+            "{first}"
+        );
+        assert!(!first.contains(";BU)"), "{first}");
+        if is_elevated().unwrap() {
+            assert!(first.starts_with("O:BA"), "{first}");
+        }
     }
 
     #[test]

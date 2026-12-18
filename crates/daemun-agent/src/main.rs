@@ -134,6 +134,7 @@ fn real_main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Run => {
+            daemun_core::acl::secure_data_dir(dir.path())?;
             let agent = Agent::load(dir)?;
             rt.block_on(agent.run(async {
                 let _ = tokio::signal::ctrl_c().await;

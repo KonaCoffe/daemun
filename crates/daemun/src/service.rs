@@ -286,8 +286,15 @@ pub(crate) mod win {
         );
         tracing::info!(data_dir = %dir.path().display(), "starting as a Windows service");
 
-        if let Err(e) = acl::restrict_data_dir(dir.path()) {
-            tracing::warn!("could not restrict the data folder permissions: {e:#}");
+        // Locked at install, so normally only checked; refusing beats serving keys or
+        // accounts that others could read or have placed.
+        if let Err(e) = acl::secure_data_dir(dir.path()) {
+            scm.set(
+                ServiceState::Stopped,
+                ServiceExitCode::ServiceSpecific(1),
+                Duration::ZERO,
+            );
+            return Err(e);
         }
 
         let opts = RunOptions {

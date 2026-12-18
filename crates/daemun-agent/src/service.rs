@@ -187,10 +187,10 @@ pub(crate) mod win {
             Duration::from_secs(30),
         );
         tracing::info!(data_dir = %dir.path().display(), version = env!("CARGO_PKG_VERSION"), "starting as a Windows service");
-        if let Err(e) = acl::restrict_data_dir(dir.path()) {
-            tracing::warn!("could not restrict the data folder permissions: {e:#}");
-        }
         let res = (|| -> anyhow::Result<()> {
+            // Locked at enroll and install, so normally only checked; refusing beats using
+            // keys that others could read or have placed.
+            acl::secure_data_dir(dir.path())?;
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()

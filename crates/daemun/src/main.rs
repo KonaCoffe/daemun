@@ -114,6 +114,21 @@ fn real_main() -> anyhow::Result<()> {
         .data_dir
         .map(DataDir::new)
         .unwrap_or_else(DataDir::system_default);
+    // Before anything is written there: these may create the folder, keys, accounts or
+    // settings, and `ProgramData` would let every local user read them. The service locks
+    // it in `service install` and `service run`; the rest only talk to the pipe.
+    if matches!(
+        cli.command,
+        Command::Run { .. }
+            | Command::User(_)
+            | Command::Share(_)
+            | Command::Port(_)
+            | Command::Firewall(_)
+            | Command::Admin(_)
+            | Command::Hostkey
+    ) {
+        daemun_core::acl::secure_data_dir(dir.path())?;
+    }
     match &cli.command {
         Command::Run { .. } => logging::init(&dir, logging::Mode::Foreground),
         // Starts once the service manager has connected.
