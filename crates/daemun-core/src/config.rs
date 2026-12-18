@@ -64,12 +64,22 @@ pub struct ServerConfig {
     pub port: u16,
     /// Seconds of inactivity before a session is closed. 0 disables.
     pub idle_timeout_secs: u64,
+    /// Connections open at once, logged in or not. 0 = no limit.
+    pub max_connections: usize,
+    /// Connections open at once from one address. 0 = no limit.
+    pub max_connections_per_ip: usize,
+    /// Seconds a connection has to log in before it is dropped.
+    pub login_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthConfig {
     pub max_attempts_per_conn: usize,
+    /// Failed logins one address may make within `failure_window_secs`; after that its
+    /// logins are refused unheard until the window has passed. 0 disables.
+    pub max_failures_per_ip: usize,
+    pub failure_window_secs: u64,
     /// Concurrent Argon2 verifications. 0 = half the CPU cores (at least 1).
     pub hash_concurrency: usize,
 }
@@ -80,6 +90,9 @@ impl Default for ServerConfig {
             listen_addr: "0.0.0.0".into(),
             port: 2222,
             idle_timeout_secs: 900,
+            max_connections: 512,
+            max_connections_per_ip: 32,
+            login_timeout_secs: 60,
         }
     }
 }
@@ -88,6 +101,8 @@ impl Default for AuthConfig {
     fn default() -> Self {
         Self {
             max_attempts_per_conn: 3,
+            max_failures_per_ip: 20,
+            failure_window_secs: 600,
             hash_concurrency: 0,
         }
     }

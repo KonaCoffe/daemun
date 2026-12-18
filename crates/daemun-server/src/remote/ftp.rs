@@ -100,6 +100,50 @@ fn map_err(e: FtpError, broken: &mut bool) -> FsError {
     }
 }
 
+/// The most a listing may hold. The remote server decides how much it sends, and all of it is
+/// held in memory, so past this the listing fails instead.
+const MAX_LISTING_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_LISTING_LINES: usize = 500_000;
+
+/// Runs `cmd` (`LIST …` or `MLSD …`) and reads its non-empty lines, decoded in `encoding`, up
+/// to the limits above. Past them the data connection is dropped mid-transfer, which leaves
+/// the control connection unusable: the error is one that retires it (`map_err`).
+async fn listing_lines(
+    ftp: &mut Ftp,
+    cmd: String,
+    encoding: &'static encoding_rs::Encoding,
+) -> Result<Vec<String>, FtpError> {
+    use tokio::io::AsyncBufReadExt;
+    let too_large =
+        || FtpError::ConnectionError(io::Error::other("the remote listing is too large"));
+    let (_, stream) = ftp
+        .custom_data_command(cmd, &[Status::AboutToSend, Status::AlreadyOpen])
+        .await?;
+    let mut reader = tokio::io::BufReader::new(stream.take(MAX_LISTING_BYTES + 1));
+    let (mut lines, mut read, mut buf) = (Vec::new(), 0u64, Vec::new());
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .await
+            .map_err(FtpError::ConnectionError)?;
+        if n == 0 {
+            break;
+        }
+        read += n as u64;
+        if read > MAX_LISTING_BYTES || lines.len() >= MAX_LISTING_LINES {
+            return Err(too_large());
+        }
+        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !line.is_empty() {
+            lines.push(encoding.decode_without_bom_handling(line).0.into_owned());
+        }
+    }
+    reader.into_inner().into_inner().finish().await?;
+    Ok(lines)
+}
+
 fn status_code(e: &FtpError) -> Option<u32> {
     match e {
         FtpError::UnexpectedResponse(r) => Some(r.status.code()),
@@ -535,17 +579,15 @@ impl Pool {
             ListCmd::List | ListCmd::ListAll => false,
         };
         let hidden = self.cfg.show_hidden || self.cfg.list_cmd == ListCmd::ListAll;
-        let lines = if use_mlsd {
-            let p = path.to_string();
-            data!(self, &mut lease, |f| f.mlsd(Some(&p)))?
+        let cmd = if use_mlsd {
+            format!("MLSD {path}")
+        } else if hidden {
+            format!("LIST -a {path}")
         } else {
-            let arg = if hidden {
-                format!("-a {path}")
-            } else {
-                path.to_string()
-            };
-            data!(self, &mut lease, |f| f.list(Some(&arg)))?
+            format!("LIST {path}")
         };
+        let enc = self.encoding;
+        let lines = data!(self, &mut lease, |f| listing_lines(f, cmd.clone(), enc))?;
         drop(lease);
         let offset = self.cfg.tz_offset_minutes().unwrap_or(0);
         let mut entries = Vec::new();

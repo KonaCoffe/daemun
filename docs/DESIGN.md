@@ -212,9 +212,14 @@ ACL: `SYSTEM`, `Administrators` 모든 권한 / 그 외 접근 없음(`D:P(A;OIC
 listen_addr       = "0.0.0.0"
 port              = 2222        # 22는 Windows 내장 OpenSSH와 충돌하기 쉬움
 idle_timeout_secs = 900         # 0이면 끔
+max_connections        = 512    # 동시 연결(로그인 전 포함), 0이면 제한 없음
+max_connections_per_ip = 32     # 한 주소의 동시 연결, 0이면 제한 없음
+login_timeout_secs     = 60     # 이 안에 로그인하지 않으면 끊음
 
 [auth]
 max_attempts_per_conn = 3
+max_failures_per_ip   = 20      # 창 안에 이만큼 실패한 주소는 창이 지날 때까지 거부, 0이면 끔
+failure_window_secs   = 600
 hash_concurrency      = 0       # 0 = 코어 수 / 2
 
 [firewall]
@@ -518,7 +523,7 @@ OpenSSH에는 이에 해당하는 스위치가 없다(부모 sshd를 멈추는 �
 
 ### 15.2 로그인 실패 제한
 
-- **SSH**: 연결당 인증 시도는 `max_attempts_per_conn`(기본 3)번이고, 거절할 때마다 1초 기다린다. 해시 동시 실행 수 제한(§5)이 로그인 폭주의 CPU 사용을 막는다. 실패는 감사 기록 `login-failed`와 이벤트 `LoginFailed`로 남고, 웹 대시보드의 "거부된 로그인"에 보인다. IP 단위 누적 차단(fail2ban 방식)이나 방화벽 차단은 지원하지 않는다.
+- **SSH**: 연결당 인증 시도는 `max_attempts_per_conn`(기본 3)번이고, 거절할 때마다 1초 기다린다. 해시 동시 실행 수 제한(§5)이 로그인 폭주의 CPU 사용을 막는다. 실패는 감사 기록 `login-failed`와 이벤트 `LoginFailed`로 남고, 웹 대시보드의 "거부된 로그인"에 보인다. 연결당 제한만으로는 연결을 많이 여는 클라이언트를 막지 못하므로, 주소마다 `failure_window_secs` 안의 실패를 세어 `max_failures_per_ip`에 이르면 창이 지날 때까지 그 주소의 로그인을 해시 계산 없이 거부한다. 동시 연결은 전체 `max_connections`, 주소당 `max_connections_per_ip`까지 받고, 넘는 연결은 받자마자 닫는다. `login_timeout_secs` 안에 로그인하지 않은 연결(버전 줄조차 보내지 않는 연결 포함)도 끊는다. 방화벽 차단은 지원하지 않는다.
 - **웹 관리자 로그인**: IP당 5번 실패하면 10분 동안 그 IP의 로그인을 받지 않는다(§12.4). 성공하면 그 IP의 카운터를 지운다. 감사 기록 `web-login`, `web-login-failed`.
 
 ---

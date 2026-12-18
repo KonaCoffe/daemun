@@ -100,12 +100,10 @@ impl AdminService {
         let ssh = Arc::new(crate::ssh_config(&cfg, host_key));
         let shares = ShareDb::load(&dir.shares_file())?;
         let quota = QuotaRegistry::new(dir.usage_file());
-        let state = Arc::new(State::with_shares(
-            users,
-            shares,
-            quota,
-            cfg.auth.effective_hash_concurrency(),
-        ));
+        let state = Arc::new(
+            State::with_shares(users, shares, quota, cfg.auth.effective_hash_concurrency())
+                .with_limits(&cfg),
+        );
         state.remotes.set_own_host_key(fingerprint.clone());
         let agents_file = dir.agents_file();
         state
