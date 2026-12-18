@@ -3,6 +3,7 @@ pub mod agents;
 pub mod audit;
 pub mod control;
 pub mod fs;
+pub mod limits;
 pub mod listener;
 pub mod livelog;
 pub mod remote;
@@ -49,6 +50,8 @@ pub struct State {
     pub remotes: remote::Remotes,
     /// Enrolled agents and their tunnels.
     pub agents: Arc<agents::Hub>,
+    /// Connections and failed logins one client may have.
+    pub limits: Arc<limits::Limits>,
 }
 
 impl State {
@@ -82,7 +85,14 @@ impl State {
             remotes,
             agents,
             events,
+            limits: Arc::default(),
         }
+    }
+
+    /// Takes the connection limits from `cfg` instead of the defaults.
+    pub fn with_limits(mut self, cfg: &Config) -> Self {
+        self.limits = Arc::new(limits::Limits::new(cfg));
+        self
     }
 
     /// Sends to whoever listens (the web console's SSE); dropped when nobody does.
@@ -221,16 +231,47 @@ async fn run_connection(
     config: Arc<russh::server::Config>,
     state: Arc<State>,
 ) {
+    // Dropping the stream (on return) closes the connection.
+    let Some(_admitted) = state.limits.admit(peer.ip()) else {
+        tracing::debug!(%peer, "too many connections: dropped");
+        return;
+    };
     let _ = stream.set_nodelay(true);
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(TCP_KEEPALIVE)
         .with_interval(TCP_KEEPALIVE / 3);
     let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
     tracing::debug!(%peer, "connection opened");
-    let result = match russh::server::run_stream(config, stream, SshHandler::new(state, peer)).await
-    {
-        Ok(session) => session.await,
-        Err(e) => Err(e),
+    // A client that never logs in would otherwise hold its place until the idle timeout,
+    // and one that never sends its version line, forever.
+    let deadline = tokio::time::Instant::now() + state.limits.login_timeout;
+    let logged_in = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handler = SshHandler::new(state, peer).on_login(logged_in.clone());
+    let started = tokio::time::timeout_at(
+        deadline,
+        russh::server::start_stream(config, stream, handler),
+    );
+    let session = match started.await {
+        Ok(Ok((_, session))) => session,
+        Ok(Err(e)) => {
+            tracing::debug!(%peer, error = %e, "connection ended with error");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(%peer, "no SSH greeting in time: dropped");
+            return;
+        }
+    };
+    tokio::pin!(session);
+    let result = tokio::select! {
+        r = &mut session => r,
+        () = tokio::time::sleep_until(deadline) => {
+            if !logged_in.load(Ordering::SeqCst) {
+                tracing::debug!(%peer, "no login in time: dropped");
+                return;
+            }
+            session.await
+        }
     };
     match result {
         Ok(()) => tracing::debug!(%peer, "connection closed"),
@@ -251,5 +292,49 @@ mod tests {
                 .keepalive_interval
                 .is_none()
         );
+    }
+
+    /// Reads until the server closes the connection; fails if it is still open after `wait`.
+    async fn closed_within(stream: &mut tokio::net::TcpStream, wait: Duration) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 1024];
+        tokio::time::timeout(wait, async {
+            while stream.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clients_that_do_not_log_in_or_crowd_in_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = load_or_create_host_key(&dir.path().join("hostkey")).unwrap();
+        let mut cfg = Config::default();
+        cfg.server.login_timeout_secs = 1;
+        cfg.server.max_connections_per_ip = 2;
+        let state = Arc::new(State::new(UserDb::default(), 1).with_limits(&cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(
+            listener,
+            Arc::new(ssh_config(&cfg, key)),
+            state,
+            std::future::pending(),
+        ));
+        // Admitted once the server's version line arrives.
+        let admitted = || async {
+            use tokio::io::AsyncReadExt;
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            assert!(s.read(&mut [0u8; 64]).await.unwrap() > 0);
+            s
+        };
+        let connect = || tokio::net::TcpStream::connect(addr);
+        let (mut a, mut b) = (admitted().await, admitted().await);
+        // A third from the same address is turned away at once.
+        let mut c = connect().await.unwrap();
+        assert!(closed_within(&mut c, Duration::from_millis(500)).await);
+        // The two that never said a word are dropped after the login timeout.
+        assert!(closed_within(&mut a, Duration::from_secs(5)).await);
+        assert!(closed_within(&mut b, Duration::from_secs(5)).await);
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use daemun_core::agents::{EnrollRequest, FORWARD_ADDRESS, Hello, SERVICE_IDENTITY, USER_PREFIX};
 use daemun_core::api::Event;
@@ -40,6 +41,8 @@ pub struct SshHandler {
     tunneled: Option<String>,
     /// For `exec` by the service identity on a tunnel.
     service_exec: Option<ServiceExec>,
+    /// Set once the client has logged in, for the login timeout (`run_connection`).
+    logged_in: Option<Arc<AtomicBool>>,
 }
 
 /// An agent's connection. It may report (`hello`) or enroll, and offer its tunnel; nothing
@@ -83,7 +86,14 @@ impl SshHandler {
             agent: None,
             tunneled: None,
             service_exec: None,
+            logged_in: None,
         }
+    }
+
+    /// `flag` is set when the client logs in.
+    pub fn on_login(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.logged_in = Some(flag);
+        self
     }
 
     /// For daemun-agent: a handler on a tunnel channel that lets in `identity` (the
@@ -251,6 +261,11 @@ impl russh::server::Handler for SshHandler {
         if self.tunneled.is_some() {
             return Ok(Self::reject());
         }
+        let ip = self.peer.ip();
+        if self.state.limits.blocked(ip) {
+            tracing::warn!(target: "audit", user = %log_name(name), peer = %self.peer, op = "login-failed", path = "too many failed logins from this address");
+            return Ok(Self::reject());
+        }
         if let Some(agent) = Self::agent_name(name) {
             // An enrollment token's secret: good for one enrollment and nothing else.
             if self.state.agents.token_matches(agent, password) {
@@ -261,6 +276,7 @@ impl russh::server::Handler for SshHandler {
                 });
                 return Ok(Auth::Accept);
             }
+            self.state.limits.failed(ip);
             tracing::warn!(target: "audit", user = %log_name(name), peer = %self.peer, op = "login-failed", path = "");
             self.state.emit(Event::LoginFailed {
                 user: log_name(name).to_string(),
@@ -276,6 +292,7 @@ impl russh::server::Handler for SshHandler {
             tokio::task::spawn_blocking(move || db.verify(&lookup, &password).cloned()).await?;
 
         let Some(user) = user else {
+            self.state.limits.failed(ip);
             tracing::warn!(target: "audit", user = %log_name(&name), peer = %self.peer, op = "login-failed", path = "");
             self.state.emit(Event::LoginFailed {
                 user: log_name(&name).to_string(),
@@ -323,6 +340,9 @@ impl russh::server::Handler for SshHandler {
     }
 
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        if let Some(flag) = &self.logged_in {
+            flag.store(true, Ordering::SeqCst);
+        }
         if let Some(agent) = &self.agent {
             let op = if agent.token.is_some() {
                 "agent-enroll-login"
