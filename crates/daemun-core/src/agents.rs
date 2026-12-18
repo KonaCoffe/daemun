@@ -279,17 +279,30 @@ pub fn validate_export_name(name: &str) -> anyhow::Result<()> {
 }
 
 /// `srv01`, `web-*`, `*`: `*` matches any run of characters; case is ignored.
+/// Runs in O(pattern × name) whatever the name: a client picks the name, and trying every
+/// split for every `*` would let a long one hold a worker.
 pub fn pattern_matches(pattern: &str, name: &str) -> bool {
-    fn go(p: &[u8], n: &[u8]) -> bool {
-        match p.split_first() {
-            None => n.is_empty(),
-            Some((b'*', rest)) => (0..=n.len()).any(|i| go(rest, &n[i..])),
-            Some((c, rest)) => n
-                .split_first()
-                .is_some_and(|(d, nrest)| c.eq_ignore_ascii_case(d) && go(rest, nrest)),
+    let (p, n) = (pattern.as_bytes(), name.as_bytes());
+    let (mut pi, mut ni) = (0, 0);
+    // The last `*` seen and the name position it is matched up to.
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, ni));
+            pi += 1;
+        } else if pi < p.len() && p[pi].eq_ignore_ascii_case(&n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if let Some((sp, sn)) = star {
+            // Let that `*` take one more character and try again from there.
+            star = Some((sp, sn + 1));
+            pi = sp + 1;
+            ni = sn + 1;
+        } else {
+            return false;
         }
     }
-    go(pattern.as_bytes(), name.as_bytes())
+    p[pi..].iter().all(|&c| c == b'*')
 }
 
 pub fn validate_pattern(pattern: &str) -> anyhow::Result<()> {
@@ -437,6 +450,15 @@ mod tests {
         assert!(pattern_matches("*", "anything"));
         assert!(pattern_matches("a*b*c", "axxbyyc"));
         assert!(!pattern_matches("a*b", "ab-c"));
+        assert!(pattern_matches("**a", "xa"));
+        assert!(pattern_matches("a*", "a"));
+        assert!(!pattern_matches("a", ""));
+        assert!(pattern_matches("*", ""));
+        // A long name against many stars answers at once instead of backtracking.
+        let long = "a".repeat(100_000);
+        let started = std::time::Instant::now();
+        assert!(!pattern_matches("*a*a*a*a*a*a*a*b", &long));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert!(validate_pattern("web-*").is_ok());
         assert!(validate_pattern("web/*").is_err());
     }

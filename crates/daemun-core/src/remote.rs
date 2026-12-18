@@ -564,7 +564,9 @@ impl Options for FtpShare {
 pub fn parse_pin(pin: &str) -> Result<[u8; 32], String> {
     let hex: String = pin.chars().filter(|c| *c != ':').collect();
     let bad = || format!("pin_sha256 '{pin}' must be 32 bytes of hex, such as AB:CD:...");
-    if hex.len() != 64 {
+    // Checked before slicing: a multibyte character would split, and `from_str_radix`
+    // alone would take a `+` sign.
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(bad());
     }
     let mut out = [0u8; 32];
@@ -764,5 +766,8 @@ mod tests {
         let pin = format!("{}CD", "AB:".repeat(31));
         assert_eq!(parse_pin(&pin).unwrap()[31], 0xCD);
         assert!(parse_pin("AB:CD").is_err());
+        // 64 bytes, but with multibyte characters or a sign: refused, not a panic.
+        assert!(parse_pin(&format!("{}가가", "AB".repeat(29))).is_err());
+        assert!(parse_pin(&format!("+F{}", "AB".repeat(31))).is_err());
     }
 }

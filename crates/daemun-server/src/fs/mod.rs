@@ -48,7 +48,9 @@ pub type FsResult<T> = Result<T, FsError>;
 const MAX_LNK_DEPTH: usize = 8;
 
 fn is_lnk(name: &str) -> bool {
-    name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".lnk")
+    // Bytes, not a str slice: four bytes from the end can fall inside a Hangul character.
+    let b = name.as_bytes();
+    b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".lnk")
 }
 
 /// Reads a shortcut file's target as a real path.
@@ -680,4 +682,19 @@ fn pread(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
 #[cfg(not(windows))]
 fn pwrite(f: &File, buf: &[u8], off: u64) -> io::Result<usize> {
     std::os::unix::fs::FileExt::write_at(f, buf, off)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_lnk;
+
+    #[test]
+    fn hangul_names_are_not_shortcuts_and_do_not_panic() {
+        for name in ["문서", "보고서", "가나다", "공용x", "a문서"] {
+            assert!(!is_lnk(name), "{name}");
+        }
+        assert!(is_lnk("보고서.lnk"));
+        assert!(is_lnk("공지.LNK"));
+        assert!(!is_lnk(".lnk"));
+    }
 }

@@ -120,9 +120,7 @@ pub fn redact(line: &str) -> std::borrow::Cow<'_, str> {
         while let Some(at) = out[from..].find(cmd).map(|i| i + from) {
             let starts_word = at == 0 || !out.as_bytes()[at - 1].is_ascii_alphanumeric();
             let value = at + cmd.len();
-            let end = out[value..]
-                .find(['\r', '\n', '"'])
-                .map_or(out.len(), |i| i + value);
+            let end = value_end(&out, at, value);
             if starts_word && end > value && &out[value..end] != "***" {
                 let mut s = out.into_owned();
                 s.replace_range(value..end, "***");
@@ -132,6 +130,38 @@ pub fn redact(line: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     out
+}
+
+/// Where the secret that starts at `value` ends. As plain text (the FTP library's own trace
+/// line) it runs to the end of the line, `"` included, since a password may hold one. Inside a
+/// quoted Debug string it ends at the closing quote: a `"` of the password is escaped there.
+fn value_end(line: &str, at: usize, value: usize) -> usize {
+    let quoted = |s: &str| {
+        let mut inside = false;
+        let mut escaped = false;
+        for c in s.chars() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => inside = !inside,
+                _ => {}
+            }
+        }
+        inside
+    };
+    let bytes = line.as_bytes();
+    let inside = quoted(&line[line[..at].rfind(['\r', '\n']).map_or(0, |i| i + 1)..at]);
+    let mut i = value;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' | b'\n' => return i,
+            b'\\' if inside => i += 1,
+            b'"' if inside => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
 }
 
 impl Hub {
@@ -409,6 +439,17 @@ mod tests {
         assert_eq!(
             redact("log \"CC OUT: PASS a b\" end"),
             "log \"CC OUT: PASS ***\" end"
+        );
+        // A `"` in the password: plain text hides to the end of the line, a quoted
+        // Debug string (where the quote is escaped) to its closing quote.
+        assert_eq!(redact("CC OUT: PASS ab\"cd"), "CC OUT: PASS ***");
+        assert_eq!(
+            redact("CC OUT: PASS ab\"cd\nnext"),
+            "CC OUT: PASS ***\nnext"
+        );
+        assert_eq!(
+            redact(r#"err="CC OUT: PASS ab\"cd" end"#),
+            r#"err="CC OUT: PASS ***" end"#
         );
         assert_eq!(redact("BYPASS this"), "BYPASS this");
         assert_eq!(redact("PASS ***"), "PASS ***");

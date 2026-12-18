@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use daemun_core::agents::{EnrollRequest, FORWARD_ADDRESS, Hello, SERVICE_IDENTITY, USER_PREFIX};
 use daemun_core::api::Event;
-use daemun_core::users::User;
+use daemun_core::users::{User, log_name};
 use russh::keys::PublicKey;
 use russh::server::{Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
@@ -232,7 +232,7 @@ impl russh::server::Handler for SshHandler {
     async fn auth_none(&mut self, name: &str) -> Result<Auth, Self::Error> {
         if self.tunneled.as_deref() != Some(name) {
             if self.tunneled.is_some() {
-                tracing::warn!(target: "audit", user = %name, peer = %self.peer, op = "login-failed", path = "not the account Daemun named");
+                tracing::warn!(target: "audit", user = %log_name(name), peer = %self.peer, op = "login-failed", path = "not the account Daemun named");
             }
             return Ok(Self::reject());
         }
@@ -261,9 +261,9 @@ impl russh::server::Handler for SshHandler {
                 });
                 return Ok(Auth::Accept);
             }
-            tracing::warn!(target: "audit", user = %name, peer = %self.peer, op = "login-failed", path = "");
+            tracing::warn!(target: "audit", user = %log_name(name), peer = %self.peer, op = "login-failed", path = "");
             self.state.emit(Event::LoginFailed {
-                user: name.to_string(),
+                user: log_name(name).to_string(),
                 peer: self.peer.to_string(),
             });
             return Ok(Self::reject());
@@ -276,9 +276,9 @@ impl russh::server::Handler for SshHandler {
             tokio::task::spawn_blocking(move || db.verify(&lookup, &password).cloned()).await?;
 
         let Some(user) = user else {
-            tracing::warn!(target: "audit", user = %name, peer = %self.peer, op = "login-failed", path = "");
+            tracing::warn!(target: "audit", user = %log_name(&name), peer = %self.peer, op = "login-failed", path = "");
             self.state.emit(Event::LoginFailed {
-                user: name,
+                user: log_name(&name).to_string(),
                 peer: self.peer.to_string(),
             });
             return Ok(Self::reject());
@@ -311,7 +311,7 @@ impl russh::server::Handler for SshHandler {
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
         if self.tunneled.is_some() || !self.agent_key_ok(user, key.public_key) {
-            tracing::warn!(target: "audit", user = %user, peer = %self.peer, op = "login-failed", path = "");
+            tracing::warn!(target: "audit", user = %log_name(user), peer = %self.peer, op = "login-failed", path = "");
             return Ok(Self::reject());
         }
         self.agent = Some(AgentLogin {
@@ -446,7 +446,7 @@ impl russh::server::Handler for SshHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let target = format!("{host_to_connect}:{port_to_connect}");
+        let target = format!("{}:{port_to_connect}", log_name(host_to_connect));
         // Rights are read now, so a change applies to the next hop at once.
         let user = match (&self.user, &self.tunneled) {
             (Some(u), None) => self.state.users().get(&u.name).cloned(),
@@ -463,14 +463,16 @@ impl russh::server::Handler for SshHandler {
         };
         let db = self.state.agents.db();
         let agent = db.get(host_to_connect).filter(|a| a.enrolled());
-        let allowed = user
-            .agents
-            .iter()
-            .any(|p| daemun_core::agents::pattern_matches(p, host_to_connect));
+        // Matched only for an enrolled agent, whose name is short; the client picks the host.
+        let allowed = || {
+            user.agents
+                .iter()
+                .any(|p| daemun_core::agents::pattern_matches(p, host_to_connect))
+        };
         let why = match agent {
             _ if !matches!(port_to_connect, 22 | 0) => Some("only port 22 of an agent"),
             None => Some("not an enrolled agent"),
-            Some(_) if !allowed => Some("not allowed for this account"),
+            Some(_) if !allowed() => Some("not allowed for this account"),
             Some(_) => None,
         };
         if let Some(why) = why {

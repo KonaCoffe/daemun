@@ -213,7 +213,7 @@ pub async fn login(
     }
     let admins = state.admins.load().map_err(AdminError::from)?;
     let name = body.name.clone();
-    let _permit = state
+    let permit = state
         .hasher
         .acquire()
         .await
@@ -225,9 +225,11 @@ pub async fn login(
     })
     .await
     .map_err(|e| AdminError::Internal(e.to_string()))?;
+    // The hash is done: a failed login's delay below must not hold a slot others wait for.
+    drop(permit);
 
     let Some((admin, terminal)) = found else {
-        tracing::warn!(target: "audit", op = "web-login-failed", user = %name, peer = %ip, path = "");
+        tracing::warn!(target: "audit", op = "web-login-failed", user = %daemun_core::users::log_name(&name), peer = %ip, path = "");
         tokio::time::sleep(state.fail_delay).await;
         return Err(ApiError::Unauthorized("wrong name or password".into()));
     };
