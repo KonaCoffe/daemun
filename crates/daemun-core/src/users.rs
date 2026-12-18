@@ -159,6 +159,15 @@ pub fn validate_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A name a client sent, cut short for the audit log. Real names fit in 32 bytes, but a failed
+/// login can carry anything, and every attempt is written down.
+pub fn log_name(name: &str) -> &str {
+    const MAX_CHARS: usize = 64;
+    name.char_indices()
+        .nth(MAX_CHARS)
+        .map_or(name, |(i, _)| &name[..i])
+}
+
 impl UserDb {
     /// A list built in memory, names unchecked (daemun-agent's identities, §18.3).
     pub fn from_users(users: Vec<User>) -> Self {
@@ -306,6 +315,13 @@ impl UserDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_names_are_cut_on_a_character() {
+        assert_eq!(log_name("alice"), "alice");
+        assert_eq!(log_name(&"x".repeat(10_000)), "x".repeat(64));
+        assert_eq!(log_name(&"가".repeat(100)), "가".repeat(64));
+    }
 
     #[test]
     fn add_verify_and_persist() {
