@@ -88,7 +88,7 @@ pub async fn enroll(dir: &AgentDir, opts: EnrollOptions) -> anyhow::Result<Agent
     }
     std::fs::create_dir_all(dir.path())
         .with_context(|| format!("creating {}", dir.path().display()))?;
-    daemun_core::acl::restrict_data_dir(dir.path())?;
+    daemun_core::acl::secure_data_dir(dir.path())?;
     // Kept across a re-enrollment (rekey), so `ssh -J` clients keep seeing the same key.
     let identity = daemun_server::load_or_create_host_key(&dir.identity_key())?;
     let host_key = daemun_server::load_or_create_host_key(&dir.host_key())?;
