@@ -15,20 +15,24 @@ on:
 permissions:
   contents: read
 
+# Third-party actions are pinned to a commit; the comment is the tag it was when pinned.
+
 jobs:
   check:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Pinned to a commit, the action no longer reads the toolchain from the ref.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-deny
       - name: web console
@@ -50,29 +54,35 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-about
       # Signing (§14.2): once a code-signing certificate exists, store it as secrets and set
       # DAEMUN_SIGN_CMD here, e.g. a signtool or Azure Trusted Signing command that signs the
       # file given as its last argument. Unset, the zip is built unsigned.
+      # The tag reaches the scripts as an environment variable, never pasted into them.
       - name: package
         shell: bash
-        run: packaging/scripts/package.sh --tag "${{ github.ref_name }}"
+        env:
+          TAG: ${{ github.ref_name }}
+        run: packaging/scripts/package.sh --tag "$TAG"
       - name: draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          notes="packaging/notes/${{ github.ref_name }}.md"
+          notes="packaging/notes/$TAG.md"
           if [ -f "$notes" ]; then body=(--notes-file "$notes"); else body=(--generate-notes); fi
-          gh release create "${{ github.ref_name }}" --draft --verify-tag \
-            --title "Daemun ${{ github.ref_name }}" "${body[@]}" \
+          gh release create "$TAG" --draft --verify-tag \
+            --title "Daemun $TAG" "${body[@]}" \
             dist/*.zip dist/*.sha256
