@@ -11,9 +11,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::admin::AdminService;
 
-/// Answers CLI requests on the standard pipe until `cancel` fires.
-pub async fn serve(admin: Arc<AdminService>, cancel: CancellationToken) -> anyhow::Result<()> {
-    serve_on(admin, PIPE_NAME.to_string(), cancel).await
+/// Takes the standard pipe. Fails when it is taken already: by another Daemun, or by a
+/// program waiting for the CLI to hand it passwords.
+pub fn listen() -> anyhow::Result<Listener> {
+    listen_on(PIPE_NAME)
+}
+
+/// `listen_on(name)` and `serve` in one, for tests.
+pub async fn serve_on(
+    admin: Arc<AdminService>,
+    name: String,
+    cancel: CancellationToken,
+) -> anyhow::Result<()> {
+    listen_on(&name)?.serve(admin, cancel).await
 }
 
 /// Runs one request against the service. Shared by the pipe and tests.
@@ -122,16 +132,26 @@ pub async fn dispatch(admin: &AdminService, req: Request) -> Response {
 }
 
 #[cfg(windows)]
-pub use imp::{call, serve_on};
+pub use imp::{Listener, call, listen_on};
 
 #[cfg(not(windows))]
-pub async fn serve_on(
-    _admin: Arc<AdminService>,
-    _name: String,
-    cancel: CancellationToken,
-) -> anyhow::Result<()> {
-    cancel.cancelled().await;
-    Ok(())
+pub struct Listener;
+
+#[cfg(not(windows))]
+pub fn listen_on(_name: &str) -> anyhow::Result<Listener> {
+    Ok(Listener)
+}
+
+#[cfg(not(windows))]
+impl Listener {
+    pub async fn serve(
+        self,
+        _admin: Arc<AdminService>,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<()> {
+        cancel.cancelled().await;
+        Ok(())
+    }
 }
 
 #[cfg(not(windows))]
@@ -166,14 +186,19 @@ mod imp {
 
     use anyhow::Context;
     use daemun_core::ipc::{Request, Response};
+    use std::os::windows::io::AsRawHandle;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+
+    use tokio::net::windows::named_pipe::{
+        ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+    };
     use tokio_util::sync::CancellationToken;
     use windows_sys::Win32::Foundation::{ERROR_PIPE_BUSY, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
     use crate::admin::AdminService;
 
@@ -228,32 +253,69 @@ mod imp {
         }
     }
 
-    pub async fn serve_on(
-        admin: Arc<AdminService>,
+    /// The pipe's first instance, held so no one else can take the name.
+    pub struct Listener {
+        sd: Descriptor,
         name: String,
-        cancel: CancellationToken,
-    ) -> anyhow::Result<()> {
+        pipe: NamedPipeServer,
+    }
+
+    pub fn listen_on(name: &str) -> anyhow::Result<Listener> {
         let sd = Descriptor::new().context("building the control pipe's security descriptor")?;
-        let mut pipe = match sd.create(&name, true) {
-            Ok(p) => p,
-            Err(e) => {
-                // Usually another Daemun already owns the pipe; serve SFTP anyway.
-                tracing::warn!(error = %e, pipe = %name, "control pipe unavailable; CLI management is off");
-                cancel.cancelled().await;
-                return Ok(());
+        // Serving on without it would leave the name to whoever takes it next, and the CLI
+        // would talk to them.
+        let pipe = sd.create(name, true).with_context(|| {
+            format!(
+                "cannot create the control pipe {name}: another Daemun (the service, or \
+                 `daemun run`) or another program holds it. Stop it first"
+            )
+        })?;
+        Ok(Listener {
+            sd,
+            name: name.to_string(),
+            pipe,
+        })
+    }
+
+    impl Listener {
+        /// Answers CLI requests until `cancel` fires.
+        pub async fn serve(
+            self,
+            admin: Arc<AdminService>,
+            cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            let Listener { sd, name, mut pipe } = self;
+            loop {
+                tokio::select! {
+                    r = pipe.connect() => r.context("waiting for a CLI connection")?,
+                    () = cancel.cancelled() => return Ok(()),
+                }
+                let next = sd
+                    .create(&name, false)
+                    .context("creating the next pipe instance")?;
+                let conn = std::mem::replace(&mut pipe, next);
+                tokio::spawn(super::answer(admin.clone(), conn));
             }
-        };
-        loop {
-            tokio::select! {
-                r = pipe.connect() => r.context("waiting for a CLI connection")?,
-                () = cancel.cancelled() => return Ok(()),
-            }
-            let next = sd
-                .create(&name, false)
-                .context("creating the next pipe instance")?;
-            let conn = std::mem::replace(&mut pipe, next);
-            tokio::spawn(super::answer(admin.clone(), conn));
         }
+    }
+
+    /// Refuses a pipe served by anyone but SYSTEM, an elevated administrator or this
+    /// account: a squatter that took the name first would get every request, passwords too.
+    fn check_server(pipe: &NamedPipeClient, name: &str) -> anyhow::Result<()> {
+        let mut pid = 0u32;
+        // SAFETY: the handle is the open pipe; the id is written to a local.
+        if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
+            return Err(io::Error::last_os_error()).context("asking who serves the control pipe");
+        }
+        let trusted = daemun_core::acl::process_is_trusted(pid)
+            .with_context(|| format!("checking process {pid}, which serves {name}"))?;
+        if !trusted {
+            anyhow::bail!(
+                "{name} is served by process {pid}, which runs neither as SYSTEM nor as an \
+                 administrator; it is not Daemun, so nothing was sent to it"
+            );
+        }
+        Ok(())
     }
 
     /// Sends one request to the running server. `Ok(None)` when no server is listening.
@@ -271,6 +333,7 @@ mod imp {
                 Err(e) => return Err(e).context("connecting to the control pipe"),
             }
         };
+        check_server(&pipe, name)?;
         let (read, mut write) = tokio::io::split(pipe);
         let mut line = serde_json::to_vec(req)?;
         line.push(b'\n');

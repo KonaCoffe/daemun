@@ -40,6 +40,8 @@ pub async fn serve(
     on_ready: impl FnOnce(),
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
+    // First, so a second server (or a squatter on the pipe) stops before taking the port.
+    let control = daemun_server::control::listen()?;
     let admin = AdminService::start(StartOptions {
         dir,
         port: opts.port,
@@ -48,7 +50,7 @@ pub async fn serve(
     .await?;
     on_ready();
     let cancel = CancellationToken::new();
-    let control = tokio::spawn(daemun_server::control::serve(admin.clone(), cancel.clone()));
+    let control = tokio::spawn(control.serve(admin.clone(), cancel.clone()));
     let web = tokio::spawn(daemun_web::serve(
         admin.clone(),
         admin.config().web,
