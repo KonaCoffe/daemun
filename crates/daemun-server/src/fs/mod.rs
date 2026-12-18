@@ -74,10 +74,25 @@ fn lnk_target(file: &Path) -> FsResult<PathBuf> {
     }
 }
 
+/// Whether a shortcut's target is, by its text alone, in one of the user's folders. Checked
+/// before anything touches the target: opening `\\host\share` would send the service's
+/// Windows credentials to that host, and `\\.\pipe` is no folder at all.
+fn shortcut_inside(table: &MountTable, target: &Path) -> bool {
+    plain_target(&target.to_string_lossy()) && table.map_real(target, None).is_some()
+}
+
+/// A target whose text can be compared with the folders': no device or verbatim prefix, and
+/// no `.` or `..` (`D:\pub\..\Windows` starts with `D:\pub` but is not in it).
+fn plain_target(text: &str) -> bool {
+    let device = [r"\\?\", r"\\.\", "//"].iter().any(|p| text.starts_with(p));
+    !device && !text.split(['\\', '/']).any(|c| c == "." || c == "..")
+}
+
 /// Builds the real path of `rel` below `root`, replacing every `.lnk` shortcut on the way by
-/// its target. The last component is replaced only when `follow_last`. Symbolic links and
+/// its target. The last component is replaced only when `follow_last`. A shortcut that leads
+/// out of `table`'s folders is refused before its target is touched. Symbolic links and
 /// junctions are left to Windows; the caller checks where the result really is.
-fn walk(root: &Path, rel: &[String], follow_last: bool) -> FsResult<PathBuf> {
+fn walk(root: &Path, rel: &[String], follow_last: bool, table: &MountTable) -> FsResult<PathBuf> {
     let mut cur = root.to_path_buf();
     let mut depth = 0;
     for (i, name) in rel.iter().enumerate() {
@@ -98,6 +113,11 @@ fn walk(root: &Path, rel: &[String], follow_last: bool) -> FsResult<PathBuf> {
                     return Err(FsError::Denied("too many nested shortcuts".into()));
                 }
                 next = lnk_target(&next)?;
+                if !shortcut_inside(table, &next) {
+                    return Err(FsError::Denied(
+                        "the link leads outside your folders".into(),
+                    ));
+                }
             }
         }
         cur = next;
@@ -255,7 +275,7 @@ impl UserFs {
         let root = mount.root().map_err(FsError::Failure)?.to_path_buf();
         let above = table.is_above_mount(parts);
         let real = blocking(move || -> FsResult<Option<PathBuf>> {
-            let real = walk(&root, &rel, follow_last)?;
+            let real = walk(&root, &rel, follow_last, &table)?;
             Ok((!above || std::fs::symlink_metadata(&real).is_ok()).then_some(real))
         })
         .await??;
@@ -348,10 +368,19 @@ impl UserFs {
         if !source.perm.read && opts.read || !source.perm.write && opts.writes() {
             return Err(FsError::denied());
         }
-        let existed = {
+        let (existed, dangling) = {
             let r = real.clone();
-            blocking(move || r.symlink_metadata().is_ok()).await?
+            blocking(move || {
+                let entry = r.symlink_metadata().is_ok();
+                (entry, entry && r.metadata().is_err())
+            })
+            .await?
         };
+        // A link whose target is gone: creating the file would put it wherever the link
+        // points, before the check below could see where that is.
+        if dangling {
+            return Err(FsError::NotFound);
+        }
         if !existed && opts.create {
             // Creating through a folder link: the folder must be one of the user's.
             let parent = real
@@ -475,6 +504,16 @@ impl UserFs {
         to_mount: &MountPoint,
     ) -> FsResult<(Placed, Placed)> {
         let (_, src, _) = self.open_entry(from.clone(), Some(from_mount)).await?;
+        // Users make links only where a share allows it, so only there is a folder searched.
+        if self
+            .relative_link_inside(from.clone(), src.mount.allow_symlink_create)
+            .await?
+        {
+            return Err(FsError::Failure(
+                "a relative link, or a folder holding one, cannot be moved; make the link again"
+                    .into(),
+            ));
+        }
         let to_parent = to
             .parent()
             .map(Path::to_path_buf)
@@ -534,41 +573,98 @@ impl UserFs {
         Ok(placed)
     }
 
-    /// Creates a relative symbolic link at `link` to `target`, both in the same mount.
+    /// Creates a symbolic link at `link_rel` to `target_rel`, both in `mount`. Both must be
+    /// reached straight from the mount's root, with no link on the way, so the link means what
+    /// the user sees. The target is written as an absolute path: a relative one would point
+    /// somewhere else once the link, or a folder holding it, is moved.
     pub async fn symlink(
         &mut self,
-        link: PathBuf,
-        link_mount: &MountPoint,
+        mount: &MountPoint,
         link_rel: &[String],
         target_rel: &[String],
     ) -> FsResult<()> {
-        if !link_mount.allow_symlink_create {
+        if !mount.allow_symlink_create {
             return Err(FsError::Denied(
                 "creating links is not allowed in this folder".into(),
             ));
         }
-        if !link_mount.perm.write {
+        if !mount.perm.write {
             return Err(FsError::denied());
         }
-        let root = link_mount.root().map_err(FsError::Failure)?.to_path_buf();
-        let target_real = walk(&root, target_rel, false)?;
-        let common = link_rel[..link_rel.len().saturating_sub(1)]
+        let (Some((name, parent_rel)), false) = (link_rel.split_last(), target_rel.is_empty())
+        else {
+            return Err(FsError::InvalidName);
+        };
+        if !link_rel
             .iter()
-            .zip(target_rel)
-            .take_while(|(a, b)| a.to_lowercase() == b.to_lowercase())
-            .count();
-        let ups = link_rel.len().saturating_sub(1) - common;
-        let relative: PathBuf = std::iter::repeat_n("..", ups)
-            .map(PathBuf::from)
-            .chain(target_rel[common..].iter().map(PathBuf::from))
-            .collect();
-        blocking(move || -> io::Result<()> {
-            let is_dir = target_real.metadata()?.is_dir();
-            create_symlink(&relative, &link, is_dir)
-        })
-        .await??;
+            .chain(target_rel)
+            .all(|n| vfs::valid_local_name(n))
+        {
+            return Err(FsError::InvalidName);
+        }
+        let root = mount.root().map_err(FsError::Failure)?.to_path_buf();
+        let below = |rel: &[String]| rel.iter().fold(root.clone(), |p, n| p.join(n));
+        let (_, parent_meta, parent) = self.open_followed(below(parent_rel), Some(mount)).await?;
+        if !parent_meta.is_dir() {
+            return Err(FsError::NotFound);
+        }
+        let target_real = below(target_rel);
+        let (_, target_meta, target) = self.open_followed(target_real.clone(), Some(mount)).await?;
+        let straight = |placed: &Placed, rel: &[String]| {
+            placed.mount.key == mount.key
+                && placed.vparts.len() == mount.vparts.len() + rel.len()
+                && placed.vparts[mount.vparts.len()..]
+                    .iter()
+                    .zip(rel)
+                    .all(|(a, b)| a.to_lowercase() == b.to_lowercase())
+        };
+        if !straight(&parent, parent_rel) || !straight(&target, target_rel) {
+            return Err(FsError::Denied(
+                "a link cannot be made through or to another link".into(),
+            ));
+        }
+        let link = below(parent_rel).join(name);
+        let target = plain(&target_real);
+        let dir = target_meta.is_dir();
+        blocking(move || create_symlink(&target, &link, dir)).await??;
         Ok(())
     }
+
+    /// Whether `real`, the entry itself (not where it leads), is a symbolic link whose target is
+    /// written relative to it, or with `deep`, a folder holding one. Daemun 0.1.0 made such
+    /// links; moving one would change where it points.
+    pub async fn relative_link_inside(&self, real: PathBuf, deep: bool) -> FsResult<bool> {
+        blocking(move || has_relative_link(&real, deep)).await
+    }
+}
+
+/// `real` without the `\\?\` prefix that canonical paths carry, as a link target is shown.
+fn plain(real: &Path) -> PathBuf {
+    let text = real.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        real.to_path_buf()
+    }
+}
+
+/// Looks at `real` and, with `deep` and when it is a real folder, everything below it (links
+/// are not followed). Stops at the first relative symbolic link.
+fn has_relative_link(real: &Path, deep: bool) -> bool {
+    let Ok(meta) = real.symlink_metadata() else {
+        return false;
+    };
+    if meta.is_symlink() {
+        return std::fs::read_link(real).is_ok_and(|t| t.is_relative());
+    }
+    deep && meta.is_dir()
+        && std::fs::read_dir(real).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| has_relative_link(&e.path(), true))
+        })
 }
 
 #[cfg(windows)]
@@ -686,7 +782,7 @@ fn pwrite(f: &File, buf: &[u8], off: u64) -> io::Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_lnk;
+    use super::{is_lnk, plain_target};
 
     #[test]
     fn hangul_names_are_not_shortcuts_and_do_not_panic() {
@@ -696,5 +792,21 @@ mod tests {
         assert!(is_lnk("보고서.lnk"));
         assert!(is_lnk("공지.LNK"));
         assert!(!is_lnk(".lnk"));
+    }
+
+    #[test]
+    fn shortcut_targets_are_judged_by_their_text() {
+        assert!(plain_target(r"D:\pub\notice.txt"));
+        assert!(plain_target(r"\\nas\in\x"));
+        for bad in [
+            r"D:\pub\..\Windows\x.dll",
+            r"D:\pub\.\x",
+            r"\\.\pipe\daemun-ctl",
+            r"\\?\GLOBALROOT\Device\x",
+            "//./pipe/x",
+            "D:/pub/../x",
+        ] {
+            assert!(!plain_target(bad), "{bad}");
+        }
     }
 }

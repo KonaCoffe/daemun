@@ -29,8 +29,8 @@ enum OpenHandle {
         file: Arc<StdFile>,
         /// The mount the file really is in; the handle dies with it.
         mount_key: String,
-        /// Known size, for charging growth to the quota.
-        size: u64,
+        /// Opened for appending: every write lands at the end, whatever offset it names.
+        append: bool,
     },
     Dir {
         entries: Vec<File>,
@@ -264,7 +264,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             return Ok(Handle { id, handle });
         }
         let (mount, real) = self.real(&parts, true).await?;
-        let (file, meta, placed) = self
+        let (file, _, placed) = self
             .fs
             .open_file(real, spec, &mount)
             .await
@@ -276,7 +276,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         let handle = self.insert(OpenHandle::File {
             file,
             mount_key: placed.mount.key.clone(),
-            size: meta.len(),
+            append: spec.append,
         })?;
         Ok(Handle { id, handle })
     }
@@ -364,25 +364,26 @@ impl russh_sftp::server::Handler for SftpHandler {
             return Err(denied());
         }
         let len = data.len() as u64;
-        let end = offset.saturating_add(len);
-        let Some(OpenHandle::File { size, .. }) = self.handles.get_mut(handle.as_bytes()) else {
+        let Some(&OpenHandle::File { append, .. }) = self.handles.get(handle.as_bytes()) else {
             return Err(StatusCode::Failure.with_message("invalid handle"));
         };
-        let grow = end.saturating_sub(*size);
+        // Growth is charged from the file's length now, not a size this handle remembers:
+        // another handle may have cut the file, and an append handle ignores the offset.
+        let before = file.metadata().map_err(|e| fs_err(e.into()))?.len();
+        let end = if append { before } else { offset }.saturating_add(len);
+        let grow = end.saturating_sub(before);
         if let Some(u) = &mount.usage
             && !u.try_add(grow)
         {
             return Err(fs_err(FsError::QuotaExceeded));
         }
-        if let Err(e) = fs::write_at(file, offset, data).await {
-            if let Some(u) = &mount.usage {
-                u.sub(grow);
-            }
-            return Err(fs_err(e));
+        let written = fs::write_at(file.clone(), offset, data).await;
+        if let Some(u) = &mount.usage {
+            // Give back what the file did not grow by (all of it, on failure).
+            let after = file.metadata().map_or(before, |m| m.len());
+            u.sub(grow.saturating_sub(after.saturating_sub(before)));
         }
-        if let Some(OpenHandle::File { size, .. }) = self.handles.get_mut(handle.as_bytes()) {
-            *size = (*size).max(end);
-        }
+        written.map_err(fs_err)?;
         if let Some(s) = &self.session {
             s.received.fetch_add(len, Ordering::Relaxed);
         }
@@ -505,14 +506,9 @@ impl russh_sftp::server::Handler for SftpHandler {
         if !mount.perm.write {
             return Err(denied());
         }
-        fs::set_attrs(file.clone(), &a, mount.usage.clone())
+        fs::set_attrs(file, &a, mount.usage.clone())
             .await
             .map_err(fs_err)?;
-        if let (Some(new), Some(OpenHandle::File { size, .. })) =
-            (a.size, self.handles.get_mut(handle.as_bytes()))
-        {
-            *size = new;
-        }
         Ok(ok(id))
     }
 
@@ -711,11 +707,7 @@ impl russh_sftp::server::Handler for SftpHandler {
         if lm.key != tm.key {
             return Err(StatusCode::Failure.with_message("a link must stay inside its folder"));
         }
-        let (_, link_real) = self.real(&link, false).await?;
-        self.fs
-            .symlink(link_real, &lm, &lrel, &trel)
-            .await
-            .map_err(fs_err)?;
+        self.fs.symlink(&lm, &lrel, &trel).await.map_err(fs_err)?;
         self.audit(
             "symlink",
             &format!("{} -> {}", vfs::join(&link), vfs::join(&target)),
