@@ -234,6 +234,20 @@ async fn update_user(
     if patch.agents.as_ref().is_some_and(|a| !a.is_empty()) {
         server_admin(&s, &admin, "letting an account reach agents")?;
     }
+    // Setting the password of, or turning on, an account that already has such rights
+    // would hand them to whoever sets it.
+    let wide = s
+        .admin
+        .list_users()
+        .into_iter()
+        .any(|u| u.name.eq_ignore_ascii_case(&name) && (u.shell || !u.agents.is_empty()));
+    if wide && (patch.password.is_some() || patch.enabled == Some(true)) {
+        server_admin(
+            &s,
+            &admin,
+            "setting the password of, or turning on, an account with a shell or agents",
+        )?;
+    }
     s.admin.update_user(&name, patch).await?;
     Ok(StatusCode::NO_CONTENT)
 }

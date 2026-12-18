@@ -403,7 +403,12 @@ async fn rights_as_wide_as_the_service_need_the_terminal_right() {
     // A shell, a home folder or agents for an existing account: the same right.
     db.set_terminal("root", false).unwrap();
     db.save(&f.data.admins_file()).unwrap();
-    for body in [r#"{"shell":true}"#, r#"{"agents":["*"]}"#] {
+    for body in [
+        r#"{"shell":true}"#,
+        r#"{"agents":["*"]}"#,
+        // bob has a shell: his password is as good as one.
+        r#"{"password":"taken-over-pw"}"#,
+    ] {
         let r = send(&f.app, json_req("PATCH", "/api/v1/users/bob", body, c, t)).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}");
     }
