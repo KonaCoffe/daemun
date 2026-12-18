@@ -1,0 +1,7 @@
+# The release target links the C runtime statically, so daemun.exe needs no
+# Visual C++ Redistributable on the server (docs/DESIGN.md §14).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

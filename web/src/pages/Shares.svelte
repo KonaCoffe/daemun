@@ -1,0 +1,598 @@
+<script lang="ts">
+  import { api, type OptValue, type ShareHealth, type ShareInfo, type ShareKind, type SharePatch, type ShareSecrets, type ShareTestReport } from "../api";
+  import { app } from "../state.svelte";
+  import { limit } from "../lib/format";
+  import { say } from "../lib/toast.svelte";
+  import ErrorBox from "../lib/ErrorBox.svelte";
+  import Confirm from "../lib/Confirm.svelte";
+  import Meter from "../lib/Meter.svelte";
+
+  let shares = $state<ShareInfo[] | null>(null);
+  let error: unknown = $state(null);
+  let confirm: Confirm;
+
+  async function load() {
+    try {
+      shares = await api.shares();
+      error = null;
+    } catch (e) {
+      error = e;
+    }
+  }
+
+  $effect(() => {
+    void app.sharesVersion;
+    void app.usersVersion;
+    void app.resync;
+    void load();
+  });
+
+  // ---- connection state (DESIGN §20) ----
+  /** Seconds, ticking while the page is open, for "next try in 12s". */
+  let now = $state(Date.now() / 1000);
+  $effect(() => {
+    const t = setInterval(() => (now = Date.now() / 1000), 1000);
+    return () => clearInterval(t);
+  });
+
+  /** The latest state: from the live feed when it has spoken, else from the listing. */
+  function health(s: ShareInfo): ShareHealth | null {
+    return app.shareHealth[s.name.toLowerCase()] ?? s.health;
+  }
+
+  const STATE: Record<ShareHealth["state"], { text: string; cls: string }> = {
+    idle: { text: "대기", cls: "off" },
+    connected: { text: "연결됨", cls: "" },
+    connecting: { text: "연결 중", cls: "warn" },
+    failed: { text: "끊김", cls: "bad" },
+    needs_trust: { text: "키 확인 필요", cls: "warn" },
+    disabled: { text: "멈춤", cls: "bad" },
+  };
+
+  function ago(t: number | null): string {
+    if (t === null) return "";
+    const d = Math.max(0, Math.round(now - t));
+    if (d < 60) return `${d}초`;
+    if (d < 3600) return `${Math.floor(d / 60)}분`;
+    return `${Math.floor(d / 3600)}시간`;
+  }
+
+  function detail(h: ShareHealth): string {
+    switch (h.state) {
+      case "idle":
+        return "아직 쓰이지 않았습니다";
+      case "connected":
+        return h.checked_unix ? `${ago(h.checked_unix)} 전 응답` : "";
+      case "connecting":
+        return "다시 연결하는 중입니다";
+      case "failed":
+        return h.next_try_unix && h.next_try_unix > now
+          ? `${ago(h.since_unix)} 전부터 · ${Math.ceil(h.next_try_unix - now)}초 뒤 다시 시도`
+          : `${ago(h.since_unix)} 전부터 · 곧 다시 시도`;
+      case "needs_trust":
+        return "점검에서 호스트 키를 확인하고 신뢰하세요";
+      case "disabled":
+        return "자동 재연결이 꺼져 있습니다. 다시 연결을 누르세요";
+    }
+  }
+
+  let reconnecting = $state<string | null>(null);
+
+  async function reconnect(s: ShareInfo) {
+    reconnecting = s.name;
+    try {
+      const h = await api.reconnectShare(s.name);
+      app.shareHealth[s.name.toLowerCase()] = h;
+      if (h.state === "connected") say(`${s.name}: 다시 연결했습니다`);
+      else say(`${s.name}: 연결하지 못했습니다`);
+    } catch (e) {
+      error = e;
+    } finally {
+      reconnecting = null;
+    }
+  }
+
+  function saved(message: string) {
+    say(message);
+    void load();
+  }
+
+  // ---- add / change ----
+  type Kind = "local" | "ftp" | "sftp";
+  /** Fields of a share listing that are not remote options. */
+  const META = new Set(["name", "kind", "path", "quota", "used", "allow_symlink_create", "mounted_by", "has_password", "has_key", "host_key", "health"]);
+  /** Options with their own field in the form; the rest go in the options box. */
+  const BASIC: Record<Kind, string[]> = {
+    local: [],
+    ftp: ["host", "port", "tls", "user", "root", "encoding"],
+    sftp: ["host", "port", "user", "auth", "root"],
+  };
+  const ENCODINGS = ["utf-8", "cp949", "euc-kr", "shift_jis", "euc-jp", "gb18030", "gbk", "big5", "windows-1252", "iso-8859-1"];
+
+  let dialog: HTMLDialogElement;
+  let editing = $state<ShareInfo | null>(null);
+  let kind = $state<Kind>("local");
+  let name = $state("");
+  let path = $state("");
+  let quota = $state("");
+  let allowLinks = $state(false);
+  // remote
+  let host = $state("");
+  let port = $state("");
+  let tls = $state("explicit");
+  let user = $state("");
+  let root = $state("");
+  let encoding = $state("utf-8");
+  let auth = $state("password");
+  let password = $state("");
+  let keyText = $state("");
+  let keyName = $state("");
+  let keyPassphrase = $state("");
+  let advanced = $state("");
+  let formError: unknown = $state(null);
+  let busy = $state(false);
+
+  const remote = $derived(kind !== "local");
+
+  function options(s: ShareInfo): Record<string, OptValue> {
+    const out: Record<string, OptValue> = {};
+    for (const [k, v] of Object.entries(s)) if (!META.has(k) && v !== undefined && v !== null) out[k] = v as OptValue;
+    return out;
+  }
+
+  function formatValue(v: OptValue): string {
+    return Array.isArray(v) ? JSON.stringify(v) : String(v);
+  }
+
+  /** `key = value` lines into options: numbers, true/false and ["lists"] keep their type. */
+  function parseAdvanced(text: string): Record<string, OptValue> {
+    const out: Record<string, OptValue> = {};
+    for (const raw of text.split("\n")) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq < 1) throw new Error(`"${line}" 줄은 key = value 모양이 아닙니다`);
+      const k = line.slice(0, eq).trim();
+      const t = line.slice(eq + 1).trim();
+      let v: OptValue = t;
+      if (t === "true" || t === "false") v = t === "true";
+      else if (/^-?\d+$/.test(t)) v = Number(t);
+      else if (t.startsWith("[")) {
+        try { v = JSON.parse(t); } catch { throw new Error(`${k}: 목록은 ["…", "…"] 모양으로 씁니다`); }
+      } else if (/^".*"$/.test(t)) v = t.slice(1, -1);
+      out[k] = v;
+    }
+    return out;
+  }
+
+  function reset() {
+    host = port = user = root = password = keyText = keyName = keyPassphrase = advanced = "";
+    tls = "explicit";
+    encoding = "utf-8";
+    auth = "password";
+  }
+
+  function openAdd() {
+    editing = null;
+    kind = "local";
+    name = "";
+    path = "";
+    quota = "";
+    allowLinks = false;
+    reset();
+    formError = null;
+    dialog.showModal();
+  }
+
+  function openEdit(s: ShareInfo) {
+    editing = s;
+    kind = s.kind;
+    name = s.name;
+    quota = limit(s.quota).replace(" ", "");
+    allowLinks = s.allow_symlink_create;
+    reset();
+    if (s.kind === "local") {
+      path = s.path;
+    } else {
+      const o = options(s);
+      host = String(o.host ?? "");
+      port = o.port === undefined ? "" : String(o.port);
+      user = String(o.user ?? "");
+      root = String(o.root ?? "");
+      tls = String(o.tls ?? "explicit");
+      encoding = String(o.encoding ?? "utf-8");
+      auth = String(o.auth ?? "password");
+      advanced = Object.entries(o)
+        .filter(([k]) => !BASIC[s.kind].includes(k))
+        .map(([k, v]) => `${k} = ${formatValue(v)}`)
+        .join("\n");
+    }
+    formError = null;
+    dialog.showModal();
+  }
+
+  async function pickKey(e: Event) {
+    const file = (e.currentTarget as HTMLInputElement).files?.[0];
+    keyText = file ? await file.text() : "";
+    keyName = file?.name ?? "";
+  }
+
+  /** The remote options the form asks for, defaults left out. */
+  function wanted(): Record<string, OptValue> {
+    const o: Record<string, OptValue> = parseAdvanced(advanced);
+    const set = (k: string, v: string, dflt = "") => {
+      if (v.trim() !== "" && v.trim() !== dflt) o[k] = v.trim();
+    };
+    set("host", host);
+    if (port.trim() !== "") o.port = Number(port);
+    set("user", user);
+    set("root", root, "/");
+    if (kind === "ftp") {
+      set("tls", tls, "explicit");
+      set("encoding", encoding, "utf-8");
+    } else {
+      set("auth", auth, "password");
+    }
+    return o;
+  }
+
+  function secrets(): ShareSecrets {
+    const out: ShareSecrets = {};
+    if (password !== "") out.password = password;
+    if (kind === "sftp" && keyText) out.key = keyText;
+    if (kind === "sftp" && keyPassphrase !== "") out.key_passphrase = keyPassphrase;
+    return out;
+  }
+
+  async function submit(e: SubmitEvent) {
+    e.preventDefault();
+    formError = null;
+    busy = true;
+    const q = quota.trim();
+    try {
+      if (editing) {
+        const patch: SharePatch = {};
+        if (editing.kind === "local") {
+          if (path.trim() !== editing.path) patch.kind = { kind: "local", path: path.trim() };
+          if (q !== limit(editing.quota).replace(" ", "")) patch.quota = q || "0";
+          if (allowLinks !== editing.allow_symlink_create) patch.allow_symlink_create = allowLinks;
+        } else {
+          const before = options(editing);
+          const after = wanted();
+          const opts: Record<string, OptValue> = {};
+          for (const [k, v] of Object.entries(after)) if (JSON.stringify(before[k]) !== JSON.stringify(v)) opts[k] = v;
+          for (const k of Object.keys(before)) if (!(k in after) && !META.has(k)) opts[k] = "";
+          if (Object.keys(opts).length) patch.opts = opts;
+          const sec = secrets();
+          if (Object.keys(sec).length) patch.secrets = sec;
+        }
+        await api.updateShare(editing.name, patch);
+        saved(`${editing.name} 공유 폴더를 바꿨습니다`);
+      } else if (kind === "local") {
+        await api.addShare({ kind: "local", name: name.trim(), path: path.trim(), quota: q || null, allow_symlink_create: allowLinks });
+        saved(`${name.trim()} 공유 폴더를 추가했습니다`);
+      } else {
+        const body = { kind, name: name.trim(), ...wanted(), secrets: secrets() } as ShareKind & { name: string; secrets: ShareSecrets };
+        await api.addShare(body);
+        saved(kind === "sftp" ? `${name.trim()}을(를) 추가했습니다. 점검에서 서버의 호스트 키를 확인하세요` : `${name.trim()} 공유 폴더를 추가했습니다`);
+      }
+      dialog.close();
+    } catch (err) {
+      formError = err;
+    } finally {
+      busy = false;
+    }
+  }
+
+  /** Where a share points, as a URL for remote ones. */
+  function where(s: ShareInfo): string {
+    if (s.kind === "local") return s.path;
+    const o = options(s);
+    const scheme = s.kind === "sftp" ? "sftp" : o.tls === "none" ? "ftp" : o.tls === "implicit" ? "ftps" : "ftpes";
+    const p = o.port ?? (s.kind === "sftp" ? 22 : o.tls === "implicit" ? 990 : 21);
+    const u = o.user ?? (s.kind === "ftp" ? "anonymous" : "");
+    return `${scheme}://${u}@${o.host}:${p}${o.root ?? "/"}`;
+  }
+
+  // ---- test ----
+  let testDialog: HTMLDialogElement;
+  let testing = $state<string | null>(null);
+  let report = $state<ShareTestReport | null>(null);
+  const STEP: Record<string, string> = {
+    folder: "폴더가 있는지",
+    settings: "설정",
+    connect: "접속과 로그인",
+    "host key": "호스트 키",
+    login: "로그인",
+    list: "목록을 읽을 수 있는지",
+    write: "파일을 쓸 수 있는지",
+  };
+  /** The key to offer for trust: the server's, when the host key step failed on it. */
+  const offered = $derived(
+    report?.host_key && report.steps.some((st) => st.step === "host key" && !st.ok && !(st.message ?? "").includes("itself"))
+      ? report.host_key
+      : null,
+  );
+  let trusting = $state(false);
+
+  async function test(s: ShareInfo | string) {
+    testing = typeof s === "string" ? s : s.name;
+    report = null;
+    if (!testDialog.open) testDialog.showModal();
+    try {
+      report = await api.testShare(testing);
+    } catch (e) {
+      testDialog.close();
+      error = e;
+    }
+  }
+
+  async function trust() {
+    if (!testing || !offered) return;
+    trusting = true;
+    try {
+      await api.trustShare(testing, offered);
+      say(`${testing}: 호스트 키를 신뢰합니다`);
+      void load();
+      await test(testing);
+    } catch (e) {
+      testDialog.close();
+      error = e;
+    } finally {
+      trusting = false;
+    }
+  }
+
+  // ---- remove ----
+  async function remove(s: ShareInfo) {
+    const users = s.mounted_by;
+    const body = users.length
+      ? `${users.join(", ")} 계정이 이 폴더를 연결해 두었습니다. 삭제하면 그 연결도 함께 사라집니다. 폴더 안의 파일은 지워지지 않습니다.`
+      : "폴더 안의 파일은 지워지지 않습니다.";
+    if (!(await confirm.ask(`${s.name} 공유 폴더를 삭제할까요?`, body, "삭제"))) return;
+    try {
+      await api.removeShare(s.name, users.length > 0);
+      saved(`${s.name} 공유 폴더를 삭제했습니다`);
+    } catch (e) {
+      error = e;
+    }
+  }
+
+  async function rescan() {
+    try {
+      await api.quotaRescan();
+      say("사용량을 다시 세고 있습니다");
+    } catch (e) {
+      error = e;
+    }
+  }
+</script>
+
+<div class="page-head">
+  <div>
+    <h1>공유 폴더</h1>
+    <p>여러 계정이 함께 쓰는 폴더입니다. 이 서버나 다른 FTP·SFTP 서버의 폴더를 계정 화면에서 원하는 경로에 연결합니다.</p>
+  </div>
+  <div class="head-actions">
+    <button type="button" class="btn btn-quiet" onclick={rescan}>사용량 다시 세기</button>
+    <button type="button" class="btn btn-primary" onclick={openAdd}>공유 폴더 추가</button>
+  </div>
+</div>
+<ErrorBox {error} />
+{#if shares === null}
+  {#if !error}<p class="loading">불러오는 중…</p>{/if}
+{:else if shares.length === 0}
+  <div class="empty">
+    <h3>공유 폴더가 없습니다</h3>
+    <button type="button" class="btn btn-primary" onclick={openAdd}>공유 폴더 추가</button>
+  </div>
+{:else}
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>이름</th><th>위치</th><th>사용량·상태</th><th>연결한 계정</th><th><span class="sr-only">동작</span></th></tr></thead>
+      <tbody>
+        {#each shares as s (s.name)}
+          <tr>
+            <td>
+              {s.name}
+              {#if s.allow_symlink_create}<span class="tag on" title="사용자가 이 폴더 안에 링크를 만들 수 있습니다">링크 생성</span>{/if}
+              {#if s.kind === "sftp" && !s.host_key}<span class="tag warn" title="점검에서 서버의 호스트 키를 확인하고 신뢰해야 연결됩니다">키 확인 필요</span>{/if}
+            </td>
+            <td class="mono wrap">{where(s)}</td>
+            <td>
+              {#if s.kind === "local"}
+                <Meter used={s.used} quota={s.quota} />
+              {:else}
+                {@const h = health(s)}
+                {#if h}
+                  <div class="health">
+                    <span class="state {STATE[h.state].cls}">{STATE[h.state].text}</span>
+                    <small>{detail(h)}</small>
+                    {#if h.error && h.state !== "connected"}<small class="health-error" title={h.error}>{h.error}</small>{/if}
+                  </div>
+                {/if}
+              {/if}
+            </td>
+            <td>{s.mounted_by.length ? s.mounted_by.join(", ") : "—"}</td>
+            <td class="act">
+              {#if s.kind !== "local"}
+                <button type="button" class="btn btn-quiet btn-sm" disabled={reconnecting === s.name} onclick={() => reconnect(s)}>
+                  {reconnecting === s.name ? "연결 중…" : "다시 연결"}
+                </button>
+              {/if}
+              <button type="button" class="btn btn-quiet btn-sm" onclick={() => test(s)}>점검</button>
+              <button type="button" class="btn btn-quiet btn-sm" onclick={() => openEdit(s)}>바꾸기</button>
+              <button type="button" class="btn btn-danger btn-sm" onclick={() => remove(s)}>삭제</button>
+            </td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
+{/if}
+
+<dialog bind:this={dialog}>
+  <form onsubmit={submit}>
+    <h2>{editing ? `${editing.name} 공유 폴더 바꾸기` : "공유 폴더 추가"}</h2>
+    {#if !editing}
+      <div class="field">
+        <label for="sn">이름</label>
+        <input id="sn" type="text" placeholder="예: public" autocomplete="off" required maxlength="32" pattern="[A-Za-z0-9_.\-]+" bind:value={name} />
+        <p class="hint">영문, 숫자, - _ . 만 쓸 수 있습니다. 계정에서 보이는 경로는 연결할 때 한글로 정할 수 있습니다.</p>
+      </div>
+      <fieldset class="field kinds">
+        <legend>어디에 있는 폴더인가요</legend>
+        <div class="checks">
+          <label><input type="radio" name="kind" value="local" bind:group={kind} />이 서버</label>
+          <label><input type="radio" name="kind" value="ftp" bind:group={kind} />FTP 서버</label>
+          <label><input type="radio" name="kind" value="sftp" bind:group={kind} />SFTP 서버</label>
+        </div>
+      </fieldset>
+    {/if}
+    {#if !remote}
+      <div class="field">
+        <label for="sp">폴더</label>
+        <input id="sp" type="text" class="mono" placeholder="D:\공용 또는 \\nas\share\dept" required bind:value={path} />
+        <p class="hint">서버에 이미 있는 폴더여야 합니다. 네트워크 공유는 서비스가 이 컴퓨터 계정(도메인\컴퓨터$)으로 접근합니다.</p>
+      </div>
+      <div class="field">
+        <label for="sq">용량 제한</label>
+        <input id="sq" type="text" placeholder="예: 50GB" pattern="\s*\d+(\.\d+)?\s*([KMGTkmgt]i?[Bb]?|[Bb])?\s*" bind:value={quota} />
+        <p class="hint">이 폴더를 연결한 모든 계정이 함께 씁니다. 비워 두면 제한하지 않습니다.</p>
+      </div>
+      <div class="field">
+        <label class="row-check"><input type="checkbox" bind:checked={allowLinks} />사용자가 이 폴더 안에 심볼릭 링크를 만들 수 있음</label>
+        <p class="hint">기존 링크와 바로가기는 이 설정과 상관없이 따라갑니다.</p>
+      </div>
+    {:else}
+      <div class="pair">
+        <div class="field">
+          <label for="rh">서버 주소</label>
+          <input id="rh" type="text" class="mono" placeholder="files.example.com" autocomplete="off" required bind:value={host} />
+        </div>
+        <div class="field port">
+          <label for="rp">포트</label>
+          <input id="rp" type="number" min="1" max="65535" placeholder={kind === "sftp" ? "22" : tls === "implicit" ? "990" : "21"} bind:value={port} />
+        </div>
+      </div>
+      {#if kind === "ftp"}
+        <div class="field">
+          <label for="rt">암호화</label>
+          <select id="rt" bind:value={tls}>
+            <option value="explicit">FTPS, 접속 후 TLS 시작 (FTPES)</option>
+            <option value="implicit">FTPS, 처음부터 TLS (990번 포트)</option>
+            <option value="none">암호화하지 않음</option>
+          </select>
+          <p class="hint">인증서는 항상 확인합니다. 자체 서명 인증서는 고급 설정의 pin_sha256이나 ca로 신뢰합니다.</p>
+        </div>
+      {/if}
+      <div class="pair">
+        <div class="field">
+          <label for="ru">원격 계정</label>
+          <input id="ru" type="text" autocomplete="off" placeholder={kind === "ftp" ? "anonymous" : ""} required={kind === "sftp"} bind:value={user} />
+        </div>
+        {#if kind === "sftp"}
+          <div class="field">
+            <label for="ra">로그인 방식</label>
+            <select id="ra" bind:value={auth}>
+              <option value="password">비밀번호</option>
+              <option value="key">개인 키</option>
+              <option value="key+password">개인 키와 비밀번호</option>
+            </select>
+          </div>
+        {/if}
+      </div>
+      {#if kind === "ftp" || auth !== "key"}
+        <div class="field">
+          <label for="rw">비밀번호</label>
+          <input id="rw" type="password" autocomplete="new-password" placeholder={editing?.has_password ? "저장되어 있음 · 바꿀 때만 입력" : ""} bind:value={password} />
+        </div>
+      {/if}
+      {#if kind === "sftp" && auth !== "password"}
+        <div class="pair">
+          <div class="field">
+            <label for="rk">개인 키 파일</label>
+            <input id="rk" type="file" onchange={pickKey} />
+            <p class="hint">{keyName ? `${keyName}을(를) 저장합니다` : editing?.has_key ? "저장되어 있음 · 바꿀 때만 고르세요" : "OpenSSH 형식 개인 키"}</p>
+          </div>
+          <div class="field">
+            <label for="rkp">키 암호</label>
+            <input id="rkp" type="password" autocomplete="off" bind:value={keyPassphrase} />
+          </div>
+        </div>
+      {/if}
+      <p class="hint secret-note">비밀번호와 키는 이 컴퓨터에서만 풀 수 있게 암호화해 저장하며, 이 화면에도 다시 보여 주지 않습니다.</p>
+      <div class="pair">
+        <div class="field">
+          <label for="rr">원격 폴더</label>
+          <input id="rr" type="text" class="mono" placeholder="/" bind:value={root} />
+        </div>
+        {#if kind === "ftp"}
+          <div class="field">
+            <label for="re">파일 이름 인코딩</label>
+            <select id="re" bind:value={encoding}>
+              {#each ENCODINGS as e (e)}<option value={e}>{e}</option>{/each}
+            </select>
+          </div>
+        {/if}
+      </div>
+      {#if editing?.kind === "sftp"}
+        <div class="field">
+          <span class="label">호스트 키</span>
+          <p class="mono">{editing.host_key ?? "아직 신뢰하지 않음: 점검에서 서버의 키를 확인하세요"}</p>
+        </div>
+      {/if}
+      <details class="field" open={advanced !== ""}>
+        <summary>고급 설정</summary>
+        <textarea id="radv" class="mono" rows="6" spellcheck="false" placeholder={kind === "ftp" ? "passive_host = reply\nserver_timezone = +09:00\nmax_connections = 2" : "max_connections = 2\nrename = plain"} bind:value={advanced}></textarea>
+        <p class="hint">
+          한 줄에 하나씩 <code>이름 = 값</code>. 지운 줄은 기본값으로 돌아갑니다.
+          {#if kind === "ftp"}
+            예: passive_host, passive_cmd, list_cmd, list_format, server_timezone, pin_sha256, ca, server_name, tls_min, connect_timeout, data_timeout, retries, max_connections, init_commands.
+          {:else}
+            예: max_connections, connect_timeout, retries, keepalive, rename, preserve_mtime.
+          {/if}
+        </p>
+      </details>
+    {/if}
+    <ErrorBox error={formError} />
+    <div class="row">
+      <button type="button" class="btn btn-quiet" onclick={() => dialog.close()}>취소</button>
+      <button class="btn btn-primary" disabled={busy}>{editing ? "저장" : "공유 폴더 추가"}</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog bind:this={testDialog}>
+  <form method="dialog">
+    <h2>{testing} 점검</h2>
+    {#if report === null}
+      <p class="loading">점검하는 중…</p>
+    {:else}
+      <ul class="steps">
+        {#each report.steps as st (st.step)}
+          <li>
+            <span class="state" class:bad={!st.ok}>{STEP[st.step] ?? st.step}</span>
+            {#if st.message && !(offered && st.step === "host key")}<p class="hint">{st.message}</p>{/if}
+          </li>
+        {/each}
+      </ul>
+      {#if offered}
+        <div class="trust">
+          <p>서버가 보낸 호스트 키</p>
+          <p class="mono">{offered}</p>
+          <p class="hint">원격 서버 관리자에게 받은 지문과 같은지 확인한 뒤 신뢰하세요. 같지 않으면 신뢰하지 마세요.</p>
+        </div>
+      {/if}
+      <p>{report.ok ? "이 폴더를 쓸 수 있습니다." : "이 폴더를 쓸 수 없습니다. 위 내용을 확인하세요."}</p>
+    {/if}
+    <div class="row">
+      {#if offered}
+        <button type="button" class="btn btn-quiet" disabled={trusting} onclick={trust}>이 키를 신뢰</button>
+      {/if}
+      <button class="btn btn-primary">닫기</button>
+    </div>
+  </form>
+</dialog>
+
+<Confirm bind:this={confirm} />

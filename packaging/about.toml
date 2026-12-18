@@ -1,0 +1,19 @@
+# cargo-about: the third-party notice for the Rust crates in the release (docs/DESIGN.md §14).
+# packaging/scripts/thirdparty.sh runs it; the allow-list is the same as deny.toml's.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+targets = ["x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
+
+# Same exception as deny.toml: compile-time only (rust-embed-impl), listed in the notice anyway.
+[option-ext]
+accepted = ["MPL-2.0"]

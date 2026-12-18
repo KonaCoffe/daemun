@@ -1,0 +1,138 @@
+<script lang="ts">
+  import { api, type AuditEntry, type UserInfo } from "../api";
+  import { app } from "../state.svelte";
+  import { clock } from "../lib/format";
+  import ErrorBox from "../lib/ErrorBox.svelte";
+  import emptyImg from "../assets/empty-audit.webp";
+
+  const periods = [
+    { key: "today", label: "오늘" },
+    { key: "7", label: "최근 7일" },
+    { key: "30", label: "최근 30일" },
+  ];
+
+  let period = $state("today");
+  let user = $state("");
+  let action = $state("");
+  let entries = $state<AuditEntry[] | null>(null);
+  let users = $state<UserInfo[]>([]);
+  let actions = $state<string[]>([]);
+  let error: unknown = $state(null);
+
+  function from(): number {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    if (period !== "today") d.setDate(d.getDate() - Number(period) + 1);
+    return Math.floor(d.getTime() / 1000);
+  }
+
+  async function load() {
+    error = null;
+    try {
+      entries = await api.audit({ from: from(), user, action });
+      const seen = new Set([...actions, ...entries.map((e) => e.action)]);
+      actions = [...seen].sort();
+    } catch (e) {
+      entries = null;
+      error = e;
+    }
+  }
+
+  $effect(() => {
+    void [period, user, action, app.resync];
+    void load();
+  });
+
+  $effect(() => {
+    api.users().then((u) => (users = u), () => {});
+  });
+
+  // Keys are the `op` values the server writes (see crates/daemun-server: ssh.rs, sftp.rs,
+  // sessions.rs, admin/users.rs, and daemun-web auth.rs).
+  const actionLabel: Record<string, string> = {
+    login: "로그인",
+    "login-failed": "로그인 실패",
+    logout: "로그아웃",
+    "open-write": "파일 쓰기",
+    remove: "파일 삭제",
+    rmdir: "폴더 삭제",
+    mkdir: "폴더 만들기",
+    rename: "이름 변경",
+    kick: "세션 끊기",
+    "user-add": "계정 추가",
+    "user-update": "계정 변경",
+    "user-del": "계정 삭제",
+    "user-mount": "공유 폴더 연결 변경",
+    "share-add": "공유 폴더 추가",
+    "share-update": "공유 폴더 변경",
+    "share-del": "공유 폴더 삭제",
+    "share-trust": "원격 호스트 키 신뢰",
+    "share-host-key-changed": "원격 호스트 키 바뀜(연결 거부)",
+    shell: "SSH 셸 열기",
+    exec: "SSH 명령 실행",
+    "shell-denied": "SSH 셸·명령 거부(권한 없음)",
+    "mount-import": "공유 폴더 연결 CSV 가져오기",
+    "share-reconnect": "원격 공유 폴더 다시 연결",
+    "log-level": "로그 수준 변경",
+    symlink: "링크 만들기",
+    "web-login": "웹 관리 로그인",
+    "web-login-failed": "웹 관리 로그인 실패",
+  };
+  const label = (a: string) => actionLabel[a] ?? a;
+</script>
+
+<div class="page-head">
+  <div>
+    <h1>기록</h1>
+    <p>로그인, 파일 쓰기·삭제·이름 변경, 관리 작업이 남습니다.</p>
+  </div>
+</div>
+<div class="filters">
+  <div class="field">
+    <label for="fDay">기간</label>
+    <select id="fDay" bind:value={period}>
+      {#each periods as p (p.key)}<option value={p.key}>{p.label}</option>{/each}
+    </select>
+  </div>
+  <div class="field">
+    <label for="fUser">계정</label>
+    <select id="fUser" bind:value={user}>
+      <option value="">모두</option>
+      {#each users as u (u.name)}<option value={u.name}>{u.name}</option>{/each}
+    </select>
+  </div>
+  <div class="field">
+    <label for="fOp">동작</label>
+    <select id="fOp" bind:value={action}>
+      <option value="">모두</option>
+      {#each actions as a (a)}<option value={a}>{label(a)}</option>{/each}
+    </select>
+  </div>
+</div>
+<ErrorBox {error} />
+{#if entries && entries.length === 0}
+  <div class="empty">
+    <img src={emptyImg} alt="" />
+    <h3>이 조건에 맞는 기록이 없습니다</h3>
+  </div>
+{:else if entries}
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>시각</th><th>계정</th><th>주소</th><th>동작</th><th>대상</th></tr></thead>
+      <tbody>
+        {#each entries as e, i (i)}
+          <tr>
+            <td class="mono">{clock(e.time_unix)}</td>
+            <td>{e.user ?? ""}</td>
+            <td class="mono">{e.peer ?? ""}</td>
+            <td><span class="state" class:bad={!e.ok}>{label(e.action)}</span></td>
+            <td class="wrap">
+              {#if e.target}<span class="mono">{e.target}</span>{/if}
+              {#if e.detail}<span class="muted"> {e.detail}</span>{/if}
+            </td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
+{/if}

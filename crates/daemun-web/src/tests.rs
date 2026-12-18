@@ -1,0 +1,881 @@
+//! Router tests over `oneshot`: auth, CSRF, headers, SPA fallback, error mapping.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::connect_info::MockConnectInfo;
+use axum::http::{Request, StatusCode, header};
+use axum::response::IntoResponse;
+use daemun_core::admins::AdminDb;
+use daemun_core::api::{AdminError, RunMode};
+use daemun_core::config::{Config, DataDir, WebConfig};
+use daemun_server::admin::{AdminService, StartOptions};
+use http_body_util::BodyExt;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+use crate::api::ApiError;
+
+const PASSWORD: &str = "correct horse";
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    data: DataDir,
+    app: Router,
+    cancel: CancellationToken,
+}
+
+async fn fixture(with_admin: bool) -> Fixture {
+    fixture_with(with_admin, |_| {}).await
+}
+
+/// Like [`fixture`], with a chance to change the state before the router is built.
+async fn fixture_with(with_admin: bool, tweak: impl FnOnce(&mut crate::Inner)) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let data = DataDir::new(dir.path());
+    let mut cfg = Config::default();
+    cfg.server.listen_addr = "127.0.0.1".into();
+    cfg.firewall.manage = false;
+    cfg.save(&data).unwrap();
+    if with_admin {
+        let mut db = AdminDb::default();
+        db.add("root", PASSWORD).unwrap();
+        db.save(&data.admins_file()).unwrap();
+    }
+    let admin = AdminService::start(StartOptions {
+        dir: data.clone(),
+        port: Some(0),
+        run_mode: RunMode::Foreground,
+    })
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let mut state = crate::new_state(
+        admin,
+        &WebConfig::default(),
+        false,
+        Duration::ZERO,
+        cancel.clone(),
+    );
+    tweak(std::sync::Arc::get_mut(&mut state).expect("state not shared yet"));
+    let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+    let app = crate::router(state).layer(MockConnectInfo(peer));
+    Fixture {
+        _dir: dir,
+        data,
+        app,
+        cancel,
+    }
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+}
+
+async fn send(app: &Router, req: Request<Body>) -> Reply {
+    let res = app.clone().oneshot(req).await.unwrap();
+    let (parts, body) = res.into_parts();
+    Reply {
+        status: parts.status,
+        headers: parts.headers,
+        body: body.collect().await.unwrap().to_bytes().to_vec(),
+    }
+}
+
+fn get(path: &str, cookie: Option<&str>) -> Request<Body> {
+    let mut b = Request::get(path);
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    b.body(Body::empty()).unwrap()
+}
+
+fn json_req(
+    method: &str,
+    path: &str,
+    body: &str,
+    cookie: Option<&str>,
+    csrf: Option<&str>,
+) -> Request<Body> {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    if let Some(t) = csrf {
+        b = b.header("X-Daemun-CSRF", t);
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+/// Logs in as root; returns the `name=value` cookie and the CSRF token.
+async fn login(app: &Router) -> (String, String) {
+    let body = format!(r#"{{"name":"root","password":"{PASSWORD}"}}"#);
+    let r = send(
+        app,
+        json_req("POST", "/api/v1/auth/login", &body, None, None),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let set = r.headers[header::SET_COOKIE].to_str().unwrap().to_string();
+    let cookie = set.split(';').next().unwrap().to_string();
+    (cookie, r.json()["csrf"].as_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn security_headers_on_pages_and_api() {
+    let f = fixture(true).await;
+    for path in ["/", "/users", "/api/v1/status"] {
+        let r = send(&f.app, get(path, None)).await;
+        let csp = r.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.starts_with("default-src 'self'"), "{path}: {csp}");
+        assert!(!csp.contains("unsafe-inline"), "{path}: {csp}");
+        assert_eq!(r.headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(r.headers[header::REFERRER_POLICY], "no-referrer");
+    }
+}
+
+#[tokio::test]
+async fn spa_fallback_serves_index_but_not_for_api_or_assets() {
+    let f = fixture(true).await;
+    for path in ["/", "/users", "/sessions/deep/link"] {
+        let r = send(&f.app, get(path, None)).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}");
+        let ct = r.headers[header::CONTENT_TYPE].to_str().unwrap();
+        assert!(ct.starts_with("text/html"), "{path}: {ct}");
+    }
+    let r = send(&f.app, get("/assets/missing-1234.js", None)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = send(&f.app, get("/api/v1/no-such-thing", None)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.json()["code"], "not_found");
+    let r = send(&f.app, get("/api/other", None)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn api_needs_a_session() {
+    let f = fixture(true).await;
+    let r = send(&f.app, get("/api/v1/status", None)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(r.json()["code"], "unauthorized");
+    let r = send(&f.app, get("/api/v1/status", Some("daemun_session=forged"))).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn session_state_reports_missing_admins() {
+    let f = fixture(false).await;
+    let r = send(&f.app, get("/api/v1/auth/session", None)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["admins_exist"], false);
+    assert!(r.json()["csrf"].is_null());
+}
+
+#[tokio::test]
+async fn login_sets_strict_cookie_and_session_survives_reload() {
+    let f = fixture(true).await;
+    let body = format!(r#"{{"name":"root","password":"{PASSWORD}"}}"#);
+    let r = send(
+        &f.app,
+        json_req("POST", "/api/v1/auth/login", &body, None, None),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let set = r.headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(set.contains("HttpOnly"), "{set}");
+    assert!(set.contains("SameSite=Strict"), "{set}");
+    assert!(
+        !set.contains("Secure"),
+        "plain HTTP must not set Secure: {set}"
+    );
+    let token = set.split(';').next().unwrap().split('=').nth(1).unwrap();
+    assert_eq!(token.len(), 64, "256-bit token in hex");
+
+    let (cookie, csrf) = login(&f.app).await;
+    let r = send(&f.app, get("/api/v1/auth/session", Some(&cookie))).await;
+    assert_eq!(r.json()["admin"], "root");
+    assert_eq!(r.json()["csrf"], csrf.as_str());
+    assert_eq!(
+        r.json()["terminal"],
+        false,
+        "the terminal right is off by default"
+    );
+    let r = send(&f.app, get("/api/v1/status", Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.json()["port"].is_u64());
+}
+
+#[tokio::test]
+async fn wrong_password_is_refused_and_locks_out_after_five() {
+    let f = fixture(true).await;
+    let bad = r#"{"name":"root","password":"nope nope"}"#;
+    for _ in 0..5 {
+        let r = send(
+            &f.app,
+            json_req("POST", "/api/v1/auth/login", bad, None, None),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    let good = format!(r#"{{"name":"root","password":"{PASSWORD}"}}"#);
+    let r = send(
+        &f.app,
+        json_req("POST", "/api/v1/auth/login", &good, None, None),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.json()["code"], "too_many_attempts");
+}
+
+#[tokio::test]
+async fn parallel_guesses_cannot_pass_the_lockout() {
+    let f = fixture(true).await;
+    let bad = r#"{"name":"root","password":"nope nope"}"#;
+    let replies = futures_util::future::join_all((0..20).map(|_| {
+        send(
+            &f.app,
+            json_req("POST", "/api/v1/auth/login", bad, None, None),
+        )
+    }))
+    .await;
+    let refused = replies
+        .iter()
+        .filter(|r| r.status == StatusCode::UNAUTHORIZED)
+        .count();
+    let locked = replies
+        .iter()
+        .filter(|r| r.status == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!((refused, locked), (5, 15));
+}
+
+#[tokio::test]
+async fn state_changes_need_the_csrf_header() {
+    let f = fixture(true).await;
+    let (cookie, csrf) = login(&f.app).await;
+    let gate = r#"{"open":false}"#;
+    let r = send(
+        &f.app,
+        json_req("PUT", "/api/v1/gate", gate, Some(&cookie), None),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["code"], "forbidden");
+    let r = send(
+        &f.app,
+        json_req("PUT", "/api/v1/gate", gate, Some(&cookie), Some("0000")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = send(
+        &f.app,
+        json_req("PUT", "/api/v1/gate", gate, Some(&cookie), Some(&csrf)),
+    )
+    .await;
+    assert_ne!(r.status, StatusCode::FORBIDDEN);
+    assert_ne!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn bad_input_maps_to_invalid() {
+    let f = fixture(true).await;
+    let (cookie, csrf) = login(&f.app).await;
+    let req = Request::delete("/api/v1/sessions/abc")
+        .header(header::COOKIE, &cookie)
+        .header("X-Daemun-CSRF", &csrf)
+        .body(Body::empty())
+        .unwrap();
+    let r = send(&f.app, req).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["code"], "invalid");
+    let r = send(
+        &f.app,
+        json_req("PUT", "/api/v1/port", "{", Some(&cookie), Some(&csrf)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn logout_and_admin_removal_end_the_session() {
+    let f = fixture(true).await;
+    let (cookie, csrf) = login(&f.app).await;
+    let r = send(
+        &f.app,
+        json_req(
+            "POST",
+            "/api/v1/auth/logout",
+            "",
+            Some(&cookie),
+            Some(&csrf),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = send(&f.app, get("/api/v1/status", Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    let (cookie, _) = login(&f.app).await;
+    let mut db = AdminDb::load(&f.data.admins_file()).unwrap();
+    db.remove("root").unwrap();
+    db.add("other", PASSWORD).unwrap();
+    db.save(&f.data.admins_file()).unwrap();
+    let r = send(&f.app, get("/api/v1/status", Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn event_stream_ends_at_shutdown() {
+    let f = fixture(true).await;
+    let (cookie, _) = login(&f.app).await;
+    let res = f
+        .app
+        .clone()
+        .oneshot(get("/api/v1/events", Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let body = tokio::spawn(res.into_body().collect());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!body.is_finished(), "stream stays open while running");
+    f.cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), body)
+        .await
+        .expect("stream must end when the server shuts down")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_share_secrets_never_come_back() {
+    let f = fixture(true).await;
+    let (cookie, csrf) = login(&f.app).await;
+    let (c, t) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let body = r#"{"name":"far","kind":"sftp","host":"127.0.0.1","port":1,"user":"u",
+        "connect_timeout":"1s","retries":0,
+        "secrets":{"password":"pa55-word","key_passphrase":"kp-secret"}}"#;
+    let r = send(&f.app, json_req("POST", "/api/v1/shares", body, c, t)).await;
+    assert_eq!(
+        r.status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+
+    // Options can change, but a password cannot be slipped in as an option.
+    let r = send(
+        &f.app,
+        json_req(
+            "PATCH",
+            "/api/v1/shares/far",
+            r#"{"opts":{"password":"x"}}"#,
+            c,
+            t,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = send(
+        &f.app,
+        json_req(
+            "PATCH",
+            "/api/v1/shares/far",
+            r#"{"opts":{"root":"/out"}}"#,
+            c,
+            t,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+
+    let r = send(&f.app, get("/api/v1/shares", c)).await;
+    let text = String::from_utf8_lossy(&r.body).to_string();
+    assert!(
+        !text.contains("pa55-word") && !text.contains("kp-secret") && !text.contains("dpapi:"),
+        "{text}"
+    );
+    let share = &r.json()[0];
+    assert_eq!(share["has_password"], true);
+    assert_eq!(share["root"], "/out");
+    assert!(share.get("password").is_none());
+    let saved = std::fs::read_to_string(f.data.shares_file()).unwrap();
+    assert!(
+        !saved.contains("pa55-word") && saved.contains("dpapi:"),
+        "{saved}"
+    );
+
+    // Trust takes a SHA256 fingerprint and shows it back.
+    let key = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let r = send(
+        &f.app,
+        json_req(
+            "POST",
+            "/api/v1/shares/far/trust",
+            &format!(r#"{{"host_key":"{key}"}}"#),
+            c,
+            t,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = send(&f.app, get("/api/v1/shares", c)).await;
+    assert_eq!(r.json()[0]["host_key"], key);
+    let r = send(
+        &f.app,
+        json_req(
+            "POST",
+            "/api/v1/shares/far/trust",
+            r#"{"host_key":"nope"}"#,
+            c,
+            t,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    f.cancel.cancel();
+}
+
+#[test]
+fn admin_errors_map_to_http_status() {
+    let cases = [
+        (AdminError::NotFound("x".into()), StatusCode::NOT_FOUND),
+        (AdminError::Conflict("x".into()), StatusCode::CONFLICT),
+        (AdminError::Invalid("x".into()), StatusCode::BAD_REQUEST),
+        (AdminError::Forbidden("x".into()), StatusCode::FORBIDDEN),
+        (
+            AdminError::NotImplemented("x".into()),
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            AdminError::Internal("x".into()),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ];
+    for (err, status) in cases {
+        assert_eq!(ApiError::from(err).into_response().status(), status);
+    }
+}
+
+#[test]
+fn listen_address_rules() {
+    let cfg = |listen: &str, tls: bool| WebConfig {
+        listen: listen.into(),
+        tls_cert: tls.then(|| "c.pem".into()),
+        tls_key: tls.then(|| "k.pem".into()),
+        ..WebConfig::default()
+    };
+    assert!(crate::check_listen(&cfg("127.0.0.1:8022", false)).is_ok());
+    assert!(crate::check_listen(&cfg("[::1]:8022", false)).is_ok());
+    assert!(crate::check_listen(&cfg("0.0.0.0:8022", false)).is_err());
+    assert!(crate::check_listen(&cfg("10.0.0.5:8022", false)).is_err());
+    assert!(crate::check_listen(&cfg("0.0.0.0:8022", true)).is_ok());
+    assert!(crate::check_listen(&cfg("localhost:8022", false)).is_err());
+    let half = WebConfig {
+        tls_cert: Some("c.pem".into()),
+        ..WebConfig::default()
+    };
+    assert!(crate::check_listen(&half).is_err());
+}
+
+#[tokio::test]
+async fn agents_add_list_rekey_remove() {
+    let f = fixture(true).await;
+    let (cookie, csrf) = login(&f.app).await;
+    let (c, t) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let r = send(
+        &f.app,
+        json_req(
+            "POST",
+            "/api/v1/agents",
+            r#"{"name":"srv01","address":"daemun.example"}"#,
+            c,
+            t,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let token = r.json()["token"].as_str().unwrap().to_string();
+    let decoded = daemun_core::agents::Token::decode(&token).unwrap();
+    assert_eq!(decoded.host, "daemun.example");
+    assert!(r.json()["command"].as_str().unwrap().contains(&token));
+    let r = send(&f.app, get("/api/v1/agents", c)).await;
+    assert_eq!(r.json()[0]["name"], "srv01");
+    assert_eq!(r.json()[0]["enrolled"], false);
+    // The token is never shown again.
+    assert!(!String::from_utf8_lossy(&r.body).contains(&decoded.secret));
+    let r = send(
+        &f.app,
+        json_req("POST", "/api/v1/agents", r#"{"name":"srv01"}"#, c, t),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    let r = send(
+        &f.app,
+        json_req("POST", "/api/v1/agents/srv01/rekey", "{}", c, t),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_ne!(r.json()["token"].as_str().unwrap(), token);
+    let r = send(&f.app, json_req("DELETE", "/api/v1/agents/srv01", "", c, t)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = send(&f.app, get("/api/v1/agents", c)).await;
+    assert_eq!(r.json().as_array().unwrap().len(), 0);
+}
+
+// --- Web terminal (§24) ---------------------------------------------------------------
+
+mod terminal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use daemun_core::api::AdminResult;
+    use daemun_server::terminal::{
+        OpenFuture, PtySize, Target, TargetInfo, TermInput, TermIo, TermOutput, Terminals,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpStream;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+    use super::*;
+
+    type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+    /// A terminal that echoes input, reports its size, and exits with 3 on `exit\r`.
+    #[derive(Default)]
+    struct Echo {
+        opened: Mutex<Vec<(String, String)>>,
+        /// Set when the web side dropped the input, i.e. ended the processes.
+        ended: Arc<AtomicBool>,
+    }
+
+    impl Terminals for Echo {
+        fn targets(&self) -> Vec<TargetInfo> {
+            vec![
+                TargetInfo {
+                    id: "server".into(),
+                    kind: "server",
+                    name: None,
+                },
+                TargetInfo {
+                    id: "agent:srv01".into(),
+                    kind: "agent",
+                    name: Some("srv01".into()),
+                },
+            ]
+        }
+
+        fn open<'a>(&'a self, target: &'a Target, size: PtySize, by: &'a str) -> OpenFuture<'a> {
+            Box::pin(async move {
+                self.opened
+                    .lock()
+                    .unwrap()
+                    .push((target.id().to_string(), by.to_string()));
+                let (in_tx, mut in_rx) = mpsc::channel::<TermInput>(16);
+                let (out_tx, out_rx) = mpsc::channel::<TermOutput>(16);
+                let ended = self.ended.clone();
+                tokio::spawn(async move {
+                    let say = |s: PtySize| {
+                        TermOutput::Data(format!("size {}x{}", s.cols, s.rows).into_bytes())
+                    };
+                    let _ = out_tx.send(say(size)).await;
+                    while let Some(i) = in_rx.recv().await {
+                        let out = match i {
+                            TermInput::Data(d) if d == b"exit\r" => TermOutput::Exit(Some(3)),
+                            TermInput::Data(d) => TermOutput::Data(d),
+                            TermInput::Resize(s) => say(s),
+                        };
+                        let exit = matches!(out, TermOutput::Exit(_));
+                        let _ = out_tx.send(out).await;
+                        if exit {
+                            return;
+                        }
+                    }
+                    ended.store(true, Ordering::SeqCst);
+                });
+                AdminResult::Ok(TermIo {
+                    input: in_tx,
+                    output: out_rx,
+                })
+            })
+        }
+    }
+
+    struct Live {
+        f: Fixture,
+        echo: Arc<Echo>,
+        addr: SocketAddr,
+    }
+
+    async fn live(idle: Duration, check: Duration) -> Live {
+        let echo = Arc::new(Echo::default());
+        let terminals: Arc<dyn Terminals> = echo.clone();
+        let f = fixture_with(true, move |s| {
+            s.terminals = terminals;
+            s.terminal_idle = idle;
+            s.terminal_check = check;
+        })
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = f.app.clone();
+        let cancel = f.cancel.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(cancel.cancelled_owned())
+            .await
+            .unwrap();
+        });
+        Live { f, echo, addr }
+    }
+
+    fn grant(f: &Fixture, on: bool) {
+        let path = f.data.admins_file();
+        let mut db = AdminDb::load(&path).unwrap();
+        db.set_terminal("root", on).unwrap();
+        db.save(&path).unwrap();
+    }
+
+    /// Opens a terminal; `Err` is the HTTP status the upgrade was refused with.
+    async fn connect(
+        l: &Live,
+        query: &str,
+        cookie: Option<&str>,
+        origin: Option<&str>,
+    ) -> Result<Ws, u16> {
+        let mut req = format!("ws://{}/api/v1/terminal{query}", l.addr)
+            .into_client_request()
+            .unwrap();
+        if let Some(c) = cookie {
+            req.headers_mut().insert("cookie", c.parse().unwrap());
+        }
+        if let Some(o) = origin {
+            req.headers_mut().insert("origin", o.parse().unwrap());
+        }
+        match connect_async(req).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) => Err(r.status().as_u16()),
+            Err(e) => panic!("websocket failed: {e}"),
+        }
+    }
+
+    fn own_origin(l: &Live) -> String {
+        format!("http://{}", l.addr)
+    }
+
+    async fn next_text(ws: &mut Ws) -> String {
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("no message in time")
+                .expect("socket ended")
+                .unwrap();
+            match msg {
+                Message::Binary(b) => return String::from_utf8(b.to_vec()).unwrap(),
+                Message::Close(c) => panic!("closed early: {c:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Reads until the close frame; returns its code and reason.
+    async fn close_of(ws: &mut Ws) -> (u16, String) {
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("not closed in time");
+            match msg {
+                Some(Ok(Message::Close(Some(c)))) => return (c.code.into(), c.reason.to_string()),
+                Some(Ok(Message::Close(None))) | None => return (0, String::new()),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => panic!("socket error: {e}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_refuses_other_origins_and_missing_cookies() {
+        let l = live(Duration::from_secs(60), Duration::from_secs(60)).await;
+        grant(&l.f, true);
+        let (cookie, _) = login(&l.f.app).await;
+        let mine = own_origin(&l);
+
+        assert_eq!(connect(&l, "", None, Some(&mine)).await.err(), Some(401));
+        for bad in [
+            "http://evil.example",
+            "http://localhost:1",
+            "https://127.0.0.1",
+            "null",
+        ] {
+            assert_eq!(
+                connect(&l, "", Some(&cookie), Some(bad)).await.err(),
+                Some(403),
+                "{bad}"
+            );
+        }
+        assert_eq!(connect(&l, "", Some(&cookie), None).await.err(), Some(403));
+        assert!(l.echo.opened.lock().unwrap().is_empty(), "nothing started");
+
+        let mut ws = connect(&l, "", Some(&cookie), Some(&mine)).await.unwrap();
+        assert_eq!(next_text(&mut ws).await, "size 80x24");
+        l.f.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn terminal_needs_the_admins_terminal_right() {
+        let l = live(Duration::from_secs(60), Duration::from_secs(60)).await;
+        let (cookie, _) = login(&l.f.app).await;
+        let mine = own_origin(&l);
+        assert_eq!(
+            connect(&l, "", Some(&cookie), Some(&mine)).await.err(),
+            Some(403)
+        );
+        let r = send(&l.f.app, get("/api/v1/terminal/targets", Some(&cookie))).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert!(l.echo.opened.lock().unwrap().is_empty());
+
+        grant(&l.f, true);
+        let r = send(&l.f.app, get("/api/v1/auth/session", Some(&cookie))).await;
+        assert_eq!(r.json()["terminal"], true);
+        let r = send(&l.f.app, get("/api/v1/terminal/targets", Some(&cookie))).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.json()[0]["id"], "server");
+        assert_eq!(r.json()[1]["id"], "agent:srv01");
+        assert_eq!(r.json()[1]["kind"], "agent");
+        assert_eq!(r.json()[1]["name"], "srv01");
+        assert_eq!(
+            connect(&l, "?target=srv01", Some(&cookie), Some(&mine))
+                .await
+                .err(),
+            Some(404)
+        );
+        assert!(connect(&l, "", Some(&cookie), Some(&mine)).await.is_ok());
+        // An agent target reaches `open` with the agent's id (the audit names it too).
+        let mut ws = connect(&l, "?target=agent:srv01", Some(&cookie), Some(&mine))
+            .await
+            .unwrap();
+        assert_eq!(next_text(&mut ws).await, "size 80x24");
+        assert_eq!(
+            l.echo.opened.lock().unwrap().last().unwrap(),
+            &("agent:srv01".to_string(), "root".to_string())
+        );
+        l.f.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn terminal_relays_input_output_resize_and_exit() {
+        let l = live(Duration::from_secs(60), Duration::from_secs(60)).await;
+        grant(&l.f, true);
+        let (cookie, _) = login(&l.f.app).await;
+        let mut ws = connect(
+            &l,
+            "?target=server&cols=100&rows=30",
+            Some(&cookie),
+            Some(&own_origin(&l)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_text(&mut ws).await, "size 100x30");
+        ws.send(Message::Binary(b"dir\r".to_vec().into()))
+            .await
+            .unwrap();
+        assert_eq!(next_text(&mut ws).await, "dir\r");
+        ws.send(Message::Text(
+            r#"{"type":"resize","cols":120,"rows":40}"#.into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(next_text(&mut ws).await, "size 120x40");
+        ws.send(Message::Binary(b"exit\r".to_vec().into()))
+            .await
+            .unwrap();
+        assert_eq!(close_of(&mut ws).await, (1000, "exit 3".into()));
+        assert_eq!(
+            *l.echo.opened.lock().unwrap(),
+            vec![("server".to_string(), "root".to_string())]
+        );
+        l.f.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn terminal_closes_when_idle() {
+        let l = live(Duration::from_millis(400), Duration::from_secs(60)).await;
+        grant(&l.f, true);
+        let (cookie, _) = login(&l.f.app).await;
+        let mut ws = connect(&l, "", Some(&cookie), Some(&own_origin(&l)))
+            .await
+            .unwrap();
+        // Output alone does not count as activity; input does.
+        assert_eq!(next_text(&mut ws).await, "size 80x24");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        ws.send(Message::Binary(b"x".to_vec().into()))
+            .await
+            .unwrap();
+        assert_eq!(next_text(&mut ws).await, "x");
+        let t = std::time::Instant::now();
+        assert_eq!(close_of(&mut ws).await.0, 4001);
+        assert!(
+            t.elapsed() >= Duration::from_millis(250),
+            "input reset the idle timer"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(l.echo.ended.load(Ordering::SeqCst), "processes ended");
+        l.f.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn terminal_closes_when_the_right_is_removed_or_on_logout() {
+        let l = live(Duration::from_secs(60), Duration::from_millis(50)).await;
+        grant(&l.f, true);
+        let (cookie, csrf) = login(&l.f.app).await;
+        let mine = own_origin(&l);
+
+        let mut ws = connect(&l, "", Some(&cookie), Some(&mine)).await.unwrap();
+        assert_eq!(next_text(&mut ws).await, "size 80x24");
+        grant(&l.f, false);
+        assert_eq!(close_of(&mut ws).await.0, 4003);
+
+        grant(&l.f, true);
+        let mut ws = connect(&l, "", Some(&cookie), Some(&mine)).await.unwrap();
+        assert_eq!(next_text(&mut ws).await, "size 80x24");
+        let r = send(
+            &l.f.app,
+            json_req(
+                "POST",
+                "/api/v1/auth/logout",
+                "",
+                Some(&cookie),
+                Some(&csrf),
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+        assert_eq!(close_of(&mut ws).await.0, 4003);
+        l.f.cancel.cancel();
+    }
+}

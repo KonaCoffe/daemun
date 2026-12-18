@@ -1,0 +1,47 @@
+# cargo-deny: what the dependency graph may contain (docs/DESIGN.md §4, §14).
+# Run `cargo deny check` from the repository root.
+
+[graph]
+# Daemun ships for Windows only; crates that only other platforms pull in are not shipped.
+targets = ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "aarch64-pc-windows-msvc"]
+all-features = false
+
+[licenses]
+# The allow-list of §4. A crate may be dual-licensed; one allowed choice is enough.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+exceptions = [
+    # Reached only through rust-embed-impl, a proc-macro: it runs at compile time and is not
+    # linked into daemun.exe. The notice lists it anyway.
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+]
+
+[licenses.private]
+# The workspace crates are MIT but not published.
+ignore = true
+
+[advisories]
+# Every RustSec advisory fails the check unless it is listed here with a reason.
+ignore = []
+unmaintained = "workspace"
+yanked = "deny"
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

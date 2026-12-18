@@ -1,0 +1,408 @@
+// Mirrors crates/daemun-core/src/api.rs field for field; change both together.
+
+export type RunMode = "foreground" | "service";
+
+export type FirewallState =
+  | { state: "unmanaged" }
+  | { state: "in_sync"; rule: string }
+  | { state: "out_of_sync"; reason: string }
+  | { state: "overridden_by_policy" }
+  | { state: "no_permission" };
+
+export interface Status {
+  version: string;
+  listen_addr: string;
+  port: number;
+  /** False while the gate is closed: no new connections, running sessions continue. */
+  gate_open: boolean;
+  sessions: number;
+  uptime_secs: number;
+  host_key_fingerprint: string;
+  firewall: FirewallState;
+  run_mode: RunMode;
+  /** Outcome of the most recent self-update or rollback; null when none has run. */
+  last_update?: LastUpdate | null;
+}
+
+export type UpdatePhase = "prepared" | "stopped" | "swapped" | "started" | "verified" | "rolled-back" | "failed";
+
+export interface LastUpdate {
+  kind: "update" | "rollback";
+  from: string;
+  to: string;
+  phase: UpdatePhase;
+  error: string | null;
+  finished_unix: number | null;
+}
+
+/** Letters of "rwdm": read, write, delete/rename, mkdir. */
+export type Perm = string;
+
+/** "10GB", "512MB", or a plain byte count; 1024-based. */
+export type ByteSize = string | number;
+
+/** A shared folder placed in a user's tree. */
+export interface Mount {
+  path: string;
+  share: string;
+  sub?: string | null;
+  perm: Perm;
+}
+
+export interface UserInfo {
+  name: string;
+  home: string;
+  perm: Perm;
+  enabled: boolean;
+  /** May open a shell or run commands over SSH, as the service's account. */
+  shell: boolean;
+  /** Limit for the home, if any. */
+  quota: ByteSize | null;
+  /** Bytes used in the home; known only when it has a limit. */
+  used: number | null;
+  mounts: Mount[];
+}
+
+export interface NewUser {
+  name: string;
+  password: string;
+  home: string;
+  perm: Perm;
+  shell?: boolean;
+  quota?: ByteSize | null;
+  mounts?: Mount[];
+}
+
+export type ImportMode = "merge" | "replace";
+
+export interface RowError {
+  /** Line in the file, the header being line 1. */
+  line: number;
+  message: string;
+}
+
+export interface MountChange {
+  user: string;
+  added: Mount[];
+  changed: Mount[];
+  removed: Mount[];
+}
+
+export interface ImportReport {
+  encoding: string;
+  rows: number;
+  errors: RowError[];
+  changes: MountChange[];
+  applied: boolean;
+}
+
+export interface UserPatch {
+  password?: string | null;
+  home?: string | null;
+  perm?: Perm | null;
+  enabled?: boolean | null;
+  shell?: boolean | null;
+  /** New home limit; "0" removes it. */
+  quota?: ByteSize | null;
+}
+
+/** A remote option's value, as the server stores it (only non-default options are listed). */
+export type OptValue = string | number | boolean | string[];
+
+export type ShareKind =
+  | { kind: "local"; path: string }
+  | ({ kind: "ftp"; host: string; user?: string; [opt: string]: OptValue | undefined })
+  | ({ kind: "sftp"; host: string; user: string; host_key?: string; [opt: string]: OptValue | undefined });
+
+/** Passwords and keys on their way to the server; never sent back. */
+export interface ShareSecrets {
+  password?: string;
+  /** The text of an OpenSSH private key file. */
+  key?: string;
+  key_passphrase?: string;
+}
+
+export type ShareInfo = ShareKind & {
+  name: string;
+  quota: ByteSize | null;
+  /** Bytes used; known only when the share has a limit. */
+  used: number | null;
+  allow_symlink_create: boolean;
+  /** Accounts that mount it. */
+  mounted_by: string[];
+  /** A password is saved (remote shares). */
+  has_password: boolean;
+  /** A private key is saved (SFTP shares). */
+  has_key: boolean;
+  /** Connection state of a remote share; null for a local one. */
+  health: ShareHealth | null;
+};
+
+export type HealthState = "idle" | "connected" | "connecting" | "failed" | "needs_trust" | "disabled";
+
+/** Where a remote share's connection stands (DESIGN §20.1). Times are Unix seconds. */
+export interface ShareHealth {
+  state: HealthState;
+  error: string | null;
+  since_unix: number | null;
+  next_try_unix: number | null;
+  checked_unix: number | null;
+}
+
+export type NewShare = ShareKind & {
+  name: string;
+  quota?: ByteSize | null;
+  allow_symlink_create?: boolean;
+  secrets?: ShareSecrets;
+};
+
+export interface SharePatch {
+  kind?: ShareKind | null;
+  /** Remote option changes; "" restores an option's default. */
+  opts?: Record<string, OptValue> | null;
+  secrets?: ShareSecrets;
+  /** New limit; "0" removes it. */
+  quota?: ByteSize | null;
+  allow_symlink_create?: boolean | null;
+}
+
+export interface ShareTestReport {
+  ok: boolean;
+  steps: { step: string; ok: boolean; message: string | null }[];
+  /** The host key an SFTP server offered, to trust it. */
+  host_key?: string;
+}
+
+export interface SessionInfo {
+  id: number;
+  user: string;
+  peer: string;
+  started_unix: number;
+  /** Bytes the client downloaded. */
+  bytes_sent: number;
+  /** Bytes the client uploaded. */
+  bytes_received: number;
+}
+
+export type PortStep = "bind_new" | "firewall_both" | "self_check" | "stop_old" | "firewall_new";
+
+export const PORT_STEPS: PortStep[] = ["bind_new", "firewall_both", "self_check", "stop_old", "firewall_new"];
+
+export interface AuditQuery {
+  from_unix?: number | null;
+  to_unix?: number | null;
+  user?: string | null;
+  action?: string | null;
+  /** 0 = server default. */
+  limit?: number;
+}
+
+export interface AuditEntry {
+  time_unix: number;
+  action: string;
+  user: string | null;
+  peer: string | null;
+  target: string | null;
+  ok: boolean;
+  detail: string | null;
+}
+
+export type Event =
+  | { type: "session_opened"; session: SessionInfo }
+  | { type: "session_closed"; id: number }
+  | { type: "login_failed"; user: string; peer: string }
+  | { type: "port_step"; port: number; step: PortStep; ok: boolean; message: string | null }
+  | { type: "port_changed"; port: number }
+  | { type: "gate_changed"; open: boolean }
+  | { type: "users_changed" }
+  | { type: "shares_changed" }
+  | { type: "share_health"; name: string; health: ShareHealth };
+
+/** One line of the live log (DESIGN §21). */
+export interface LogLine {
+  seq: number;
+  time_ms: number;
+  level: "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE";
+  target: string;
+  message: string;
+  fields: Record<string, string>;
+}
+
+export interface LogFilter {
+  level?: string;
+  share?: string;
+  user?: string;
+  text?: string;
+}
+
+export interface LogLevelInfo {
+  spec: string;
+  base: string;
+  until_unix: number | null;
+  changeable: boolean;
+}
+
+export type AdminErrorCode = "not_found" | "conflict" | "invalid" | "forbidden" | "not_implemented" | "internal";
+
+export interface AdminError {
+  code: AdminErrorCode;
+  message: string;
+}
+
+// ---- web-only (crates/daemun-web), not in api.rs ----
+
+/** `GET /api/v1/auth/session`, and the body of a successful login. */
+export interface SessionState {
+  admins_exist: boolean;
+  admin: string | null;
+  csrf: string | null;
+  /** May open the web terminal (`daemun admin set <name> --terminal true`). */
+  terminal: boolean;
+}
+
+/** Where a web terminal can open (`GET /api/v1/terminal/targets`). */
+export interface TerminalTarget {
+  /** "server" is the Daemun server itself; an agent is "agent:<name>". */
+  id: string;
+  kind: "server" | "agent";
+  /** The agent's name (agents only). */
+  name?: string;
+}
+
+/** Errors only the web layer returns, in the same `{code, message}` shape. */
+export type WebErrorCode = "unauthorized" | "too_many_attempts";
+
+// ---- client ----
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: AdminErrorCode | WebErrorCode | "network",
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+let csrf: string | null = null;
+let onUnauthorized: () => void = () => {};
+
+export function setCsrf(token: string | null) {
+  csrf = token;
+}
+
+/** Called when a request comes back 401: the session expired or was revoked. */
+export function handleUnauthorized(fn: () => void) {
+  onUnauthorized = fn;
+}
+
+/** A body sent as it is instead of as JSON, e.g. an uploaded file. */
+class RawBody {
+  constructor(
+    readonly data: Blob,
+    readonly type: string,
+  ) {}
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (body instanceof RawBody) headers["Content-Type"] = body.type;
+  else if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (method !== "GET" && csrf) headers["X-Daemun-CSRF"] = csrf;
+  let res: Response;
+  try {
+    res = await fetch("/api/v1" + path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : body instanceof RawBody ? body.data : JSON.stringify(body),
+      credentials: "same-origin",
+    });
+  } catch (e) {
+    throw new ApiError(0, "network", String(e));
+  }
+  if (res.ok) {
+    const text = await res.text();
+    return (text ? JSON.parse(text) : undefined) as T;
+  }
+  let err: { code?: string; message?: string } = {};
+  try {
+    err = await res.json();
+  } catch {
+    // not JSON: a proxy or the dev server answered
+  }
+  const code = (err.code ?? (res.status >= 500 ? "internal" : "invalid")) as ApiError["code"];
+  if (res.status === 401 && path !== "/auth/login") onUnauthorized();
+  throw new ApiError(res.status, code, err.message ?? res.statusText);
+}
+
+export const api = {
+  session: () => request<SessionState>("GET", "/auth/session"),
+  login: (name: string, password: string) => request<SessionState>("POST", "/auth/login", { name, password }),
+  logout: () => request<void>("POST", "/auth/logout"),
+  status: () => request<Status>("GET", "/status"),
+  changePort: (port: number, firewall = true) => request<Status>("PUT", "/port", { port, firewall }),
+  syncFirewall: () => request<FirewallState>("POST", "/firewall/sync"),
+  setGate: (open: boolean) => request<Status>("PUT", "/gate", { open }),
+  users: () => request<UserInfo[]>("GET", "/users"),
+  addUser: (u: NewUser) => request<void>("POST", "/users", u),
+  updateUser: (name: string, patch: UserPatch) =>
+    request<void>("PATCH", "/users/" + encodeURIComponent(name), patch),
+  removeUser: (name: string) => request<void>("DELETE", "/users/" + encodeURIComponent(name)),
+  setMounts: (name: string, mounts: Mount[]) =>
+    request<void>("PUT", "/users/" + encodeURIComponent(name) + "/mounts", mounts),
+  /** Checks (`dryRun`) or applies a CSV of account mounts; the server works out the encoding. */
+  importMounts: (file: Blob, mode: ImportMode, dryRun: boolean) =>
+    request<ImportReport>("POST", `/mounts/import?mode=${mode}&dry_run=${dryRun}`, new RawBody(file, "text/csv")),
+  exportMountsUrl: (user?: string) => "/api/v1/mounts/export" + (user ? "?user=" + encodeURIComponent(user) : ""),
+  shares: () => request<ShareInfo[]>("GET", "/shares"),
+  addShare: (s: NewShare) => request<void>("POST", "/shares", s),
+  updateShare: (name: string, patch: SharePatch) =>
+    request<void>("PATCH", "/shares/" + encodeURIComponent(name), patch),
+  removeShare: (name: string, force = false) =>
+    request<void>("DELETE", "/shares/" + encodeURIComponent(name) + (force ? "?force=true" : "")),
+  logStreamUrl: (f: LogFilter) => {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(f)) if (v) q.set(k, v);
+    return "/api/v1/logs/stream" + (q.size ? "?" + q : "");
+  },
+  logLevel: () => request<LogLevelInfo>("GET", "/logs/level"),
+  terminalTargets: () => request<TerminalTarget[]>("GET", "/terminal/targets"),
+  /** The terminal's WebSocket address; the session cookie and Origin go with it. */
+  terminalUrl: (target: string, cols: number, rows: number) => {
+    const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+    const q = new URLSearchParams({ target, cols: String(cols), rows: String(rows) });
+    return `${scheme}//${location.host}/api/v1/terminal?${q}`;
+  },
+  setLogLevel: (spec: string | null, minutes: number | null) =>
+    request<LogLevelInfo>("PUT", "/logs/level", { spec, minutes }),
+  reconnectShare: (name: string) =>
+    request<ShareHealth>("POST", "/shares/" + encodeURIComponent(name) + "/reconnect"),
+  testShare: (name: string) => request<ShareTestReport>("POST", "/shares/" + encodeURIComponent(name) + "/test"),
+  trustShare: (name: string, host_key: string) =>
+    request<void>("POST", "/shares/" + encodeURIComponent(name) + "/trust", { host_key }),
+  quotaRescan: () => request<void>("POST", "/quota/rescan"),
+  sessions: () => request<SessionInfo[]>("GET", "/sessions"),
+  kickSession: (id: number) => request<void>("DELETE", "/sessions/" + id),
+  audit: (q: { from?: number; to?: number; user?: string; action?: string; limit?: number }) => {
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") params.set(k, String(v));
+    return request<AuditEntry[]>("GET", "/audit?" + params);
+  },
+};
+
+/** Korean text for an error, keeping the server's message for detail. */
+export function describeError(e: unknown): string {
+  if (!(e instanceof ApiError)) return "알 수 없는 오류가 났습니다: " + String(e);
+  const lead: Record<ApiError["code"], string> = {
+    not_found: "찾을 수 없습니다.",
+    conflict: "이미 있거나 다른 작업과 겹칩니다.",
+    invalid: "입력한 값을 확인하세요.",
+    forbidden: "이 작업은 허용되지 않습니다.",
+    not_implemented: "이 기능은 아직 서버에 들어 있지 않습니다.",
+    internal: "서버에서 오류가 났습니다.",
+    unauthorized: "로그인이 필요합니다.",
+    too_many_attempts: "로그인 실패가 너무 많습니다. 10분 뒤에 다시 시도하세요.",
+    network: "서버에 연결할 수 없습니다.",
+  };
+  return `${lead[e.code] ?? "오류가 났습니다."} (${e.message})`;
+}

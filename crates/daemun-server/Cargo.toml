@@ -1,0 +1,39 @@
+[package]
+name = "daemun-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+daemun-core.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+rand.workspace = true
+tracing.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true
+tracing-subscriber.workspace = true
+suppaftp.workspace = true
+encoding_rs.workspace = true
+tokio-rustls.workspace = true
+rustls-native-certs.workspace = true
+ring.workspace = true
+socket2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+libunftp = { version = "0.27", default-features = false, features = ["ring"] }
+unftp-sbe-fs = "0.4"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_System_Com", "Win32_UI_Shell"] }
