@@ -151,7 +151,7 @@ daemun/                       # 저장소 루트
 daemun [--data-dir <DIR>] ...                         # 데이터 폴더 (또는 DAEMUN_DATA_DIR)
 daemun run                [--port <PORT>]             # 단독 실행 (콘솔, Ctrl+C로 종료). --port는 이번 실행만
 daemun service install|uninstall|start|stop|restart|status   # install은 LocalSystem으로 등록
-daemun service update <exe> [--sha256 <hex>] [--allow-downgrade] | --rollback | --status   # §22
+daemun service update <exe> --sha256 <hex> [--allow-downgrade] | --rollback | --status   # §22
 
 daemun status                                         # 포트, 세션 수, 대문, 버전, 마지막 업데이트
 daemun port get
@@ -204,7 +204,12 @@ daemun agent add|list|del|rekey|update ...            # §18
 ├─ backup\<시각>\            # 셀프 업데이트 전 설정 백업 (§22)
 └─ update\state.json         # 셀프 업데이트 진행 상태 (§22)
 ```
-ACL: `SYSTEM`, `Administrators` 모든 권한 / 그 외 접근 없음(`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`). 서비스 설치 때 설정한다. 로그 파일은 30개까지 남긴다.
+ACL: `SYSTEM`, `Administrators` 모든 권한 / 그 외 접근 없음(`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`). 로그 파일은 30개까지 남긴다.
+
+- 서비스 설치 때만이 아니라 **폴더에 무언가를 쓰는 모든 경로가 쓰기 전에** 잠근다(`acl::secure_data_dir`): `daemun run`, `user`·`share`·`port`·`firewall`·`admin`(서버가 없으면 파일을 직접 고친다), `hostkey`, 서비스 시작, 에이전트의 `enroll`·`run`·서비스 시작. 없으면 만든다. `ProgramData`는 `Users`에게 읽기와 만들기를 물려주므로, 잠그기 전에 쓰면 호스트 키와 계정 파일을 다른 사용자가 읽을 수 있다.
+- 권한 상승 상태(또는 SYSTEM)면 소유자를 `Administrators`로 바꾼다. 권한 상승 없이 실행하면 소유자는 그대로 두고 실행한 계정에도 모든 권한을 준다. 그러지 않으면 자기 폴더를 읽지 못한다. 이때 폴더 소유자가 실행한 계정도 관리자도 아니면 거부한다(소유자는 언제든 잠금을 풀 수 있다).
+- 잠근 뒤 `SYSTEM`·`Administrators`·`TrustedInstaller`(권한 상승 없이 실행했으면 실행한 계정도)가 아닌 소유자의 파일이 있으면 믿지 않고 거부한다. 관리자가 아닌 사용자가 미리 넣어 둔 계정이나 호스트 키일 수 있다. 서비스는 이때 시작하지 않는다.
+- 이미 잠긴 폴더(소유자가 맞고 ACL이 같음)는 소유자와 ACL만 읽고 넘어간다. 그래서 명령마다 불러도 싸다.
 
 ### 7.2 `config.toml`
 ```toml
@@ -387,6 +392,8 @@ pub trait Firewall {
 
 - `tokio::net::windows::named_pipe`, 이름 `\\.\pipe\daemun-ctl`.
 - **보안 설명자**: `SYSTEM`, `Administrators`, 소유자만 연결 가능 (`D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)`). 원격 접속 거부(`PIPE_REJECT_REMOTE_CLIENTS`).
+- **선점 방지**: 서버는 첫 인스턴스(`FILE_FLAG_FIRST_PIPE_INSTANCE`)를 만들지 못하면 시작하지 않는다. SSH 포트보다 먼저 만든다. 다른 Daemun이 이미 돌고 있거나 다른 프로그램이 이름을 먼저 차지한 경우다.
+- CLI는 연결한 뒤 `GetNamedPipeServerProcessId`로 파이프를 연 프로세스를 찾고, 그 토큰이 SYSTEM이거나 `Administrators`가 켜진(권한 상승) 토큰이거나 CLI와 같은 계정일 때만 요청을 보낸다. 아니면 아무것도 보내지 않고 오류를 낸다. 관리자가 아닌 사용자가 이름을 먼저 차지해 비밀번호가 담긴 요청을 받는 것을 막는다.
 - 프로토콜: 요청 하나에 응답 하나인 JSON (`serde_json`).
 - 요청(`daemun_core::ipc::Request`): `Status`, `UserList`, `UserAdd`, `UserUpdate`, `UserDel`, `SessionList`, `SessionKick`, `SetPort`, `FirewallSync`, `SetGate`, `ConfigReload`, `Audit`, `ShareList`, `ShareAdd`, `ShareUpdate`, `ShareDel`, `ShareTest`, `ShareTrust`, `ShareReconnect`, `UserMounts`, `QuotaRescan`, `MountImport`, `MountExport`, `LogSince`, `LogLevel`, 에이전트 관리(§18)와 업데이트 보고(§22).
 
@@ -460,11 +467,17 @@ pub trait Firewall {
 | 경로 탈출 | Vfs 검사(§8.3)가 유일한 방어선 — 탈출 시도 통합 테스트로 고정 |
 | 셸을 통한 권한 상승 | 셸/exec는 `shell` 권한 계정만(기본 꺼짐, 감사 기록, 회수 시 즉시 끊김), 포워딩 거부 (§17) |
 | 에이전트 경유 접근 | `direct-tcpip`은 등록된 에이전트 이름만, 계정별 허용 목록. 대상 서버 범위는 에이전트 설정(내보내기·`--shell`)이 최종 결정 (§18.4–18.5) |
-| 관리 채널 악용 | 파이프 ACL 관리자 전용·원격 거부 / 웹은 기본 루프백, 외부 노출 시 TLS 필수, 관리자 계정 분리 |
+| 관리 채널 악용 | 파이프 ACL 관리자 전용·원격 거부, 첫 인스턴스 필수·CLI가 서버 프로세스 확인 (§11) / 웹은 기본 루프백, 외부 노출 시 TLS 필수, 관리자 계정 분리 |
 | 웹 공격 (CSRF, XSS, 클릭재킹) | SameSite=Strict + CSRF 헤더, 엄격한 CSP, `X-Frame-Options: DENY`, WebSocket은 `Origin` 검사 |
-| 설정 파일 탈취 | ProgramData 폴더 ACL, 해시만 저장, 원격 비밀은 DPAPI |
+| 설정 파일 탈취 | 모든 실행 방식에서 쓰기 전에 데이터 폴더 ACL 잠금 (§7.1), 해시만 저장, 원격 비밀은 DPAPI (§16.9) |
+| 업데이트 파일 바꿔치기 | `service update`는 릴리스의 SHA-256(`--sha256`)이 필수, 설치 폴더 사본을 검사 (§22) |
 | 약한 알고리즘 | SHA-1 키 교환, CBC, SHA-1 MAC 없음 (russh 기본 목록, §5) |
 | 호스트 키 위조 | 첫 실행 시 생성, 지문을 CLI/웹 UI에서 확인 가능 |
+
+**관리자와 같은 권한**: 다음은 모두 사실상 서버 관리자(LocalSystem) 권한이다. 서버를 관리해도 되는 사람에게만 준다.
+- `shell` 권한이 있는 SSH 계정. 명령이 서비스 계정(LocalSystem)으로 돈다(§17).
+- **모든** 웹 콘솔 관리자. `terminal` 권한(§24)이 없어도 계정에 `shell` 권한을 주거나, 홈 폴더와 공유 폴더를 서버의 아무 경로에나 둘 수 있다.
+- `terminal` 권한이 있는 웹 콘솔 관리자(§24).
 
 ---
 
@@ -474,7 +487,7 @@ pub trait Firewall {
 - 릴리스 프로필: `lto = "thin"`, `codegen-units = 1`, `strip = true`. `panic`은 기본값(`unwind`)이라 세션 하나의 패닉이 전체를 죽이지 않는다.
 - 빌드 순서: `npm ci && npm run build` (web/) → `cargo build --release`. `web/dist`가 없으면 `daemun-web`의 `build.rs`가 안내 메시지와 함께 실패한다.
 - 배포 형태: zip(포터블: `daemun.exe`, `daemun-agent.exe`, LICENSE, THIRDPARTY.md)과 해시 파일. MSI는 없다.
-- CI: GitHub Actions `ci.yml` 하나(`windows-latest`). 문서만 바뀐 경우(`*.md`, `docs/`, `design/`, `LICENSE`)를 뺀 모든 push·PR에 `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo deny check`, `svelte-check`, npm 라이선스 검사. `v*` 태그면 패키징한 뒤 GitHub 릴리스 **초안**을 만든다.
+- CI: GitHub Actions `ci.yml` 하나(`windows-latest`). 외부 액션은 커밋 SHA로 고정하고 주석에 태그를 적는다. 태그 이름 같은 `github.*` 값은 `run:` 스크립트에 직접 넣지 않고 `env:`로 넘긴다. 문서만 바뀐 경우(`*.md`, `docs/`, `design/`, `LICENSE`)를 뺀 모든 push·PR에 `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo deny check`, `svelte-check`, npm 라이선스 검사. `v*` 태그면 패키징한 뒤 GitHub 릴리스 **초안**을 만든다.
 - 통합 테스트: 테스트에서 서버를 임의 포트로 띄우고 russh 클라이언트 + russh-sftp 클라이언트로 업로드/다운로드/경로 탈출 시도(`..`, `\`, `:`, `CON`, 정션)를 검증.
 
 **라이선스 검사와 고지**
@@ -818,7 +831,9 @@ perm  = "rw"
 
 ### 16.9 비밀 정보
 
-- 원격 비밀번호와 키는 `shares.toml`에 **DPAPI 기계 범위**(`CryptProtectData` + `CRYPTPROTECT_LOCAL_MACHINE`)로 암호화해 `dpapi:` 접두어를 붙여 저장한다.
+- 원격 비밀번호와 키는 `shares.toml`에 **DPAPI 기계 범위**(`CryptProtectData` + `CRYPTPROTECT_LOCAL_MACHINE`)와 Daemun 고유 엔트로피로 암호화해 `dpapi:v2:` 접두어를 붙여 저장한다.
+  - 0.1.0은 엔트로피 없이 `dpapi:<base64>`로 저장했다. 이 PC의 어느 프로그램이든 호출 한 번으로 열 수 있는 형태다. 이 값도 그대로 읽고, 다음에 `shares.toml`을 저장할 때 v2로 다시 감싼다(다른 PC에서 가져와 열리지 않는 값은 그대로 둔다). 다시 감싼 공유는 지문(fingerprint)이 한 번 바뀌어 열린 원격 핸들이 한 번 정리된다.
+  - 엔트로피는 `daemun.exe` 안에 있으므로 exe를 읽을 수 있는 로컬 사용자는 여전히 열 수 있다. 문턱을 높일 뿐이다.
   - 1차 보호는 파일 ACL(§7.1)이다. DPAPI는 파일이 다른 PC로 복사됐을 때를 막는다.
   - 이 PC의 관리자는 복호화할 수 있다. 관리자에게서 숨기는 것은 목표가 아니다.
 - 비밀번호·키는 `secrets` 필드로만 오가고 `--opt` 옵션으로는 받지 않는다. `shares.toml`에 직접 적은 평문은 읽을 때 DPAPI로 감싸 다시 쓴다.
@@ -878,7 +893,7 @@ perm  = "rw"
 - 계정 설정 `shell`(기본 `false`). CLI `daemun user add <name> --shell`, `daemun user set <name> --shell true|false`, 웹 계정 편집의 "SSH 셸과 명령 실행 허용", API `shell` 필드.
 - 권한은 로그인 때가 아니라 **채널을 열 때마다** 현재 계정 정보로 확인한다. 꺼진 계정은 `channel_failure`와 감사 `shell-denied`.
 - 권한을 **켜져 있다가 끌 때만** 그 계정의 세션을 모두 끊는다(열린 셸 포함). 다른 항목만 바꾼 저장은 아무도 끊지 않는다.
-- 명령은 **서비스 계정(LocalSystem)으로** 실행된다. 이 권한은 사실상 서버 관리자 권한이라서 화면과 CLI 도움말에 그렇게 적는다.
+- 명령은 **서비스 계정(LocalSystem)으로** 실행된다. 이 권한은 사실상 서버 관리자 권한이라서 화면과 CLI 도움말에 그렇게 적는다. 이 권한을 줄 수 있는 웹 콘솔 관리자도 모두 마찬가지다(§13).
 
 **실행**
 - `exec`: `%ComSpec% /d /s /c "<명령>"`. 명령은 받은 그대로 넘긴다(다시 따옴표로 감싸면 파이프·리디렉션이 깨짐). stdout은 데이터, stderr는 확장 데이터(1), 종료 코드는 `exit-status`.
@@ -1036,12 +1051,12 @@ perm  = "rw"
 
 **흐름**
 1. 새 `daemun.exe`를 SFTP로 자기 홈에 올린다.
-2. `ssh ops@server "daemun service update C:\sftp\ops\daemun.exe [--sha256 <값>] [--allow-downgrade]"`.
+2. `ssh ops@server "daemun service update C:\sftp\ops\daemun.exe --sha256 <값> [--allow-downgrade]"`. 새 exe에는 `--sha256`이 필수다. 없으면 릴리스의 `.sha256` 파일 값을 주라는 오류를 낸다. 새 exe는 LocalSystem으로 돌므로, 올리는 도중 바뀐 파일을 받지 않게 한다.
 3. 설치된 exe 경로와 `--data-dir`은 CLI 자신이 아니라 서비스에 등록된 명령줄(SCM `query_config`)에서 얻고, `CommandLineToArgvW` 규칙으로 나눈다. 설치된 버전은 설치된 exe의 `--version`을 실행해 읽는다. 서비스 exe 이름은 `daemun.exe`여야 한다(아니면 거부). 설치 폴더와 exe에 `install`과 같은 검사(`refuse_if_changeable`)를 다시 한다. 폴더 권한이 바뀌었으면 거부한다.
 4. 후보를 **먼저** 설치 폴더에 `daemun.new.exe`로 복사하고, 모든 검사는 그 사본에 한다. 홈에 올린 파일은 검사한 뒤에도 바뀔 수 있으므로 검사한 파일과 실행할 파일을 같게 한 것이다. 홈의 파일을 그 자리에서 바꿔 끼우지 않는 것도 `install`이 요구하는 폴더 보호를 우회하지 않기 위해서다. 검사에 실패하면 사본을 지운다.
    - 파일 앞이 `MZ`이고 PE 기계 형식이 이 빌드의 CPU(x64 `0x8664`, arm64 `0xAA64`)인지.
    - `<새 exe> --version`의 출력 `daemun X.Y.Z`를 semver로 읽어 지금보다 높은지(`--allow-downgrade`면 낮거나 같아도 됨).
-   - SHA-256을 계산하고, `--sha256`을 줬으면 비교한다.
+   - SHA-256을 계산해 `--sha256`과 비교한다.
 5. `config.toml`·`users.toml`·`shares.toml`·`agents.toml`을 `backup\<시각>\`에 복사한다. 새 버전이 형식을 바꿔 다시 써도 되돌릴 수 있게.
 6. 분리된 도우미 프로세스(숨은 하위 명령 `daemun service update-apply <id>`)가 이어받는다. §17의 재시작과 같은 `spawn_detached`(`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`, 상속 핸들 없음)로 띄우고, 결과는 `logs\update.log`에 남는다. 도우미는 바꾸기 전의 설치된 `daemun.exe`로 실행한다. 실행 중인 exe도 이름은 바꿀 수 있으므로 자기 자신을 `daemun.old.exe`로 옮겨도 계속 돈다. 되돌리기 코드가 새 버전의 코드에 의존하지 않게 하려는 것이다.
    1. 서비스 중지
