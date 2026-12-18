@@ -18,7 +18,8 @@ pub struct UpdateArgs {
     /// The new daemun.exe, for example one uploaded over SFTP (a real Windows path)
     #[arg(required_unless_present_any = ["rollback", "status"])]
     pub exe: Option<PathBuf>,
-    /// Refuse the file unless its SHA-256 is this (64 hex digits)
+    /// The SHA-256 the release publishes for this exe (64 hex digits); required with <EXE>,
+    /// and the file is refused unless it matches
     #[arg(long, conflicts_with_all = ["rollback", "status"])]
     pub sha256: Option<String>,
     /// Install a version that is not newer than the installed one
@@ -35,6 +36,14 @@ pub struct UpdateArgs {
 pub fn run(dir: &DataDir, args: UpdateArgs) -> anyhow::Result<()> {
     if args.status {
         return show_status(&service_data_dir(dir)?);
+    }
+    // The new exe runs as LocalSystem; a file swapped on its way to the server must not.
+    if args.exe.is_some() && args.sha256.is_none() {
+        bail!(
+            "pass the release's SHA-256 with --sha256 <64 hex digits>: the value for this exe \
+             in daemun-<version>-<arch>-windows.sha256 on the release page. The file is \
+             installed only if it matches"
+        );
     }
     imp::start(dir, args)
 }
@@ -625,6 +634,20 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["config.toml", "users.toml"]);
+    }
+
+    #[test]
+    fn an_exe_without_its_sha256_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args = UpdateArgs {
+            exe: Some(tmp.path().join("daemun.exe")),
+            sha256: None,
+            allow_downgrade: false,
+            rollback: false,
+            status: false,
+        };
+        let err = run(&DataDir::new(tmp.path()), args).unwrap_err();
+        assert!(err.to_string().contains("--sha256"), "{err}");
     }
 
     #[test]
