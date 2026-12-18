@@ -1,18 +1,16 @@
-# Security Policy
+# 보안 정책
 
-## Supported versions
+## 지원하는 버전
 
-Daemun is in early development (milestone M1). Security fixes go into `main` and the latest release.
+보안 수정은 `main`과 최신 릴리스에 들어가요. 이전 릴리스에는 따로 고쳐 넣지 않으니 최신 릴리스로 업데이트하세요.
 
-## Reporting a vulnerability
+## 취약점 알리기
 
-Please **do not** open a public issue. Use GitHub's
-[private vulnerability reporting](https://github.com/KonnaCoffe/daemun/security/advisories/new) instead, with:
+공개 이슈로 올리지 마세요. GitHub의
+[비공개 취약점 신고](https://github.com/KonnaCoffe/daemun/security/advisories/new)로 다음 내용을 보내 주세요.
 
-- the affected version or commit,
-- steps to reproduce (for example, the SFTP path or client commands you used), and
-- the impact you expect (for example, reading a file outside an account's home folder, or logging in without
-  a valid password).
+- 영향을 받는 버전이나 커밋
+- 재현 방법(예: 사용한 SFTP 경로나 클라이언트 명령)
+- 예상되는 영향(예: 계정 홈 폴더 밖의 파일을 읽음, 올바른 비밀번호 없이 로그인함)
 
-You should get a first answer within a week. Once a fix is released we will credit you in the advisory,
-unless you prefer to stay anonymous.
+일주일 안에 첫 답을 드려요. 수정이 릴리스되면 원하지 않는 경우를 빼고 보안 권고에 신고자 이름을 올려요.
