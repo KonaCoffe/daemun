@@ -13,6 +13,7 @@ use axum::{Extension, Json, Router, middleware};
 use daemun_core::api::{
     AdminError, AuditQuery, FirewallState, NewShare, NewUser, SharePatch, Status, UserPatch,
 };
+use daemun_core::shares::ShareKind;
 use daemun_core::users::Mount;
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
@@ -193,19 +194,46 @@ async fn list_users(State(s): State<AppState>) -> impl IntoResponse {
     Json(s.admin.list_users())
 }
 
+/// Rights that reach as far as the service account (LocalSystem): a folder of the server's
+/// choosing as a home or share, a shell, `ssh -J` to agents. Only an administrator with the
+/// terminal right, itself a server administrator's right, may hand them out (§24).
+fn server_admin(s: &AppState, admin: &str, what: &str) -> ApiResult<()> {
+    let admins = s.admins.load().map_err(AdminError::from)?;
+    if admins.get(admin).is_some_and(|a| a.terminal) {
+        Ok(())
+    } else {
+        Err(AdminError::Forbidden(format!(
+            "{what} needs the terminal right: it reaches as far as the service account"
+        ))
+        .into())
+    }
+}
+
 async fn add_user(
     State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
     JsonBody(user): JsonBody<NewUser>,
 ) -> ApiResult<StatusCode> {
+    server_admin(&s, &admin, "choosing an account's home folder")?;
     s.admin.add_user(user).await?;
     Ok(StatusCode::CREATED)
 }
 
 async fn update_user(
     State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
     Path(name): Path<String>,
     JsonBody(patch): JsonBody<UserPatch>,
 ) -> ApiResult<StatusCode> {
+    if patch.home.is_some() {
+        server_admin(&s, &admin, "choosing an account's home folder")?;
+    }
+    if patch.shell == Some(true) {
+        server_admin(&s, &admin, "giving an account a shell")?;
+    }
+    if patch.agents.as_ref().is_some_and(|a| !a.is_empty()) {
+        server_admin(&s, &admin, "letting an account reach agents")?;
+    }
     s.admin.update_user(&name, patch).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -281,17 +309,25 @@ async fn list_shares(State(s): State<AppState>) -> impl IntoResponse {
 
 async fn add_share(
     State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
     JsonBody(share): JsonBody<NewShare>,
 ) -> ApiResult<StatusCode> {
+    if matches!(share.kind, ShareKind::Local { .. }) {
+        server_admin(&s, &admin, "sharing a folder of this server")?;
+    }
     s.admin.add_share(share).await?;
     Ok(StatusCode::CREATED)
 }
 
 async fn update_share(
     State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
     Path(name): Path<String>,
     JsonBody(patch): JsonBody<SharePatch>,
 ) -> ApiResult<StatusCode> {
+    if matches!(patch.kind, Some(ShareKind::Local { .. })) {
+        server_admin(&s, &admin, "sharing a folder of this server")?;
+    }
     s.admin.update_share(&name, patch).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -425,20 +461,32 @@ async fn query_audit(
     Ok(Json(s.admin.query_audit(&q)?))
 }
 
+/// When a stream ends: at shutdown, when the session expires, or once the session is no
+/// longer good (logout, the admin removed or given a new password), checked as often as an
+/// open terminal checks its right.
+async fn stream_end(s: AppState, token: String, expires: Instant) {
+    let mut check = tokio::time::interval(s.terminal_check);
+    loop {
+        tokio::select! {
+            _ = s.cancel.cancelled() => return,
+            _ = tokio::time::sleep_until(expires.into()) => return,
+            _ = check.tick() => {
+                if !matches!(auth::live_session(&s, &token), Ok(Some(_))) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Every `Event` as one JSON `data:` line. A `resync` event means some were dropped
-/// (the reader lagged) and the page should refetch. Ends at shutdown or when the session
-/// expires, so neither waits on an open stream.
+/// (the reader lagged) and the page should refetch. Ends with [`stream_end`].
 async fn events(
     State(s): State<AppState>,
     Extension(expires): Extension<Instant>,
+    Extension(auth::SessionToken(token)): Extension<auth::SessionToken>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    let cancel = s.cancel.clone();
-    let end = async move {
-        tokio::select! {
-            _ = cancel.cancelled() => {}
-            _ = tokio::time::sleep_until(expires.into()) => {}
-        }
-    };
+    let end = stream_end(s.clone(), token, expires);
     let stream = BroadcastStream::new(s.admin.subscribe())
         .map(|item| {
             Ok(match item {
@@ -460,6 +508,7 @@ async fn events(
 async fn log_stream(
     State(s): State<AppState>,
     Extension(expires): Extension<Instant>,
+    Extension(auth::SessionToken(token)): Extension<auth::SessionToken>,
     query: Result<Query<daemun_core::api::LogFilter>, axum::extract::rejection::QueryRejection>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>> {
     let Query(filter) = query.map_err(|e| AdminError::Invalid(e.body_text()))?;
@@ -473,13 +522,7 @@ async fn log_stream(
             .json_data(l)
             .unwrap_or_else(|_| SseEvent::default().event("skipped").data("1"))
     };
-    let cancel = s.cancel.clone();
-    let end = async move {
-        tokio::select! {
-            _ = cancel.cancelled() => {}
-            _ = tokio::time::sleep_until(expires.into()) => {}
-        }
-    };
+    let end = stream_end(s.clone(), token, expires);
     let first: Vec<Result<SseEvent, Infallible>> = backlog.iter().map(|l| Ok(line(l))).collect();
     let live = BroadcastStream::new(rx).filter_map(move |item| {
         let filter = filter.clone();

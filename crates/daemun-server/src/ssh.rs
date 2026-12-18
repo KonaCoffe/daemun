@@ -53,6 +53,18 @@ struct AgentLogin {
     token: Option<String>,
     /// Its tunnel registration, once it asked for `tcpip-forward`.
     conn: Option<u64>,
+    /// The identity key it logged in with. Checked again before the tunnel is attached: a
+    /// connection made with a key that was since replaced (rekey) or removed must not get
+    /// the tunnel by asking for it later.
+    key: Option<PublicKey>,
+}
+
+impl AgentLogin {
+    fn key_still_current(&self, state: &State) -> bool {
+        self.key
+            .as_ref()
+            .is_some_and(|k| state.agents.identity_matches(&self.name, k))
+    }
 }
 
 impl Drop for SshHandler {
@@ -166,6 +178,9 @@ impl SshHandler {
             ("enroll", Some(secret)) => serde_json::from_str::<EnrollRequest>(body)
                 .map_err(anyhow::Error::from)
                 .and_then(|req| self.state.agents.enroll(&agent.name, secret, &req)),
+            ("hello", None) if !agent.key_still_current(&self.state) => Err(anyhow::anyhow!(
+                "the key this connection logged in with was replaced"
+            )),
             ("hello", None) => serde_json::from_str::<Hello>(body)
                 .map_err(anyhow::Error::from)
                 .and_then(|h| self.state.agents.hello(&agent.name, &h)),
@@ -273,6 +288,7 @@ impl russh::server::Handler for SshHandler {
                     name: agent.to_string(),
                     token: Some(password.to_string()),
                     conn: None,
+                    key: None,
                 });
                 return Ok(Auth::Accept);
             }
@@ -335,6 +351,7 @@ impl russh::server::Handler for SshHandler {
             name: Self::agent_name(user).unwrap_or_default().to_string(),
             token: None,
             conn: None,
+            key: Some(key.public_key.clone()),
         });
         Ok(Auth::Accept)
     }
@@ -540,14 +557,16 @@ impl russh::server::Handler for SshHandler {
         if agent.token.is_some() || address != FORWARD_ADDRESS || agent.conn.is_some() {
             return Ok(false);
         }
-        // Removed since it logged in: its key no longer counts.
+        // Removed or given a new key since it logged in: its key no longer counts.
         if !self
             .state
             .agents
             .db()
             .get(&agent.name)
             .is_some_and(|a| a.enrolled())
+            || !agent.key_still_current(&self.state)
         {
+            tracing::warn!(target: "audit", user = %format!("{USER_PREFIX}{}", agent.name), peer = %self.peer, op = "agent-denied", path = "tcpip-forward: the key was replaced or removed");
             return Ok(false);
         }
         *port = 0;

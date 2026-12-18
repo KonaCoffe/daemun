@@ -63,7 +63,10 @@ impl AdminService {
             Some(h) => Some(users::normalize_home(h).map_err(invalid)?),
             None => None,
         };
-        let disable = patch.enabled == Some(false);
+        // A new password is usually a reaction to a leak: whoever logged in with the old one
+        // goes too, as do `ssh -J` hops made under agent rights that changed.
+        let disable =
+            patch.enabled == Some(false) || patch.password.is_some() || patch.agents.is_some();
         // Taking shell rights away also ends the shells already open. Only a change
         // counts: forms send `shell: false` on every save.
         let revoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -223,8 +226,24 @@ impl AdminService {
             cfg.server = live.server.clone();
             *live = cfg;
         }
+        // Accounts edited by hand lose their sessions the same way as through the API.
+        let old = self.state.users();
+        let gone: Vec<String> = old
+            .users()
+            .iter()
+            .filter(|u| match db.get(&u.name) {
+                None => true,
+                Some(n) => {
+                    !n.enabled || (u.shell && !n.shell) || n.hash != u.hash || n.agents != u.agents
+                }
+            })
+            .map(|u| u.name.clone())
+            .collect();
         self.state.replace_shares(shares);
         self.state.replace_users(db);
+        for name in &gone {
+            self.kick_user(name);
+        }
         self.state.emit(Event::SharesChanged);
         self.state.emit(Event::UsersChanged);
         Ok(())

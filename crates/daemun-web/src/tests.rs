@@ -339,6 +339,83 @@ async fn logout_and_admin_removal_end_the_session() {
 }
 
 #[tokio::test]
+async fn on_loopback_only_loopback_host_names_are_answered() {
+    let f = fixture(true).await;
+    for (host, ok) in [
+        ("127.0.0.1:8022", true),
+        ("localhost:8022", true),
+        ("[::1]:8022", true),
+        ("LOCALHOST", true),
+        ("evil.example:8022", false),
+        ("127.0.0.1.evil.example", false),
+    ] {
+        let req = Request::get("/api/v1/auth/session")
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .unwrap();
+        let r = send(&f.app, req).await;
+        assert_eq!(r.status == StatusCode::OK, ok, "{host}: {}", r.status);
+    }
+}
+
+#[tokio::test]
+async fn a_new_admin_password_ends_the_old_sessions() {
+    let f = fixture(true).await;
+    let (cookie, _) = login(&f.app).await;
+    let mut db = AdminDb::load(&f.data.admins_file()).unwrap();
+    db.set_password("root", "another-long-password").unwrap();
+    db.save(&f.data.admins_file()).unwrap();
+    let r = send(&f.app, get("/api/v1/status", Some(&cookie))).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rights_as_wide_as_the_service_need_the_terminal_right() {
+    let f = fixture(true).await;
+    let (cookie, csrf) = login(&f.app).await;
+    let (c, t) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let home = tempfile::tempdir().unwrap();
+    let home = serde_json::to_string(home.path()).unwrap();
+    let user = format!(
+        r#"{{"name":"bob","password":"long-enough-pw","home":{home},"perm":"rwdm","shell":true}}"#
+    );
+    let share = format!(r#"{{"name":"c","kind":"local","path":{home}}}"#);
+    let attempts = [
+        ("POST", "/api/v1/users", user.as_str()),
+        ("POST", "/api/v1/shares", share.as_str()),
+    ];
+    for (method, path, body) in attempts {
+        let r = send(&f.app, json_req(method, path, body, c, t)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let mut db = AdminDb::load(&f.data.admins_file()).unwrap();
+    db.set_terminal("root", true).unwrap();
+    db.save(&f.data.admins_file()).unwrap();
+    for (method, path, body) in attempts {
+        let r = send(&f.app, json_req(method, path, body, c, t)).await;
+        assert_eq!(
+            r.status,
+            StatusCode::CREATED,
+            "{path}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+    }
+    // A shell, a home folder or agents for an existing account: the same right.
+    db.set_terminal("root", false).unwrap();
+    db.save(&f.data.admins_file()).unwrap();
+    for body in [r#"{"shell":true}"#, r#"{"agents":["*"]}"#] {
+        let r = send(&f.app, json_req("PATCH", "/api/v1/users/bob", body, c, t)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}");
+    }
+    let r = send(
+        &f.app,
+        json_req("PATCH", "/api/v1/users/bob", r#"{"enabled":false}"#, c, t),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "other changes stay open");
+}
+
+#[tokio::test]
 async fn event_stream_ends_at_shutdown() {
     let f = fixture(true).await;
     let (cookie, _) = login(&f.app).await;
