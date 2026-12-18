@@ -176,8 +176,8 @@ ssh ops@server "daemun service status"
 ssh ops@server                              # 콘솔의 cmd.exe
 ```
 
-명령은 서비스 계정(LocalSystem)으로, 그 계정의 홈 폴더에서 실행돼요. 그래서 `shell`은 서버를 관리해도 되는
-사람에게만 주세요. 세션에서 시작한 것은 세션이 끝나면 함께 끝나요. SSH에서 서비스를 다시 시작하려면
+명령은 서비스 계정(LocalSystem)으로, 그 계정의 홈 폴더에서 실행돼요. 그래서 `shell` 권한은 사실상 이 서버의
+관리자(LocalSystem) 권한이에요. 서버를 관리해도 되는 사람에게만 주세요. 세션에서 시작한 것은 세션이 끝나면 함께 끝나요. SSH에서 서비스를 다시 시작하려면
 `daemun service restart`를 쓰세요. 세션 밖 프로세스에 재시작을 넘기고 세션이 끊기며, 결과는 데이터 폴더의
 `logs\restart.log`에 남아요. `shell`을 빼면 그 계정의 세션은 바로 끊겨요. `ssh server 명령`은 콘솔이 쓰는
 그대로 출력을 넘기는데, 한국어 Windows에서는 CP949예요. `ssh -t`로 열면 UTF-8로 말하는 콘솔이 돼요.
@@ -192,8 +192,9 @@ daemun service update --status      # 다시 접속한 뒤: 결과와 logs\updat
 daemun service update --rollback    # 마지막 업데이트 전 버전으로
 ```
 
-`shell` 권한이 있는 계정이어야 해요. Daemun은 파일을 설치 폴더로 복사하고 그 사본을 검사해요. 이 CPU용
-Windows 프로그램인지, `--version`이 지금보다 높은 `daemun X.Y.Z`를 찍는지, 해시를 줬다면 같은지 봐요.
+`shell` 권한이 있는 계정이어야 해요. 새 exe를 넣을 때는 `--sha256`을 꼭 줘야 해요. 서비스가 그 파일을
+LocalSystem으로 실행하기 때문이에요. Daemun은 파일을 설치 폴더로 복사하고 그 사본을 검사해요. 이 CPU용
+Windows 프로그램인지, `--version`이 지금보다 높은 `daemun X.Y.Z`를 찍는지, 해시가 같은지 봐요.
 그다음 설정을 `backup\<시각>\`에 백업하고 서비스를 다시 시작해요. 이때 세션이 끊겨요. 새 버전이 30초 안에
 SSH에 응답하고 버전을 알려 주지 않으면 이전 exe와 설정을 되돌려요. 같거나 낮은 버전은 `--allow-downgrade`로 넣어요.
 해시는 릴리스의 `.sha256` 파일에서 가져와요. 서비스의 PATH에 `daemun`이 없으면 전체 경로
@@ -202,6 +203,10 @@ SSH에 응답하고 버전을 알려 주지 않으면 이전 exe와 설정을 �
 ## 설정
 
 데이터는 `%ProgramData%\Daemun`에 있어요. 다른 폴더를 쓰려면 `--data-dir <폴더>`를 주거나 `DAEMUN_DATA_DIR`을 설정하세요.
+
+Daemun은 이 폴더에 무엇이든 쓰기 전에 SYSTEM과 Administrators만 열 수 있게 잠가요. `daemun run`, 서버가 꺼져
+있을 때의 `user`·`share`·`admin` 명령, 첫 실행에서도 마찬가지예요. 관리자 권한 없이 실행하면 그 계정도 열 수
+있게 둬요. 관리자가 아닌 다른 계정이 넣어 둔 파일이 있으면 믿지 않고 멈춰요.
 
 | 파일 | 내용 |
 |---|---|
@@ -233,6 +238,10 @@ hash_concurrency = 0        # 0 = CPU 코어 수의 절반
 
 `daemun.exe`가 관리 콘솔을 `127.0.0.1:8022`에서 직접 제공해서 서버에 따로 설치할 것이 없어요.
 첫 관리자는 `daemun admin add <이름>`으로 만들어요.
+
+웹 콘솔 관리자는 누구나 사실상 서버 관리자(LocalSystem) 권한을 가져요. 계정에 `shell` 권한을 주고, 홈 폴더와
+공유 폴더를 서버의 어느 경로에나 둘 수 있기 때문이에요. `terminal` 권한이 없어도 마찬가지예요. 서버를 관리해도
+되는 사람만 관리자로 만드세요.
 
 <p align="center">
   <img src="docs/images/web-console.png" alt="Daemun 웹 콘솔 대문 화면: 대문 그림, 포트 현판, 접속 중인 세션, 거부된 로그인, 서버 정보" width="820">
