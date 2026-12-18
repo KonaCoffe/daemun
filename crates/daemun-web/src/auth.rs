@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use cookie::{Cookie, SameSite};
-use daemun_core::admins::AdminDb;
+use daemun_core::admins::{Admin, AdminDb};
 use daemun_core::api::AdminError;
 use serde::{Deserialize, Serialize};
 
@@ -65,17 +65,21 @@ pub struct Session {
     pub admin: String,
     pub csrf: String,
     pub expires: Instant,
+    /// The admin's password hash at login: a new password ends the sessions made with the
+    /// old one, which is the point of changing it after a leak.
+    hash: String,
 }
 
 #[derive(Default)]
 pub struct Sessions(Mutex<HashMap<String, Session>>);
 
 impl Sessions {
-    fn create(&self, admin: String, ttl: Duration) -> (String, Session) {
+    fn create(&self, admin: String, hash: String, ttl: Duration) -> (String, Session) {
         let session = Session {
             admin,
             csrf: random_token(),
             expires: Instant::now() + ttl,
+            hash,
         };
         let token = random_token();
         let mut map = self.0.lock().expect("sessions poisoned");
@@ -99,6 +103,25 @@ impl Sessions {
 
     fn remove(&self, token: &str) {
         self.0.lock().expect("sessions poisoned").remove(token);
+    }
+}
+
+/// The session behind `token`, if it is live and its admin still exists with the password
+/// it logged in with; a session that fails this is forgotten. With the admin's entry.
+pub(crate) fn live_session(
+    state: &AppState,
+    token: &str,
+) -> Result<Option<(Session, Admin)>, ApiError> {
+    let Some(session) = state.sessions.get(token) else {
+        return Ok(None);
+    };
+    let admins = state.admins.load().map_err(AdminError::from)?;
+    match admins.get(&session.admin) {
+        Some(a) if same(&a.hash, &session.hash) => Ok(Some((session, a.clone()))),
+        _ => {
+            state.sessions.remove(token);
+            Ok(None)
+        }
     }
 }
 
@@ -185,9 +208,10 @@ pub async fn session(
     headers: HeaderMap,
 ) -> Result<Json<SessionState>, ApiError> {
     let admins = state.admins.load().map_err(AdminError::from)?;
-    let current = cookie_token(&headers)
-        .and_then(|t| state.sessions.get(&t))
-        .and_then(|s| Some((admins.get(&s.admin)?.terminal, s)));
+    let current = match cookie_token(&headers) {
+        Some(t) => live_session(&state, &t)?.map(|(s, a)| (a.terminal, s)),
+        None => None,
+    };
     Ok(Json(SessionState {
         admins_exist: !admins.is_empty(),
         admin: current.as_ref().map(|(_, s)| s.admin.clone()),
@@ -221,21 +245,21 @@ pub async fn login(
     let found = tokio::task::spawn_blocking(move || {
         admins
             .verify(&body.name, &body.password)
-            .map(|a| (a.name.clone(), a.terminal))
+            .map(|a| (a.name.clone(), a.terminal, a.hash.clone()))
     })
     .await
     .map_err(|e| AdminError::Internal(e.to_string()))?;
     // The hash is done: a failed login's delay below must not hold a slot others wait for.
     drop(permit);
 
-    let Some((admin, terminal)) = found else {
+    let Some((admin, terminal, hash)) = found else {
         tracing::warn!(target: "audit", op = "web-login-failed", user = %daemun_core::users::log_name(&name), peer = %ip, path = "");
         tokio::time::sleep(state.fail_delay).await;
         return Err(ApiError::Unauthorized("wrong name or password".into()));
     };
     state.limiter.clear(ip);
     tracing::info!(target: "audit", op = "web-login", user = %admin, peer = %ip, path = "");
-    let (token, session) = state.sessions.create(admin.clone(), state.ttl);
+    let (token, session) = state.sessions.create(admin.clone(), hash, state.ttl);
     let body = SessionState {
         admins_exist: true,
         admin: Some(admin),
@@ -271,12 +295,7 @@ pub async fn require_admin(
     next: Next,
 ) -> Result<Response, ApiError> {
     let token = cookie_token(req.headers()).ok_or(ApiError::unauthorized())?;
-    let session = state.sessions.get(&token).ok_or(ApiError::unauthorized())?;
-    let admins = state.admins.load().map_err(AdminError::from)?;
-    if admins.get(&session.admin).is_none() {
-        state.sessions.remove(&token);
-        return Err(ApiError::unauthorized());
-    }
+    let (session, _) = live_session(&state, &token)?.ok_or(ApiError::unauthorized())?;
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if !safe {
         let sent = req

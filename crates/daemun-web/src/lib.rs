@@ -50,6 +50,8 @@ pub(crate) struct Inner {
     pub terminal_idle: Duration,
     /// How often an open terminal rechecks the session and the admin's right.
     pub terminal_check: Duration,
+    /// Listening on loopback: requests must name a loopback host (see [`loopback_host`]).
+    pub loopback: bool,
 }
 
 pub(crate) type AppState = Arc<Inner>;
@@ -148,7 +150,48 @@ pub(crate) fn new_state(
         terminals,
         terminal_idle: terminal::IDLE,
         terminal_check: terminal::CHECK,
+        loopback: cfg
+            .listen
+            .parse::<SocketAddr>()
+            .is_ok_and(|a| a.ip().is_loopback()),
     })
+}
+
+/// On loopback the console answers only to a loopback host name. A web page whose own name
+/// the attacker points at 127.0.0.1 (DNS rebinding) otherwise talks to the console as a page
+/// of the same origin; its requests still carry the attacker's name in `Host`. A request
+/// without `Host` is no browser's and passes.
+async fn loopback_host(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok());
+    let ok = !state.loopback
+        || host.is_none_or(|h| {
+            let name = match h.rsplit_once(':') {
+                // `[::1]:8022`, `127.0.0.1:8022`, `localhost`
+                Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+                _ => h,
+            };
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "localhost" | "127.0.0.1" | "[::1]"
+            )
+        });
+    if ok {
+        next.run(req).await
+    } else {
+        (
+            axum::http::StatusCode::MISDIRECTED_REQUEST,
+            "this console answers only to localhost",
+        )
+            .into_response()
+    }
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -158,6 +201,10 @@ pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         .nest("/api/v1", api::routes(state.clone()))
         .fallback(assets::serve)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            loopback_host,
+        ))
         .layer(header(header::CONTENT_SECURITY_POLICY, CSP))
         .layer(header(header::X_FRAME_OPTIONS, "DENY"))
         .layer(header(header::REFERRER_POLICY, "no-referrer"))

@@ -79,7 +79,9 @@ fn same_origin(headers: &HeaderMap, uri: &Uri, secure: bool) -> bool {
 
 /// Whether `admin` may (still) use a terminal on the session `token`.
 fn allowed(s: &AppState, admin: &str, token: Option<&str>) -> Result<bool, ApiError> {
-    if token.is_some_and(|t| s.sessions.get(t).is_none()) {
+    if let Some(t) = token
+        && crate::auth::live_session(s, t)?.is_none()
+    {
         return Ok(false);
     }
     let admins = s.admins.load().map_err(AdminError::from)?;
@@ -126,6 +128,21 @@ pub async fn open(
     }
     let target = Target::parse(&q.target)
         .ok_or_else(|| AdminError::NotFound(format!("no terminal target '{}'", q.target)))?;
+    // An agent keeps one set of rights per name, shared by every session under it: a shell
+    // opened under an admin's name would reach an account of that name logged in there too.
+    if matches!(target, Target::Agent(_))
+        && s.admin
+            .list_users()
+            .iter()
+            .any(|u| u.name.eq_ignore_ascii_case(&admin))
+    {
+        tracing::warn!(target: "audit", op = "web-terminal-denied", user = %admin, peer = %peer.ip(), path = %format!("{} (an account has this name)", q.target));
+        return Err(AdminError::Forbidden(format!(
+            "an SFTP account is also named '{admin}'; open agent shells as an administrator \
+             whose name no account uses"
+        ))
+        .into());
+    }
     let ws = match ws {
         Ok(ws) => ws,
         Err(e) => return Ok(e.into_response()),
