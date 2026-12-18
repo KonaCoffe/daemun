@@ -1,6 +1,6 @@
 //! Shared folders, links and quotas over real SFTP (docs/DESIGN.md §16).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use daemun_core::config::Config;
@@ -292,6 +292,8 @@ async fn links_lead_to_the_users_folders_only() {
     std::fs::remove_dir(&gone).unwrap();
     assert!(sftp.write("/dangling/x.txt", b"x").await.is_err());
     assert!(sftp.create_dir("/dangling/d").await.is_err());
+    // Opening the link itself to write must not create its missing target either.
+    assert!(sftp.write("/dangling", b"x").await.is_err());
     assert!(!gone.exists());
 
     // Deleting a link leaves the target alone.
@@ -320,6 +322,36 @@ async fn home_quota_is_enforced_and_freed() {
         "{}",
         usage.used()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn appending_is_charged_to_the_quota() {
+    use tokio::io::AsyncSeekExt;
+    let env = start().await;
+    let mut users = (*env.state.users()).clone();
+    users.set_quota("alice", Some(ByteSize(1000))).unwrap();
+    env.state.replace_users(users);
+    let sftp = sftp(env.port).await;
+
+    // An append handle writes at the end whatever offset it names; offset 0 must not be
+    // taken as "no growth".
+    let mut file = sftp
+        .open_with_flags(
+            "/log.bin",
+            OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::APPEND,
+        )
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        let _ = file.seek(std::io::SeekFrom::Start(0)).await;
+        let _ = file.write_all(&[0u8; 300]).await;
+        let _ = file.flush().await;
+    }
+    let _ = file.shutdown().await;
+    let len = std::fs::metadata(env.home.path().join("log.bin"))
+        .unwrap()
+        .len();
+    assert!(len <= 1000, "{len} bytes written past a 1000-byte quota");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -355,7 +387,33 @@ async fn users_create_links_only_where_allowed() {
         Ok(()) => {
             assert_eq!(sftp.read("/a/b/l.txt").await.unwrap(), b"shared");
             let link = std::fs::read_link(env.pub_dir.path().join("l.txt")).unwrap();
-            assert_eq!(link, PathBuf::from("notice.txt"), "links are relative");
+            // Absolute, so moving the link does not change where it leads.
+            assert!(link.is_absolute(), "{link:?}");
+            assert_eq!(
+                std::fs::canonicalize(&link).unwrap(),
+                std::fs::canonicalize(env.pub_dir.path().join("notice.txt")).unwrap()
+            );
+            sftp.create_dir("/a/b/sub").await.unwrap();
+            sftp.rename("/a/b/l.txt", "/a/b/sub/l.txt").await.unwrap();
+            assert_eq!(sftp.read("/a/b/sub/l.txt").await.unwrap(), b"shared");
+
+            // Never through a shortcut, which could lead anywhere.
+            shortcut(&env.pub_dir.path().join("dir.lnk"), env.outside.path());
+            assert!(
+                sftp.symlink("/a/b/notice.txt", "/a/b/dir.lnk/x.txt")
+                    .await
+                    .is_err()
+            );
+            assert!(!env.outside.path().join("x.txt").exists());
+
+            // A relative link (as 0.1.0 made them) cannot be moved: it would lead elsewhere.
+            std::os::windows::fs::symlink_file("notice.txt", env.pub_dir.path().join("rel.txt"))
+                .unwrap();
+            assert!(
+                sftp.rename("/a/b/rel.txt", "/a/b/sub/rel.txt")
+                    .await
+                    .is_err()
+            );
         }
         // Creating symbolic links needs a privilege that test accounts may lack.
         Err(e) => eprintln!("skipped: {e}"),
