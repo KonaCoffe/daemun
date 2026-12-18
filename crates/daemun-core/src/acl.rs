@@ -58,7 +58,10 @@ pub fn secure_data_dir(path: &Path) -> anyhow::Result<()> {
         );
     }
     let owner = if me.is_none() { "O:BA" } else { "" };
-    win::set_security(path, &format!("{owner}{dacl}"))?;
+    win::set_security(path, &format!("{owner}{dacl}")).with_context(|| match me {
+        None => "cannot lock the data folder".to_string(),
+        Some(_) => "cannot lock the data folder; use an elevated (Administrator) terminal".into(),
+    })?;
     // Locked now, so nothing new can appear. A non-admin may have placed accounts or a host
     // key before; Daemun must not trust them.
     if let Some((found, owner)) = win::foreign_owned_but(path, me.as_deref())? {
