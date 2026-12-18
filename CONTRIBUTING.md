@@ -1,39 +1,51 @@
-# Contributing to Daemun
+# Daemun에 기여하기
 
-Thanks for taking the time to help! Bug reports, docs fixes and ideas are all welcome.
-한국어로 이슈나 PR을 써도 괜찮아요.
+버그 신고, 문서 수정, 아이디어 모두 반가워요. 이슈와 PR은 한국어로 써 주세요.
 
-## Before you start
+## 시작하기 전에
 
-- For anything bigger than a small fix, open an issue first so we can agree on the shape of the change.
-- The design and the plan live in [docs/DESIGN.md](docs/DESIGN.md). If your change makes Daemun behave
-  differently on purpose, update it there too.
-- Report security problems privately (see [SECURITY.md](SECURITY.md)), not in a public issue.
+- 작은 수정이 아니면 먼저 이슈를 열어 바꿀 모양을 맞춰요.
+- 지금 동작은 [docs/DESIGN.md](docs/DESIGN.md)에 적혀 있어요. 동작을 일부러 바꾸면 그 문서도 함께 고쳐 주세요.
+- 웹 콘솔의 색, 글꼴, 그림은 [design/README.md](design/README.md)를 따라요.
+- 보안 문제는 공개 이슈가 아니라 비공개로 알려 주세요([SECURITY.md](SECURITY.md)).
 
-## Development setup
+## 개발 환경
 
-You need Windows and a stable Rust toolchain (1.89 or later).
+Windows, Rust 1.89 이상, Node.js가 필요해요. release 빌드가 웹 콘솔을 실행 파일 안에 넣기 때문에 웹 콘솔을 먼저 빌드해요.
 
 ```powershell
+cd web; npm ci; npm run build; cd ..
 cargo run -p daemun -- --data-dir $env:TEMP\daemun-dev run --port 2299
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all
 ```
 
-Some tests create directory junctions with `cmd /C mklink /J` to check that the home jail holds, so the test suite
-runs on Windows only. Junctions do not need administrator rights.
+PR을 열기 전에 CI가 하는 검사를 직접 돌려 보세요.
 
-## Ground rules
+```powershell
+cd web; npm run check; npm run build; npm run licenses > $null; cd ..
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check
+```
 
-- Keep the dependency direction: `daemun` → `daemun-server` → `daemun-core`. `daemun-core` has no networking.
-- Every path a client sends goes through `Vfs::resolve` before it touches the disk. Don't add a file operation that
-  skips it, and add a test for any new escape you think of.
-- Never take a password as a command-line argument; use the prompt or `--password-stdin`.
-- Shell, `exec` and forwarding stay refused unless the design says otherwise.
+CI는 Windows에서 돌아요. 일부 테스트는 디렉터리 정션(`mklink /J`)과 `.lnk` 바로가기로 홈 감옥을 시험하기
+때문에 Windows에서만 돌고, 정션을 만드는 데 관리자 권한은 필요 없어요.
 
-## Pull requests
+## 지켜 주세요
 
-- One topic per pull request, with a short description of what changes for the user.
-- `cargo test`, `cargo clippy -D warnings` and `cargo fmt --check` should pass.
-- By contributing you agree that your work is released under the [MIT License](LICENSE).
+- 크레이트 의존 방향을 지켜요. `daemun-core`는 다른 크레이트에 의존하지 않고 네트워크 코드도 없어요.
+  `daemun-server`는 core에, `daemun-web`은 core와 server에, 실행 파일인 `daemun`과 `daemun-agent`는 그 아래
+  크레이트에 의존해요.
+- 클라이언트가 보낸 경로는 디스크에 닿기 전에 모두 `Vfs::resolve`를 거쳐요. 이걸 건너뛰는 파일 작업을 더하지
+  말고, 새로 생각난 탈출 방법이 있으면 테스트를 더해 주세요.
+- 비밀번호는 명령 인자로 받지 않아요. 프롬프트나 `--password-stdin`을 써요.
+- 셸과 `exec`는 `shell` 권한을 준 계정에만, 웹 터미널은 `terminal` 권한을 준 관리자에게만 열어요.
+  `direct-tcpip`은 계정이 쓸 수 있는 등록된 에이전트로만, `tcpip-forward`는 등록된 에이전트 자신의 터널만
+  받아요. 그 밖의 포워딩은 거부해요.
+
+## PR
+
+- PR 하나에 주제 하나. 사용자에게 무엇이 바뀌는지 짧게 적어 주세요.
+- 위 검사가 모두 통과해야 해요. main에 병합하려면 관리자의 승인이 필요해요.
+- 외부 기여자의 PR은 관리자가 승인해야 CI가 돌아요.
+- 기여한 코드는 [MIT 라이선스](LICENSE)로 공개되는 데 동의하는 것으로 봐요.
