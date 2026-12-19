@@ -48,9 +48,18 @@ change its Unix counterpart (the `#[cfg(unix)]` module) too.
   `direct-tcpip` is accepted only to registered agents the account may use, and `tcpip-forward` only for a registered agent's own
   tunnel. All other forwarding is refused.
 
+## Branches
+
+- `develop`: ongoing development and the default branch. Pull requests go here.
+- `feature/<name>`: one feature, branched from `develop` and merged back into it.
+- `release`: release preparation. `develop` comes in with a pull request, and the version and release notes are finished here.
+- `main`: what was released. `release` is merged with a pull request, then the commit on `main` gets a `vX.Y.Z` tag.
+
+Fixes made on `release` also go to `develop` with a pull request. `main` and `release` change only through pull requests.
+
 ## PRs
 
 - One topic per PR. Briefly describe what changes for users.
-- All of the checks above must pass. Merging into main needs a maintainer's approval.
+- All of the checks above must pass.
 - PRs from outside contributors run CI only after a maintainer approves.
 - By contributing, you agree that your code is released under the [MIT License](LICENSE).
