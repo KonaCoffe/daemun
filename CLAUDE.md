@@ -20,6 +20,7 @@ cargo deny check
 
 cargo test -p daemun-server --test sftp       # 통합 테스트 하나만
 docker build -t daemun .                       # 또는 docker compose up -d --build
+scripts/loadtest-ladder.sh                     # 설비 로그 부하 시험 (docs/LOADTEST.md, release 빌드와 equipment_bench 예제 필요)
 ```
 
 다른 플랫폼 컴파일 확인 (C 크로스 컴파일러 없이 ring을 통과시키는 방법, macOS에서 확인함):
