@@ -17,7 +17,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 use daemun_core::agents::{
     Agent, AgentDb, EnrollRequest, FORWARD_ADDRESS, Grant, Hello, Pending, SERVICE_IDENTITY,
-    TOKEN_TTL_SECS, UPDATE_FILE, UPDATE_MOUNT, UpdateStarted,
+    TOKEN_TTL_SECS, UPDATE_FILE, UPDATE_MOUNT, UpdateStarted, carry,
 };
 use daemun_core::api::{AgentInfo, AgentUpdateResult, Event};
 use daemun_core::update::now_unix;
@@ -274,15 +274,41 @@ impl Hub {
         identity: &str,
         grant: Grant,
     ) -> anyhow::Result<Channel<Msg>> {
-        let handle = self
+        Ok(self.open_kind(name, carry::SSH, identity, grant).await?.1)
+    }
+
+    /// A channel that carries SFTP for Daemun itself, no inner SSH (`carry::SFTP`).
+    /// Only for an agent that said it serves it (`Hello::direct_sftp`).
+    pub async fn open_sftp(&self, name: &str) -> anyhow::Result<(u64, Channel<Msg>)> {
+        self.open_kind(name, carry::SFTP, SERVICE_IDENTITY, Grant::service())
+            .await
+    }
+
+    /// A tunnel channel that carries `kind` (see `carry`), and which connection of the
+    /// agent it is on (see [`Hub::live_conn`]). The agent decides what it accepts.
+    pub async fn open_kind(
+        &self,
+        name: &str,
+        kind: u32,
+        identity: &str,
+        grant: Grant,
+    ) -> anyhow::Result<(u64, Channel<Msg>)> {
+        let (conn, handle) = self
             .lock_live()
             .get(&name.to_lowercase())
-            .map(|l| l.handle.clone())
+            .map(|l| (l.conn, l.handle.clone()))
             .with_context(|| format!("agent '{name}' is not connected"))?;
-        handle
-            .channel_open_forwarded_tcpip(FORWARD_ADDRESS, 0, identity, grant.to_bits())
+        let channel = handle
+            .channel_open_forwarded_tcpip(FORWARD_ADDRESS, kind, identity, grant.to_bits())
             .await
-            .map_err(|e| anyhow!("agent '{name}' refused the channel: {e}"))
+            .map_err(|e| anyhow!("agent '{name}' refused the channel: {e}"))?;
+        Ok((conn, channel))
+    }
+
+    /// Which connection is the agent's tunnel now; a channel opened on an earlier one is
+    /// gone with it.
+    pub fn live_conn(&self, name: &str) -> Option<u64> {
+        self.lock_live().get(&name.to_lowercase()).map(|l| l.conn)
     }
 
     /// An SSH session with the agent's server over a tunnel channel: its host key checked
@@ -503,6 +529,7 @@ fn apply_hello(a: &mut Agent, h: &Hello) {
     a.version = Some(h.version.clone());
     a.exports = h.exports.clone();
     a.shell = h.shell;
+    a.direct_sftp = h.direct_sftp;
     a.last_seen_unix = Some(now_unix());
 }
 

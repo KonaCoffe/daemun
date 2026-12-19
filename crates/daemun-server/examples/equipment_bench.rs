@@ -89,8 +89,23 @@ async fn serve(a: &HashMap<String, String>) -> Res<()> {
     let lines: usize = arg(a, "lines", 3);
     let cap: u64 = arg::<u64>(a, "cap-kb", 2048) * 1024;
     let mlst = arg(a, "mlst", "on".to_string()) == "on";
+    let proto = arg(a, "proto", "ftps".to_string());
 
     std::fs::create_dir_all(&dir)?;
+    if proto == "sftp" {
+        return serve_sftp(count, base, &dir, interval, lines, cap).await;
+    }
+    if proto == "files" {
+        // Logs only, for agents that read them where they are.
+        for i in 0..count {
+            let root = dir.join(format!("eq{i:03}"));
+            std::fs::create_dir_all(&root)?;
+            tokio::spawn(writer(i, root, interval, lines, cap));
+        }
+        std::fs::write(dir.join("ready.txt"), "ok")?;
+        println!("{count} equipment logs under {}", dir.display());
+        return Ok(tokio::signal::ctrl_c().await?);
+    }
     let ck = rcgen::generate_simple_self_signed(vec!["equip.local".to_string()])?;
     let der = ck.cert.der().to_vec();
     let pin = ring::digest::digest(&ring::digest::SHA256, &der)
@@ -425,6 +440,344 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 // ---------------------------------------------------------------------------------------
+// Equipment as SFTP servers: the same logs, served read-only over SSH
+
+static OPENS: AtomicU64 = AtomicU64::new(0);
+
+async fn serve_sftp(
+    count: usize,
+    base: u16,
+    dir: &std::path::Path,
+    interval: Duration,
+    lines: usize,
+    cap: u64,
+) -> Res<()> {
+    use russh::keys::{Algorithm, HashAlg, PrivateKey};
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+    std::fs::write(dir.join("hostkey.txt"), &fp)?;
+    let config = Arc::new(russh::server::Config {
+        keys: vec![key],
+        nodelay: true,
+        auth_rejection_time: Duration::ZERO,
+        ..Default::default()
+    });
+    for i in 0..count {
+        let root = dir.join(format!("eq{i:03}"));
+        std::fs::create_dir_all(&root)?;
+        let listener = TcpListener::bind(("127.0.0.1", base + i as u16)).await?;
+        let config = config.clone();
+        let root2 = root.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    continue;
+                };
+                CONNS.fetch_add(1, Ordering::Relaxed);
+                let handler = EqSsh {
+                    root: root2.clone(),
+                    channels: HashMap::new(),
+                };
+                let config = config.clone();
+                tokio::spawn(async move {
+                    if let Ok((_, session)) =
+                        russh::server::start_stream(config, tcp, handler).await
+                    {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+        tokio::spawn(writer(i, root, interval, lines, cap));
+    }
+    println!(
+        "{count} SFTP equipment on 127.0.0.1:{base}..{}, host key {fp}",
+        base as usize + count - 1
+    );
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        println!(
+            "equipment: {} connections, {} opens, {} reads, {} stats, {} listings",
+            CONNS.load(Ordering::Relaxed),
+            OPENS.load(Ordering::Relaxed),
+            RETRS.load(Ordering::Relaxed),
+            STATS.load(Ordering::Relaxed),
+            LISTS.load(Ordering::Relaxed),
+        );
+    }
+}
+
+struct EqSsh {
+    root: PathBuf,
+    channels: HashMap<russh::ChannelId, russh::Channel<russh::server::Msg>>,
+}
+
+impl russh::server::Handler for EqSsh {
+    type Error = anyhow::Error;
+
+    async fn auth_password(
+        &mut self,
+        _: &str,
+        _: &str,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        id: russh::ChannelId,
+        name: &str,
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        match (name, self.channels.remove(&id)) {
+            ("sftp", Some(channel)) => {
+                session.channel_success(id)?;
+                let sftp = EqSftp {
+                    root: self.root.clone(),
+                    files: HashMap::new(),
+                    dirs: HashMap::new(),
+                    next: 0,
+                };
+                tokio::spawn(russh_sftp::server::run(channel.into_stream(), sftp));
+            }
+            _ => session.channel_failure(id)?,
+        }
+        Ok(())
+    }
+}
+
+/// A read-only SFTP view of one equipment's log folder.
+struct EqSftp {
+    root: PathBuf,
+    files: HashMap<String, std::fs::File>,
+    dirs: HashMap<String, Option<PathBuf>>,
+    next: u64,
+}
+
+impl EqSftp {
+    fn path(&self, p: &str) -> PathBuf {
+        let mut out = self.root.clone();
+        for part in p
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        {
+            out.push(part);
+        }
+        out
+    }
+
+    fn handle(&mut self) -> String {
+        self.next += 1;
+        self.next.to_string()
+    }
+}
+
+fn txt(x: &impl AsRef<[u8]>) -> String {
+    String::from_utf8_lossy(x.as_ref()).into_owned()
+}
+
+type SftpReply<T> = Result<T, russh_sftp::server::StatusReply>;
+
+fn io_status(e: std::io::Error) -> russh_sftp::server::StatusReply {
+    use russh_sftp::protocol::StatusCode;
+    match e.kind() {
+        std::io::ErrorKind::NotFound => StatusCode::NoSuchFile.into(),
+        std::io::ErrorKind::PermissionDenied => StatusCode::PermissionDenied.into(),
+        _ => StatusCode::Failure.into(),
+    }
+}
+
+impl russh_sftp::server::Handler for EqSftp {
+    type Error = russh_sftp::server::StatusReply;
+
+    fn unimplemented(&self) -> Self::Error {
+        russh_sftp::protocol::StatusCode::OpUnsupported.into()
+    }
+
+    async fn init(
+        &mut self,
+        _: u32,
+        _: HashMap<String, String>,
+    ) -> SftpReply<russh_sftp::protocol::Version> {
+        Ok(russh_sftp::protocol::Version::new())
+    }
+
+    async fn realpath(
+        &mut self,
+        id: u32,
+        path: russh_sftp::protocol::SftpString,
+    ) -> SftpReply<russh_sftp::protocol::Name> {
+        let p = txt(&path);
+        let norm = format!(
+            "/{}",
+            p.split('/')
+                .filter(|s| !s.is_empty() && *s != ".")
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        Ok(russh_sftp::protocol::Name {
+            id,
+            files: vec![russh_sftp::protocol::File::dummy(norm)],
+        })
+    }
+
+    async fn stat(
+        &mut self,
+        id: u32,
+        path: russh_sftp::protocol::SftpString,
+    ) -> SftpReply<russh_sftp::protocol::Attrs> {
+        STATS.fetch_add(1, Ordering::Relaxed);
+        let m = std::fs::metadata(self.path(&txt(&path))).map_err(io_status)?;
+        Ok(russh_sftp::protocol::Attrs {
+            id,
+            attrs: (&m).into(),
+        })
+    }
+
+    async fn lstat(
+        &mut self,
+        id: u32,
+        path: russh_sftp::protocol::SftpString,
+    ) -> SftpReply<russh_sftp::protocol::Attrs> {
+        self.stat(id, path).await
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        path: russh_sftp::protocol::SftpString,
+        flags: russh_sftp::protocol::OpenFlags,
+        _: russh_sftp::protocol::FileAttributes,
+    ) -> SftpReply<russh_sftp::protocol::Handle> {
+        use russh_sftp::protocol::{OpenFlags, StatusCode};
+        if flags.intersects(
+            OpenFlags::WRITE | OpenFlags::APPEND | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+        ) {
+            return Err(StatusCode::PermissionDenied.into());
+        }
+        OPENS.fetch_add(1, Ordering::Relaxed);
+        let f = std::fs::File::open(self.path(&txt(&path))).map_err(io_status)?;
+        let handle = self.handle();
+        self.files.insert(handle.clone(), f);
+        Ok(russh_sftp::protocol::Handle {
+            id,
+            handle: handle.into(),
+        })
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: russh_sftp::protocol::SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> SftpReply<russh_sftp::protocol::Data> {
+        use std::io::{Read, Seek};
+        RETRS.fetch_add(1, Ordering::Relaxed);
+        let f = self
+            .files
+            .get(&txt(&handle))
+            .ok_or(russh_sftp::server::StatusReply::from(
+                russh_sftp::protocol::StatusCode::Failure,
+            ))?;
+        let mut data = vec![0u8; len.min(256 * 1024) as usize];
+        let mut f = f;
+        f.seek(std::io::SeekFrom::Start(offset))
+            .map_err(io_status)?;
+        let n = f.read(&mut data).map_err(io_status)?;
+        if n == 0 {
+            return Err(russh_sftp::protocol::StatusCode::Eof.into());
+        }
+        data.truncate(n);
+        Ok(russh_sftp::protocol::Data { id, data })
+    }
+
+    async fn fstat(
+        &mut self,
+        id: u32,
+        handle: russh_sftp::protocol::SftpHandle,
+    ) -> SftpReply<russh_sftp::protocol::Attrs> {
+        let f = self
+            .files
+            .get(&txt(&handle))
+            .ok_or(russh_sftp::server::StatusReply::from(
+                russh_sftp::protocol::StatusCode::Failure,
+            ))?;
+        let m = f.metadata().map_err(io_status)?;
+        Ok(russh_sftp::protocol::Attrs {
+            id,
+            attrs: (&m).into(),
+        })
+    }
+
+    async fn close(
+        &mut self,
+        id: u32,
+        handle: russh_sftp::protocol::SftpHandle,
+    ) -> SftpReply<russh_sftp::protocol::Status> {
+        let h = txt(&handle);
+        self.files.remove(&h);
+        self.dirs.remove(&h);
+        Ok(russh_sftp::protocol::Status {
+            id,
+            status_code: russh_sftp::protocol::StatusCode::Ok,
+            error_message: "Ok".into(),
+            language_tag: "en-US".into(),
+        })
+    }
+
+    async fn opendir(
+        &mut self,
+        id: u32,
+        path: russh_sftp::protocol::SftpString,
+    ) -> SftpReply<russh_sftp::protocol::Handle> {
+        let p = self.path(&txt(&path));
+        if !p.is_dir() {
+            return Err(russh_sftp::protocol::StatusCode::NoSuchFile.into());
+        }
+        let handle = self.handle();
+        self.dirs.insert(handle.clone(), Some(p));
+        Ok(russh_sftp::protocol::Handle {
+            id,
+            handle: handle.into(),
+        })
+    }
+
+    async fn readdir(
+        &mut self,
+        id: u32,
+        handle: russh_sftp::protocol::SftpHandle,
+    ) -> SftpReply<russh_sftp::protocol::Name> {
+        LISTS.fetch_add(1, Ordering::Relaxed);
+        let Some(Some(dir)) = self.dirs.get_mut(&txt(&handle)).map(Option::take) else {
+            return Err(russh_sftp::protocol::StatusCode::Eof.into());
+        };
+        let mut files = Vec::new();
+        for e in std::fs::read_dir(dir).map_err(io_status)?.flatten() {
+            let m = e.metadata().map_err(io_status)?;
+            files.push(russh_sftp::protocol::File::new(
+                e.file_name().to_string_lossy().to_string(),
+                (&m).into(),
+            ));
+        }
+        Ok(russh_sftp::protocol::Name { id, files })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Analysts: SFTP tails through Daemun
 
 struct AcceptAny;
@@ -510,7 +863,12 @@ async fn tail(a: &HashMap<String, String>) -> Res<()> {
     );
 
     let started = Instant::now();
-    let mut last = (0u64, 0u64, Instant::now());
+    // Lines read while the others were still connecting do not count.
+    let mut last = (
+        stats.lines.load(Ordering::Relaxed),
+        stats.bytes.load(Ordering::Relaxed),
+        Instant::now(),
+    );
     println!(
         "{:>5} {:>8} {:>8} {:>9} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>5}",
         "t(s)",

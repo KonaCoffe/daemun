@@ -34,6 +34,26 @@ use tokio::sync::{Semaphore, broadcast};
 
 pub use ssh::SshHandler;
 
+/// Serves the SFTP subsystem for `user` straight on `stream`, with no SSH around it: for
+/// an agent's tunnel channel from Daemun, whose outer connection already encrypts it and
+/// authenticates both ends (docs/DESIGN.md §18.1). The account's folders and permissions
+/// apply as on an SSH session.
+pub async fn serve_sftp<S>(
+    state: Arc<State>,
+    user: &str,
+    peer: SocketAddr,
+    stream: S,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let fs = fs::UserFs::new(state, user.to_string())
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot open the folders of '{user}': {e}"))?;
+    russh_sftp::server::run(stream, sftp::SftpHandler::new(fs, peer, None)).await;
+    Ok(())
+}
+
 use crate::fs::quota::QuotaRegistry;
 use crate::sessions::SessionRegistry;
 

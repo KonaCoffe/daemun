@@ -185,6 +185,7 @@ impl AgentConfig {
                 })
                 .collect(),
             shell: self.shell,
+            direct_sftp: true,
         }
     }
 }
