@@ -22,7 +22,7 @@ cargo deny check
 
 cargo test -p daemun-server --test sftp       # 통합 테스트 하나만
 docker build -t daemun .                       # 또는 docker compose up -d --build
-scripts/loadtest-ladder.sh                     # 설비 로그 부하 시험 (docs/LOADTEST.md, release 빌드와 equipment_bench 예제 필요)
+scripts/loadtest-ladder.sh                     # 설비 로그 부하 시험 (docs/LOADTEST.md, release 빌드와 equipment_bench 예제 필요). Windows는 scripts/loadtest.ps1 (§9)
 cargo deb -p daemun --no-build                 # .deb (release 빌드 뒤, cargo-deb). rpm은 cargo generate-rpm -p crates/daemun
 packaging/scripts/installer.sh                 # Windows: package.sh 다음에 .msi(cargo-wix, WiX v3)와 setup.exe (DESIGN.md §14.3)
 DAEMUN_BLESS=1 cargo test -p daemun packaging  # packaging/linux/*.service를 고친 뒤 패키지용 unit 다시 만들기
@@ -88,7 +88,7 @@ CC_x86_64_pc_windows_gnu=clang CFLAGS_x86_64_pc_windows_gnu="--target=x86_64-w64
 
 ## 문서와 스타일
 
-- 사용자 문서(README, CONTRIBUTING, DESIGN, LOADTEST, `packaging/docker/README.md`, `design/README.md`)는 한국어가 원본이고, 같은 이름에 `.en.md`를 붙인 영어판을 함께 둔다. 한국어판을 고치면 영어판도 같은 커밋에서 고친다(절 번호 §N은 같게). 코드·주석·커밋 메시지는 영어.
+- 사용자 문서(README, CONTRIBUTING, DESIGN, LOADTEST, PERFORMANCE, `packaging/docker/README.md`, `design/README.md`)는 한국어가 원본이고, 같은 이름에 `.en.md`를 붙인 영어판을 함께 둔다. 한국어판을 고치면 영어판도 같은 커밋에서 고친다(절 번호 §N은 같게). 코드·주석·커밋 메시지는 영어.
 - 동작을 바꾸면 `docs/DESIGN.md`와 `docs/DESIGN.en.md`의 해당 절도 고친다.
 
 ## 다국어 (DESIGN §26)
