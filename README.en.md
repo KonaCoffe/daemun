@@ -328,6 +328,7 @@ docker compose exec daemun daemun user add alice --home /srv/sftp/alice
 | [`crates/daemun`](crates/daemun) | The `daemun` executable and CLI |
 | [`crates/daemun-agent`](crates/daemun-agent) | The `daemun-agent` executable that runs on other servers |
 | [`docs/DESIGN.en.md`](docs/DESIGN.en.md) | Full design document |
+| [`docs/PERFORMANCE.en.md`](docs/PERFORMANCE.en.md) | How far one gateway goes, and what to choose beyond that |
 | [`design/`](design/README.en.md) | Web console design system: colors, fonts, icons, illustrations |
 
 ## Contributing

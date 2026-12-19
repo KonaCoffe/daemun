@@ -327,6 +327,7 @@ docker compose exec daemun daemun user add alice --home /srv/sftp/alice
 | [`crates/daemun`](crates/daemun) | `daemun` 실행 파일과 CLI |
 | [`crates/daemun-agent`](crates/daemun-agent) | 다른 서버에 두는 `daemun-agent` 실행 파일 |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | 전체 설계 문서 |
+| [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) | 게이트웨이 한 대로 쓸 수 있는 범위와 넘을 때 고를 방식 |
 | [`design/`](design/README.md) | 웹 콘솔 디자인 시스템: 색, 글꼴, 아이콘, 그림 |
 
 ## 기여하기
