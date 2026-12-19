@@ -8,6 +8,7 @@
 - 지금 동작은 [docs/DESIGN.md](docs/DESIGN.md)에 적혀 있어요. 동작을 일부러 바꾸면 그 문서도 함께 고쳐 주세요.
 - 웹 콘솔의 색, 글꼴, 그림은 [design/README.md](design/README.md)를 따라요.
 - 보안 문제는 공개 이슈가 아니라 비공개로 알려 주세요([SECURITY.md](SECURITY.md)).
+- 코딩 에이전트에게 맡길 때 읽힐 지침은 [AGENTS.md](AGENTS.md)에 있어요. `CLAUDE.md`는 그 파일을 불러오기만 하니 지침은 AGENTS.md에서 고쳐 주세요.
 
 ## 개발 환경
 
