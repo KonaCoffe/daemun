@@ -12,6 +12,38 @@ pub struct Config {
     pub auth: AuthConfig,
     pub firewall: FirewallConfig,
     pub web: WebConfig,
+    pub retention: RetentionConfig,
+}
+
+/// How long and how much of the audit log and the server log files is kept (§7.1). The
+/// server removes older files at start, every hour and when this changes; 0 means no
+/// limit. Changed at run time with `daemun log retention` or the web console.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetentionConfig {
+    /// Days of audit files kept.
+    pub audit_days: u32,
+    /// Audit files kept in all, in MB: the oldest days go first, today's file never.
+    pub audit_max_mb: u32,
+    /// Days of server log files kept.
+    pub log_days: u32,
+    /// Server log files kept in all, in MB, the same way.
+    pub log_max_mb: u32,
+    /// Size of one server log file, in MB: past it the day goes on in the next file
+    /// (`daemun.YYYY-MM-DD.1.log`, ...), so old parts can be removed by `log_max_mb`.
+    pub log_file_max_mb: u32,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            audit_days: 365,
+            audit_max_mb: 4096,
+            log_days: 30,
+            log_max_mb: 2048,
+            log_file_max_mb: 100,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,11 +162,24 @@ impl DataDir {
     }
 
     /// `%ProgramData%\Daemun`, falling back to `C:\ProgramData\Daemun`.
+    #[cfg(windows)]
     pub fn system_default() -> Self {
         let base = std::env::var_os("ProgramData")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
         Self(base.join("Daemun"))
+    }
+
+    /// `/Library/Application Support/Daemun` on macOS.
+    #[cfg(target_os = "macos")]
+    pub fn system_default() -> Self {
+        Self(PathBuf::from("/Library/Application Support/Daemun"))
+    }
+
+    /// `/var/lib/daemun` on Linux and other Unix systems.
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    pub fn system_default() -> Self {
+        Self(PathBuf::from("/var/lib/daemun"))
     }
 
     pub fn path(&self) -> &Path {
@@ -175,6 +220,18 @@ impl DataDir {
 
 impl Config {
     /// Loads the config, writing the defaults first if the file does not exist.
+    /// Reads config.toml without creating it: defaults when there is none.
+    pub fn load(dir: &DataDir) -> anyhow::Result<Self> {
+        let path = dir.config_file();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
     pub fn load_or_init(dir: &DataDir) -> anyhow::Result<Self> {
         let path = dir.config_file();
         if !path.exists() {

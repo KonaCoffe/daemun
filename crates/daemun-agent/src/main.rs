@@ -12,7 +12,8 @@ use daemun_agent::{Agent, AgentConfig, AgentDir, ExportDir, TunnelState};
     about = "Lets a Daemun server mount this server's folders and open its shell"
 )]
 struct Cli {
-    /// Data folder (settings, keys, logs). Default: %ProgramData%\DaemunAgent
+    /// Data folder (settings, keys, logs). Default: %ProgramData%\DaemunAgent on Windows,
+    /// /var/lib/daemun-agent on Linux, /Library/Application Support/DaemunAgent on macOS
     #[arg(long, global = true, env = "DAEMUN_AGENT_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
@@ -136,9 +137,7 @@ fn real_main() -> anyhow::Result<()> {
         Command::Run => {
             daemun_core::acl::secure_data_dir(dir.path())?;
             let agent = Agent::load(dir)?;
-            rt.block_on(agent.run(async {
-                let _ = tokio::signal::ctrl_c().await;
-            }));
+            rt.block_on(agent.run(daemun_server::shutdown_signal()));
             Ok(())
         }
         Command::Status => {

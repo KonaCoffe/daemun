@@ -1,0 +1,20 @@
+# docker compose up -d --build
+# then: docker compose exec daemun daemun user add alice --home /srv/sftp/alice
+services:
+  daemun:
+    build: .
+    image: daemun:latest
+    restart: unless-stopped
+    ports:
+      - "2222:2222"   # SFTP / SSH
+      - "8022:8022"   # web console (HTTPS)
+    volumes:
+      - daemun-data:/var/lib/daemun
+      - daemun-sftp:/srv/sftp
+    # environment:
+    #   DAEMUN_WEB_HOSTNAME: sftp.example.com
+    #   DAEMUN_WEB: "0"          # keep the web console off
+
+volumes:
+  daemun-data:
+  daemun-sftp:

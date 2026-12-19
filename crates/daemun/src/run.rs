@@ -41,7 +41,7 @@ pub async fn serve(
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
     // First, so a second server (or a squatter on the pipe) stops before taking the port.
-    let control = daemun_server::control::listen()?;
+    let control = daemun_server::control::listen(&daemun_core::ipc::control_address(dir.path()))?;
     let admin = AdminService::start(StartOptions {
         dir,
         port: opts.port,

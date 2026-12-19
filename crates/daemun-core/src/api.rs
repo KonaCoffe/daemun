@@ -25,6 +25,85 @@ pub struct Status {
     /// The last self-update (§22), if there was one.
     #[serde(default)]
     pub last_update: Option<crate::update::UpdateSummary>,
+    /// What the server runs on, so the console can word its hints (§25). Servers before
+    /// this field ran on Windows only.
+    #[serde(default)]
+    pub platform: Platform,
+    /// Running inside a container (Docker, Podman), where the image is updated instead.
+    #[serde(default)]
+    pub container: bool,
+    /// The data folder this server uses (config, accounts, keys).
+    #[serde(default)]
+    pub data_dir: String,
+}
+
+/// The two kinds of files kept by day in the data folder (§7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogKind {
+    /// `audit/`: who did what. Its own pruning is audited.
+    Audit,
+    /// `logs/`: everything the server said.
+    Server,
+}
+
+/// Files of one kind on disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogUsage {
+    pub files: usize,
+    pub bytes: u64,
+    /// The oldest day kept, `YYYY-MM-DD` (UTC).
+    pub oldest: Option<String>,
+    /// Days kept by the cleanup, 0 for ever.
+    pub keep_days: u32,
+    /// MB kept in all by the cleanup, 0 for no limit.
+    #[serde(default)]
+    pub max_mb: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogStorage {
+    pub audit: LogUsage,
+    pub server: LogUsage,
+}
+
+/// What a cleanup removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneResult {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    #[default]
+    Windows,
+    Linux,
+    Macos,
+    /// Another Unix system.
+    Unix,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        if cfg!(windows) {
+            Platform::Windows
+        } else if cfg!(target_os = "linux") {
+            Platform::Linux
+        } else if cfg!(target_os = "macos") {
+            Platform::Macos
+        } else {
+            Platform::Unix
+        }
+    }
+}
+
+/// True inside a Docker or Podman container (they leave these marker files).
+pub fn in_container() -> bool {
+    !cfg!(windows)
+        && (std::path::Path::new("/.dockerenv").exists()
+            || std::path::Path::new("/run/.containerenv").exists())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

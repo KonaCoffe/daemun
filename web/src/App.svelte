@@ -24,8 +24,8 @@
     { path: "/users", icon: "users", label: "계정", page: Users },
     { path: "/shares", icon: "shares", label: "공유 폴더", page: Shares },
     { path: "/sessions", icon: "sessions", label: "접속 중", page: Sessions },
-    { path: "/audit", icon: "audit", label: "기록", page: Audit },
-    { path: "/logs", icon: "log", label: "로그", page: Logs },
+    { path: "/audit", icon: "audit", label: "감사 기록", page: Audit },
+    { path: "/logs", icon: "log", label: "서버 로그", page: Logs },
     { path: "/terminal", icon: "terminal", label: "터미널", page: Terminal, terminal: true },
     { path: "/settings", icon: "settings", label: "설정", page: Settings },
   ];

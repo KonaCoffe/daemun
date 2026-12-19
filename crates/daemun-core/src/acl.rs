@@ -12,8 +12,12 @@ pub fn restrict_data_dir(path: &Path) -> anyhow::Result<()> {
     win::set_security(path, &format!("{owner}{DATA_DIR_DACL}"))
 }
 
-#[cfg(not(windows))]
-pub fn restrict_data_dir(_path: &Path) -> anyhow::Result<()> {
+/// Unix: the folder becomes `0700`, so only its owner (and root) can open it.
+#[cfg(unix)]
+pub fn restrict_data_dir(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
@@ -76,8 +80,29 @@ pub fn secure_data_dir(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
-pub fn secure_data_dir(_path: &Path) -> anyhow::Result<()> {
+/// Unix: creates the folder, refuses it when another user (not root, not this account)
+/// owns it, and makes it `0700`. The key that seals remote share secrets lives in it
+/// (`crate::secret`), so it is also where that key is looked up from now on.
+#[cfg(unix)]
+pub fn secure_data_dir(path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::os::unix::fs::MetadataExt;
+    std::fs::create_dir_all(path)
+        .with_context(|| format!("cannot create the data folder {}", path.display()))?;
+    let owner = std::fs::metadata(path)?.uid();
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    if owner != me && owner != 0 {
+        anyhow::bail!(
+            "the data folder {} belongs to user id {owner}, not to this account ({me}) or root; \
+             it may have been placed there to read Daemun's secrets",
+            path.display()
+        );
+    }
+    if owner == me {
+        restrict_data_dir(path)?;
+    }
+    crate::secret::use_key_dir(path);
     Ok(())
 }
 

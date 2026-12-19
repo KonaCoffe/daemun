@@ -8,6 +8,7 @@
   import { loadSession } from "../state.svelte";
   import { mirrorStyles } from "../lib/cspStyles";
   import ErrorBox from "../lib/ErrorBox.svelte";
+  import { isWindows, shellAccount } from "../lib/platform";
 
   type Phase = "idle" | "connecting" | "open" | "closed";
 
@@ -157,7 +158,7 @@
     {#if selected?.kind === "agent"}
       <p>명령은 에이전트 {selected.name}의 서비스 계정으로 실행됩니다. 에이전트가 <code>--shell</code>로 등록되어 연결된 경우에만 목록에 나옵니다.</p>
     {:else}
-      <p>명령은 서비스 계정(LocalSystem), 곧 서버 관리자 권한으로 실행됩니다. 셸을 허용한 연결된 에이전트도 대상으로 고를 수 있습니다.</p>
+      <p>명령은 {isWindows() ? "서비스 계정(LocalSystem), 곧 서버 관리자 권한" : shellAccount()}으로 실행됩니다. 셸을 허용한 연결된 에이전트도 대상으로 고를 수 있습니다.</p>
     {/if}
   </div>
 </div>

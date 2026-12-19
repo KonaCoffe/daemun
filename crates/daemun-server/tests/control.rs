@@ -1,5 +1,5 @@
-//! M3: the CLI's control pipe against a real AdminService and a real SFTP client.
-#![cfg(windows)]
+//! M3: the CLI's control pipe (a Unix socket off Windows) against a real AdminService and a
+//! real SFTP client.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,7 +63,10 @@ async fn start() -> Harness {
     .await
     .unwrap();
     let port = admin.status().port;
+    #[cfg(windows)]
     let pipe = format!(r"\\.\pipe\daemun-test-{}-{port}", std::process::id());
+    #[cfg(unix)]
+    let pipe = daemun_core::ipc::control_address(data.path());
     let cancel = CancellationToken::new();
     tokio::spawn(control::serve_on(
         admin.clone(),
@@ -347,9 +350,14 @@ async fn only_taking_shell_away_ends_sessions() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_server_means_none() {
-    let resp = control::call(r"\\.\pipe\daemun-test-nobody-here", &Request::Status)
-        .await
-        .unwrap();
+    #[cfg(windows)]
+    let nobody = r"\\.\pipe\daemun-test-nobody-here".to_string();
+    #[cfg(unix)]
+    let nobody = std::env::temp_dir()
+        .join(format!("daemun-test-nobody-{}.sock", std::process::id()))
+        .to_string_lossy()
+        .into_owned();
+    let resp = control::call(&nobody, &Request::Status).await.unwrap();
     assert!(resp.is_none());
 }
 
@@ -358,9 +366,12 @@ async fn bad_json_gets_an_error_not_a_hangup() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let h = start().await;
     call(&h, Request::Status).await; // wait for the pipe
+    #[cfg(windows)]
     let pipe = tokio::net::windows::named_pipe::ClientOptions::new()
         .open(&h.pipe)
         .unwrap();
+    #[cfg(unix)]
+    let pipe = tokio::net::UnixStream::connect(&h.pipe).await.unwrap();
     let (r, mut w) = tokio::io::split(pipe);
     w.write_all(b"{\"op\":\"launch_missiles\"}\n")
         .await
@@ -581,4 +592,71 @@ async fn mounts_import_from_csv_all_or_nothing() {
         .await,
         Response::Error(AdminError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn retention_changes_at_run_time_and_cleans_up_at_once() {
+    let h = start().await;
+    let dir = h.admin.data_dir().clone();
+    // Three old days of server log, 1 MB each, and today's file.
+    let logs = dir.log_dir();
+    std::fs::create_dir_all(&logs).unwrap();
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 86_400;
+    let name = |back: u64| format!("daemun.{}.log", ymd(today - back));
+    for back in [3, 2, 1] {
+        std::fs::write(logs.join(name(back)), vec![b'x'; 1 << 20]).unwrap();
+    }
+    let Response::Retention(before) = call(&h, Request::Retention { set: None }).await else {
+        panic!("no retention");
+    };
+    assert_eq!(before, daemun_core::config::RetentionConfig::default());
+
+    // A file larger than the whole is refused, and nothing changes.
+    let mut bad = before.clone();
+    bad.log_max_mb = 10;
+    bad.log_file_max_mb = 20;
+    let r = call(&h, Request::Retention { set: Some(bad) }).await;
+    assert!(
+        matches!(r, Response::Error(AdminError::Invalid(_))),
+        "{r:?}"
+    );
+
+    // Keep days forever but at most 2 MB: the oldest days go now, not in an hour.
+    let mut next = before.clone();
+    next.log_days = 0;
+    next.log_max_mb = 2;
+    next.log_file_max_mb = 1;
+    let Response::Retention(saved) = call(
+        &h,
+        Request::Retention {
+            set: Some(next.clone()),
+        },
+    )
+    .await
+    else {
+        panic!("not saved");
+    };
+    assert_eq!(saved, next);
+    assert!(!logs.join(name(3)).exists());
+    assert!(logs.join(name(2)).exists() && logs.join(name(1)).exists());
+    // Saved for the next start.
+    assert_eq!(Config::load(&dir).unwrap().retention, next);
+    assert_eq!(h.admin.retention(), next);
+}
+
+/// `YYYY-MM-DD` of a day since the epoch (UTC).
+fn ymd(z: u64) -> String {
+    let z = z as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
 }

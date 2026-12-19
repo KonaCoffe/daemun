@@ -5,7 +5,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="Rust 2024" src="https://img.shields.io/badge/rust-2024-orange.svg?logo=rust">
-  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-windows%20server-lightgrey.svg">
+  <img alt="Platform: Windows | Linux | macOS" src="https://img.shields.io/badge/platform-windows%20%7C%20linux%20%7C%20macos-lightgrey.svg">
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
   <a href="CONTRIBUTING.md">기여하기</a>
 </p>
 
-**Daemun**(대문)은 Rust로 만든 가벼운 설치형 Windows Server용 SSH/SFTP 서버예요.
+**Daemun**(대문)은 Rust로 만든 가벼운 설치형 SSH/SFTP 서버예요. Windows Server를 위해 만들었고, Linux·macOS와 Docker에서도 돌아요.
 [russh](https://github.com/Eugeny/russh)와 [russh-sftp](https://github.com/AspectUnk/russh-sftp) 위에서 돌아요.
 Windows 계정 대신 자체 계정을 쓰고, 계정마다 홈 폴더 밖으로 나가지 못하게 가두고, 런타임 설치 없이 `.exe` 하나로 실행돼요.
 이름은 영어 *daemon*처럼 읽히기도 하고, 곳간 앞의 대문이라는 뜻도 있어요.
@@ -56,7 +56,9 @@ Windows 계정 대신 자체 계정을 쓰고, 계정마다 홈 폴더 밖으로
 | **용량 제한** | 홈 폴더별, 공유 폴더별 제한 |
 | **중계** | 원격 FTP, FTPS, SFTP 서버를 공유 폴더로 연결. 비밀번호는 DPAPI로 암호화, SFTP 호스트 키는 직접 확인 |
 | **원격 상태** | 원격 공유 폴더마다 연결됨, 실패(이유 포함), 키 확인 대기를 보여 줌. 죽은 서버는 클라이언트를 붙잡지 않고 바로 실패하고, 스스로 다시 연결함 |
-| **실시간 로그** | 남는 대로 보는 로그. 웹 콘솔이나 `daemun log tail -f`에서 공유 폴더·계정별로 거름. 잠시 수준을 올려 FTP 대화까지 볼 수 있음(비밀번호는 가림) |
+| **감사 기록** | 누가, 언제, 무엇을 했는지(로그인, 파일 쓰기·삭제·이름 변경, 셸 명령, 관리 작업). 날짜별 파일로 남고 웹 콘솔 **감사 기록** 화면에서 찾아봄 |
+| **서버 로그** | 서버가 지금 하는 일. 웹 콘솔 **서버 로그** 화면이나 `daemun log tail -f`에서 공유 폴더·계정별로 거름. 잠시 수준을 올려 FTP 대화까지 볼 수 있음(비밀번호는 가림) |
+| **보관** | 두 기록 모두 기간·용량 기준으로 매시간 자동 정리. 서버 로그는 정한 크기마다 파일을 나눔. 기준은 웹 **설정 › 로그 보관**이나 `daemun log retention`으로 실행 중에 바꾸고, `daemun log prune`으로 바로 정리도 가능 |
 | **셀프 업데이트** | SSH 세션에서 `daemun service update <exe>`로 새 빌드를 넣고, 응답하는지 확인하고, 안 되면 이전 버전과 설정을 되돌림 |
 | **관리자 셸** | `shell` 권한을 준 계정에 `ssh` 명령과 대화형 셸(ConPTY). 서비스 계정으로 실행됨 |
 | **웹 터미널** | `terminal` 권한을 준 웹 콘솔 관리자에게 브라우저 안의 셸. 권한을 빼면 열린 터미널도 몇 초 안에 닫힘 |
@@ -152,6 +154,9 @@ daemun share status --watch                 # 연결됨 / 실패(이유) / 다�
 daemun share reconnect nas                  # 원격 공유 폴더에 지금 다시 연결
 daemun log level ftp=trace --for 30m        # 30분 동안 FTP 명령과 응답을 로그에 남김
 daemun log tail -f --share nas
+daemun log usage                            # 감사 기록·서버 로그가 차지한 양과 보관 기준
+daemun log prune server --keep-days 7       # 최근 7일만 남기고 지금 정리
+daemun log retention --log-max-mb 4096      # 서버 로그를 모두 합쳐 4GB까지 (실행 중 바로 적용)
 
 daemun share add nas --ftp 10.0.0.5 --user backup --password-stdin --opt encoding=cp949 < pw.txt
 daemun share add box --sftp files.example.com --user sync --key-file id_ed25519
@@ -248,6 +253,36 @@ hash_concurrency = 0        # 0 = CPU 코어 수의 절반
 <p align="center">
   <img src="docs/images/web-console.png" alt="Daemun 웹 콘솔 대문 화면: 대문 그림, 포트 현판, 접속 중인 세션, 거부된 로그인, 서버 정보" width="820">
 </p>
+
+## Linux, macOS, Docker
+
+같은 소스가 Linux와 macOS에서도 빌드되고 테스트를 통과해요. 플랫폼마다 다른 부분은 이래요.
+
+| | Windows | Linux / macOS |
+|---|---|---|
+| 데이터 폴더 | `%ProgramData%\Daemun` (ACL로 잠금) | `/var/lib/daemun` · `/Library/Application Support/Daemun` (`0700`, 다른 사용자 소유면 거부) |
+| CLI ↔ 서버 | 이름 있는 파이프 `\\.\pipe\daemun-ctl` | 데이터 폴더의 `control.sock` (`0600`, root와 서버 계정만) |
+| 원격 공유 비밀번호 | DPAPI | 데이터 폴더의 `secret.key`(`0600`)로 AES-256-GCM |
+| 셸, 웹 터미널 | `cmd.exe` + ConPTY, 잡 오브젝트 | `$SHELL`(없으면 `/bin/sh`) + pty, 자기 세션·프로세스 그룹 |
+| 링크 감옥 | 심볼릭 링크, 정션, `.lnk` | 심볼릭 링크 (`O_PATH`/`O_SYMLINK`로 연 핸들 기준으로 검사) |
+| 서비스 | `daemun service install` | systemd [`packaging/linux/daemun.service`](packaging/linux/daemun.service), launchd [`packaging/macos/`](packaging/macos) |
+| 방화벽 규칙, 셀프 업데이트 | 지원 | 없음 (방화벽은 직접, 업데이트는 새 바이너리나 새 이미지로) |
+
+```bash
+cd web && npm ci && npm run build && cd ..
+cargo build --release
+./target/release/daemun --data-dir ./data user add alice --home /srv/sftp/alice
+./target/release/daemun --data-dir ./data run
+```
+
+Docker 이미지는 [`Dockerfile`](Dockerfile)과 [`compose.yaml`](compose.yaml)로 만들어요. 자세한 내용은
+[`packaging/docker/README.md`](packaging/docker/README.md)에 있어요.
+
+```bash
+docker compose up -d --build
+docker compose exec daemun mkdir -p /srv/sftp/alice
+docker compose exec daemun daemun user add alice --home /srv/sftp/alice
+```
 
 ## 프로젝트 구조
 

@@ -3,6 +3,7 @@
   import { app } from "../state.svelte";
   import { clock } from "../lib/format";
   import ErrorBox from "../lib/ErrorBox.svelte";
+  import LogKeeping from "../lib/LogKeeping.svelte";
   import emptyImg from "../assets/empty-audit.webp";
 
   const periods = [
@@ -74,6 +75,7 @@
     "mount-import": "공유 폴더 연결 CSV 가져오기",
     "share-reconnect": "원격 공유 폴더 다시 연결",
     "log-level": "로그 수준 변경",
+    "log-prune": "로그 파일 정리",
     symlink: "링크 만들기",
     "web-login": "웹 관리 로그인",
     "web-login-failed": "웹 관리 로그인 실패",
@@ -83,8 +85,8 @@
 
 <div class="page-head">
   <div>
-    <h1>기록</h1>
-    <p>로그인, 파일 쓰기·삭제·이름 변경, 관리 작업이 남습니다.</p>
+    <h1>감사 기록</h1>
+    <p>누가, 언제, 무엇을 했는지 남깁니다. 로그인, 파일 올리기·지우기·이름 변경, 셸 명령, 관리 작업이 대상입니다. 서버 동작과 오류는 <a href="/logs">서버 로그</a>에서 봅니다.</p>
   </div>
 </div>
 <div class="filters">
@@ -136,3 +138,4 @@
     </table>
   </div>
 {/if}
+<LogKeeping kind="audit" />

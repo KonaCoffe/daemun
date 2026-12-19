@@ -1,4 +1,5 @@
 import type { FirewallState } from "../api";
+import { isWindows } from "./platform";
 
 /** Text and dot colour (`.state` modifier) for the firewall rule state. */
 export function firewallText(f: FirewallState | undefined, port?: number): { text: string; cls: string } {
@@ -12,7 +13,9 @@ export function firewallText(f: FirewallState | undefined, port?: number): { tex
     case "no_permission":
       return { text: "방화벽을 바꿀 권한이 없습니다. 관리자로 daemun firewall sync를 실행하세요.", cls: "warn" };
     case "unmanaged":
-      return { text: "Daemun이 방화벽 규칙을 관리하지 않습니다.", cls: "off" };
+      return isWindows()
+        ? { text: "Daemun이 방화벽 규칙을 관리하지 않습니다.", cls: "off" }
+        : { text: "이 서버에서는 Daemun이 방화벽을 다루지 않습니다. 필요하면 포트를 직접 여세요.", cls: "off" };
     default:
       return { text: "확인 중…", cls: "off" };
   }

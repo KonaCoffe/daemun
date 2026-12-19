@@ -5,6 +5,7 @@
   import { say } from "../lib/toast.svelte";
   import ErrorBox from "../lib/ErrorBox.svelte";
   import Icon from "../lib/Icon.svelte";
+  import { isWindows, port22Hint } from "../lib/platform";
 
   const s = $derived(app.status);
   let next = $state<number | undefined>();
@@ -19,13 +20,19 @@
   let steps = $state<Record<PortStep, { state: StepState; message: string | null }>>(blank());
   let target = 0;
 
-  const labels: Record<PortStep, { title: string; hint?: string }> = {
+  const labels: Record<PortStep, { title: string; hint?: string }> = $derived(isWindows() ? {
     bind_new: { title: "새 포트에서 연결 받기 시작", hint: "옛 포트도 계속 열려 있습니다." },
     firewall_both: { title: "방화벽 규칙 확인", hint: "규칙은 포트가 아니라 daemun.exe 프로세스에 걸려 있어 새 포트도 바로 열립니다." },
     self_check: { title: "새 포트로 직접 접속해 확인" },
     stop_old: { title: "옛 포트에서 연결 받기 중지", hint: "이미 접속한 세션은 그대로 유지됩니다." },
     firewall_new: { title: "방화벽 규칙 다시 확인", hint: "옛 포트는 더 이상 듣지 않으므로 닫힌 것과 같습니다." },
-  };
+  } : {
+    bind_new: { title: "새 포트에서 연결 받기 시작", hint: "옛 포트도 계속 열려 있습니다." },
+    firewall_both: { title: "방화벽", hint: "이 서버에서는 Daemun이 방화벽을 다루지 않아 건너뜁니다. 필요하면 새 포트를 직접 여세요." },
+    self_check: { title: "새 포트로 직접 접속해 확인" },
+    stop_old: { title: "옛 포트에서 연결 받기 중지", hint: "이미 접속한 세션은 그대로 유지됩니다." },
+    firewall_new: { title: "방화벽", hint: "건너뜁니다. 옛 포트는 더 이상 듣지 않습니다." },
+  });
 
   function blank() {
     return Object.fromEntries(PORT_STEPS.map((k) => [k, { state: "" as StepState, message: null }])) as Record<
@@ -95,7 +102,7 @@
   </div>
   <button class="btn btn-primary" disabled={busy}>포트 바꾸기</button>
 </form>
-<p class="hint">지금 포트는 <b>{s?.port ?? "…"}</b>입니다. 22번은 Windows 내장 OpenSSH와 겹칠 수 있습니다.</p>
+<p class="hint">지금 포트는 <b>{s?.port ?? "…"}</b>입니다. {port22Hint()}</p>
 <ErrorBox {error} />
 <ol class="steps">
   {#each PORT_STEPS as k (k)}
@@ -111,8 +118,10 @@
   <dl class="facts">
     <dt>규칙</dt><dd><span class="state {fw.cls}">{fw.text}</span></dd>
   </dl>
-  <p class="mt-m">
-    <button type="button" class="btn btn-quiet" disabled={fwBusy} onclick={sync}><Icon name="firewall" />규칙 다시 맞추기</button>
-  </p>
+  {#if isWindows()}
+    <p class="mt-m">
+      <button type="button" class="btn btn-quiet" disabled={fwBusy} onclick={sync}><Icon name="firewall" />규칙 다시 맞추기</button>
+    </p>
+  {/if}
   <ErrorBox error={fwError} />
 </section>

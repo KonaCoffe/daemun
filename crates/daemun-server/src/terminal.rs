@@ -238,11 +238,30 @@ mod tests {
         ));
     }
 
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn local_terminal_fails_cleanly_off_windows() {
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_terminal_runs_a_unix_shell() {
+        use crate::shell::{TermInput, TermOutput};
         let t = LocalTerminals::new(std::env::temp_dir(), Arc::new(Hub::new(None)));
         let size = PtySize { cols: 80, rows: 24 };
-        assert!(t.open(&Target::Server, size, "root").await.is_err());
+        let mut io = t.open(&Target::Server, size, "root").await.unwrap();
+        io.input
+            .send(TermInput::Data(b"echo daemun-$((40+2)); exit 7\n".to_vec()))
+            .await
+            .unwrap();
+        let mut seen = String::new();
+        let code = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match io.output.recv().await {
+                    Some(TermOutput::Data(d)) => seen.push_str(&String::from_utf8_lossy(&d)),
+                    Some(TermOutput::Exit(c)) => return c,
+                    None => return None,
+                }
+            }
+        })
+        .await
+        .expect("the shell exits");
+        assert!(seen.contains("daemun-42"), "{seen}");
+        assert_eq!(code, Some(7));
     }
 }

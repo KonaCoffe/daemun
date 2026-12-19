@@ -1,20 +1,21 @@
 //! Control pipe `\\.\pipe\daemun-ctl` for the CLI (docs/DESIGN.md §11): one JSON request per
 //! line, one JSON response per line. Only SYSTEM, Administrators and the account that runs
-//! the server may connect; remote clients are refused.
+//! the server may connect; remote clients are refused. On Linux and macOS the same protocol
+//! runs over a Unix socket in the data folder, open to root and the server's own account.
 
 use std::sync::Arc;
 
 use daemun_core::api::AdminError;
-use daemun_core::ipc::{PIPE_NAME, Request, Response};
+use daemun_core::ipc::{Request, Response};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 use crate::admin::AdminService;
 
-/// Takes the standard pipe. Fails when it is taken already: by another Daemun, or by a
-/// program waiting for the CLI to hand it passwords.
-pub fn listen() -> anyhow::Result<Listener> {
-    listen_on(PIPE_NAME)
+/// Takes the standard address (`ipc::control_address`). Fails when it is taken already: by
+/// another Daemun, or by a program waiting for the CLI to hand it passwords.
+pub fn listen(address: &str) -> anyhow::Result<Listener> {
+    listen_on(address)
 }
 
 /// `listen_on(name)` and `serve` in one, for tests.
@@ -43,6 +44,7 @@ pub async fn dispatch(admin: &AdminService, req: Request) -> Response {
         Request::ConfigReload => done(admin.reload().await),
         Request::Audit { query } => admin
             .query_audit(&query)
+            .await
             .map_or_else(Response::Error, Response::Audit),
         Request::ShareList => Response::Shares(admin.list_shares()),
         Request::ShareAdd { share } => done(admin.add_share(share).await),
@@ -72,6 +74,19 @@ pub async fn dispatch(admin: &AdminService, req: Request) -> Response {
                 .collect();
             Response::Logs { lines, last }
         }
+        Request::Retention { set } => match set {
+            None => Response::Retention(admin.retention()),
+            Some(r) => admin
+                .set_retention(r, "")
+                .await
+                .map_or_else(Response::Error, Response::Retention),
+        },
+        Request::LogStorage => admin
+            .log_storage()
+            .map_or_else(Response::Error, Response::LogStorage),
+        Request::LogPrune { kind, keep_days } => admin
+            .prune_logs(kind, keep_days, "")
+            .map_or_else(Response::Error, Response::LogPruned),
         Request::LogLevel { spec, minutes } => match spec {
             None => Response::LogLevel(crate::livelog::hub().level()),
             Some(spec) => crate::livelog::hub()
@@ -133,31 +148,8 @@ pub async fn dispatch(admin: &AdminService, req: Request) -> Response {
 
 #[cfg(windows)]
 pub use imp::{Listener, call, listen_on};
-
-#[cfg(not(windows))]
-pub struct Listener;
-
-#[cfg(not(windows))]
-pub fn listen_on(_name: &str) -> anyhow::Result<Listener> {
-    Ok(Listener)
-}
-
-#[cfg(not(windows))]
-impl Listener {
-    pub async fn serve(
-        self,
-        _admin: Arc<AdminService>,
-        cancel: CancellationToken,
-    ) -> anyhow::Result<()> {
-        cancel.cancelled().await;
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-pub async fn call(_name: &str, _req: &Request) -> anyhow::Result<Option<Response>> {
-    Ok(None)
-}
+#[cfg(unix)]
+pub use unix::{Listener, call, listen_on};
 
 async fn answer<S>(admin: Arc<AdminService>, stream: S)
 where
@@ -343,6 +335,125 @@ mod imp {
             .next_line()
             .await?
             .context("the server closed the control pipe without answering")?;
+        Ok(Some(serde_json::from_str(&reply)?))
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::io;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use anyhow::Context;
+    use daemun_core::ipc::{Request, Response};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::admin::AdminService;
+
+    fn me() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    /// The bound socket. The file goes when the listener does.
+    pub struct Listener {
+        listener: UnixListener,
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    pub fn listen_on(name: &str) -> anyhow::Result<Listener> {
+        let path = Path::new(name);
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if !meta.file_type().is_socket() {
+                anyhow::bail!("{name} exists and is not a socket; remove it first");
+            }
+            // A server that answers there is running; one that does not left it behind.
+            if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                anyhow::bail!(
+                    "another Daemun is serving {name} (the service, or `daemun run`). Stop it first"
+                );
+            }
+            std::fs::remove_file(path).with_context(|| format!("removing stale {name}"))?;
+        }
+        let listener = UnixListener::bind(path)
+            .with_context(|| format!("cannot create the control socket {name}"))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Listener {
+            listener,
+            path: path.to_path_buf(),
+        })
+    }
+
+    impl Listener {
+        /// Answers CLI requests until `cancel` fires. Only root and this account are served.
+        pub async fn serve(
+            self,
+            admin: Arc<AdminService>,
+            cancel: CancellationToken,
+        ) -> anyhow::Result<()> {
+            loop {
+                let (conn, _) = tokio::select! {
+                    r = self.listener.accept() => r.context("waiting for a CLI connection")?,
+                    () = cancel.cancelled() => return Ok(()),
+                };
+                match conn.peer_cred() {
+                    Ok(c) if c.uid() == 0 || c.uid() == me() => {
+                        tokio::spawn(super::answer(admin.clone(), conn));
+                    }
+                    Ok(c) => tracing::warn!(uid = c.uid(), "control socket: refused a client"),
+                    Err(e) => tracing::warn!(error = %e, "control socket: unknown client"),
+                }
+            }
+        }
+    }
+
+    /// Sends one request to the running server. `Ok(None)` when no server is listening.
+    pub async fn call(name: &str, req: &Request) -> anyhow::Result<Option<Response>> {
+        let meta = match std::fs::symlink_metadata(name) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => anyhow::bail!(
+                "this account cannot reach the running server; run as root (sudo) or as the \
+                 account that runs Daemun"
+            ),
+            Err(e) => return Err(e).context("looking at the control socket"),
+        };
+        // A squatter's socket would get every request, passwords too.
+        if !meta.file_type().is_socket() || (meta.uid() != 0 && meta.uid() != me()) {
+            anyhow::bail!(
+                "{name} belongs to user id {}, neither root nor this account; it is not \
+                 Daemun, so nothing was sent to it",
+                meta.uid()
+            );
+        }
+        let stream = match UnixStream::connect(name).await {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => anyhow::bail!(
+                "the running server refused this account; run as root (sudo) or as the account \
+                 that runs Daemun"
+            ),
+            Err(e) => return Err(e).context("connecting to the control socket"),
+        };
+        let (read, mut write) = tokio::io::split(stream);
+        let mut line = serde_json::to_vec(req)?;
+        line.push(b'\n');
+        write.write_all(&line).await?;
+        let reply = BufReader::new(read)
+            .lines()
+            .next_line()
+            .await?
+            .context("the server closed the control socket without answering")?;
         Ok(Some(serde_json::from_str(&reply)?))
     }
 }

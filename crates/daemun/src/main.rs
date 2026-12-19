@@ -22,10 +22,11 @@ use daemun_core::config::DataDir;
 #[command(
     name = "daemun",
     version,
-    about = "Lightweight self-hosted SSH/SFTP server for Windows"
+    about = "Lightweight self-hosted SSH/SFTP server"
 )]
 struct Cli {
-    /// Data directory (config, accounts, host keys). Default: %ProgramData%\Daemun
+    /// Data directory (config, accounts, host keys). Default: %ProgramData%\Daemun on
+    /// Windows, /var/lib/daemun on Linux, /Library/Application Support/Daemun on macOS
     #[arg(long, global = true, env = "DAEMUN_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
@@ -55,7 +56,7 @@ enum Command {
     /// Space limits
     #[command(subcommand)]
     Quota(share::QuotaCmd),
-    /// The running server's live log and log level
+    /// The running server's live log and log level; size and cleanup of the log files
     #[command(subcommand)]
     Log(log::Cmd),
     /// List or disconnect live sessions
@@ -114,6 +115,7 @@ fn real_main() -> anyhow::Result<()> {
         .data_dir
         .map(DataDir::new)
         .unwrap_or_else(DataDir::system_default);
+    ctl::set_data_dir(dir.path());
     // Before anything is written there: these may create the folder, keys, accounts or
     // settings, and `ProgramData` would let every local user read them. The service locks
     // it in `service install` and `service run`; the rest only talk to the pipe.
@@ -144,9 +146,7 @@ fn real_main() -> anyhow::Result<()> {
                 run_mode: RunMode::Foreground,
             },
             || {},
-            async {
-                let _ = tokio::signal::ctrl_c().await;
-            },
+            daemun_server::shutdown_signal(),
         ),
         Command::Service(cmd) => service::run(&dir, cmd),
         Command::Status => ctl::status(),
@@ -154,7 +154,7 @@ fn real_main() -> anyhow::Result<()> {
         Command::Share(cmd) => share::run(&dir, cmd),
         Command::Quota(cmd) => share::run_quota(cmd),
         Command::Session(cmd) => session::run(cmd),
-        Command::Log(cmd) => log::run(cmd),
+        Command::Log(cmd) => log::run(&dir, cmd),
         Command::Port(cmd) => port::run_port(&dir, cmd),
         Command::Firewall(cmd) => port::run_firewall(&dir, cmd),
         Command::Gate { state } => port::run_gate(state == "open"),

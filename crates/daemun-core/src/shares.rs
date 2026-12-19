@@ -361,7 +361,6 @@ quota = "1GB"
         assert!(toml::from_str::<ShareDb>(unknown).is_err());
     }
 
-    #[cfg(windows)]
     #[test]
     fn secrets_are_sealed_on_save_and_hidden_from_views() {
         let dir = tempfile::tempdir().unwrap();

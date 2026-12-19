@@ -17,11 +17,24 @@ impl AgentDir {
     }
 
     /// `%ProgramData%\DaemunAgent`.
+    #[cfg(windows)]
     pub fn system_default() -> Self {
         let base = std::env::var_os("ProgramData")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
         Self(base.join("DaemunAgent"))
+    }
+
+    /// `/Library/Application Support/DaemunAgent` on macOS.
+    #[cfg(target_os = "macos")]
+    pub fn system_default() -> Self {
+        Self(PathBuf::from("/Library/Application Support/DaemunAgent"))
+    }
+
+    /// `/var/lib/daemun-agent` on Linux and other Unix systems.
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    pub fn system_default() -> Self {
+        Self(PathBuf::from("/var/lib/daemun-agent"))
     }
 
     pub fn path(&self) -> &Path {

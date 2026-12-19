@@ -3,6 +3,8 @@
 //! typed by an administrator stays plain in memory only until the file is saved. `Debug`
 //! never shows either form.
 //!
+//! On Linux and macOS there is no DPAPI: see the Unix `imp` below.
+//!
 //! 0.1.0 sealed without entropy as `dpapi:<base64>`, which any program on the machine could
 //! open with one call. Those are still read, and sealed again the v2 way on the next save.
 //! The entropy is in daemun.exe, so this only raises the bar: the data folder's ACL (§7.1)
@@ -231,13 +233,117 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+/// Where the Unix key file is: set by `acl::secure_data_dir` before anything is sealed.
+#[cfg(unix)]
+static KEY_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Unix: seal with the key in `<dir>/secret.key` from now on.
+#[cfg(unix)]
+pub fn use_key_dir(dir: &std::path::Path) {
+    *KEY_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
+}
+
+#[cfg(not(unix))]
+pub fn use_key_dir(_dir: &std::path::Path) {}
+
+/// Unix has no DPAPI. Values are sealed with AES-256-GCM under a random key kept in the
+/// data folder (`secret.key`, mode 0600, the folder itself 0700); the entropy is the
+/// associated data. They keep the `dpapi:v2:` tag so the file format is the same on every
+/// platform; a value sealed on another machine does not open here, as on Windows.
+/// Without a data folder (library tests) the key lives only in memory for this process.
+#[cfg(unix)]
 mod imp {
-    pub fn protect(_: &[u8], _: &[u8]) -> anyhow::Result<Vec<u8>> {
-        anyhow::bail!("secrets can only be stored on Windows")
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::Mutex;
+
+    use anyhow::Context;
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    const KEY_FILE: &str = "secret.key";
+    const KEY_LEN: usize = 32;
+
+    static MEMORY_KEY: Mutex<Option<[u8; KEY_LEN]>> = Mutex::new(None);
+
+    fn random<const N: usize>() -> anyhow::Result<[u8; N]> {
+        let mut b = [0u8; N];
+        SystemRandom::new()
+            .fill(&mut b)
+            .map_err(|_| anyhow::anyhow!("no random numbers"))?;
+        Ok(b)
     }
-    pub fn unprotect(_: &[u8], _: Option<&[u8]>) -> anyhow::Result<Vec<u8>> {
-        anyhow::bail!("secrets can only be read on Windows")
+
+    fn key() -> anyhow::Result<LessSafeKey> {
+        let dir = super::KEY_DIR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let bytes = match dir {
+            Some(dir) => file_key(&dir.join(KEY_FILE))?,
+            None => {
+                let mut k = MEMORY_KEY.lock().unwrap_or_else(|e| e.into_inner());
+                match *k {
+                    Some(b) => b,
+                    None => *k.insert(random()?),
+                }
+            }
+        };
+        let unbound =
+            UnboundKey::new(&AES_256_GCM, &bytes).map_err(|_| anyhow::anyhow!("bad secret key"))?;
+        Ok(LessSafeKey::new(unbound))
+    }
+
+    fn file_key(path: &std::path::Path) -> anyhow::Result<[u8; KEY_LEN]> {
+        match std::fs::read(path) {
+            Ok(b) => b
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("{} is not a Daemun key", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let b: [u8; KEY_LEN] = random()?;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+                    .with_context(|| format!("creating {}", path.display()))?;
+                f.write_all(&b)?;
+                f.sync_all()?;
+                Ok(b)
+            }
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn protect(data: &[u8], entropy: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let key = key()?;
+        let nonce: [u8; NONCE_LEN] = random()?;
+        let mut sealed = data.to_vec();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(entropy),
+            &mut sealed,
+        )
+        .map_err(|_| anyhow::anyhow!("sealing failed"))?;
+        let mut out = nonce.to_vec();
+        out.extend(sealed);
+        Ok(out)
+    }
+
+    pub fn unprotect(data: &[u8], entropy: Option<&[u8]>) -> anyhow::Result<Vec<u8>> {
+        let entropy = entropy
+            .ok_or_else(|| anyhow::anyhow!("this secret was sealed by Daemun 0.1.0 on Windows"))?;
+        if data.len() < NONCE_LEN {
+            anyhow::bail!("stored secret is too short");
+        }
+        let (nonce, sealed) = data.split_at(NONCE_LEN);
+        let nonce =
+            Nonce::try_assume_unique_for_key(nonce).map_err(|_| anyhow::anyhow!("bad nonce"))?;
+        let mut buf = sealed.to_vec();
+        let clear = key()?
+            .open_in_place(nonce, Aad::from(entropy), &mut buf)
+            .map_err(|_| anyhow::anyhow!("stored secret does not open with this machine's key"))?;
+        Ok(clear.to_vec())
     }
 }
 
@@ -255,7 +361,6 @@ mod tests {
         assert_eq!(base64_encode(b"Ma"), "TWE=");
     }
 
-    #[cfg(windows)]
     #[test]
     fn seals_and_reveals() {
         let mut s = Secret::plain("hunter2-한글");

@@ -86,6 +86,7 @@ pub fn system() -> Box<dyn Firewall> {
 
 /// `RemoteAddresses` reads back normalized: `any` as `*`, IPv4 prefixes as masks
 /// (`10.0.0.0/24` as `10.0.0.0/255.255.255.0`), single addresses with a full mask.
+#[cfg(any(windows, test))]
 fn same_remote(current: &str, wanted: &str) -> bool {
     fn norm_one(a: &str) -> String {
         let a = a.trim().to_ascii_lowercase();

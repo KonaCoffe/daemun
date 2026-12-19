@@ -67,11 +67,20 @@ async fn shell_on_an_agent() {
         assert!(text.contains("on-"), "{text}");
         assert_eq!(code, Some(3), "{text}");
     } else {
-        // The agent started the shell, which runs on Windows only: its error comes back
-        // through the tunnel, then 127.
+        io.input
+            .send(TermInput::Resize(PtySize {
+                cols: 100,
+                rows: 30,
+            }))
+            .await
+            .unwrap();
+        io.input
+            .send(TermInput::Data(b"echo on-$((40+2)); exit 3\n".to_vec()))
+            .await
+            .unwrap();
         let (text, code) = drain(io.output).await;
-        assert!(text.contains("shells run on Windows only"), "{text}");
-        assert_eq!(code, Some(127));
+        assert!(text.contains("on-42"), "{text}");
+        assert_eq!(code, Some(3), "{text}");
     }
 
     // Not enrolled with --shell: refused before a channel is opened.
@@ -106,10 +115,7 @@ async fn closed_input_ends_the_agent_shell() {
         .unwrap();
     drop(input);
     let (_, code) = drain(output).await;
-    // Off Windows the shell may have exited (127) before the close got there.
-    if cfg!(windows) {
-        assert_eq!(code, None);
-    }
+    assert_eq!(code, None);
     // The agent is still connected and serves the next terminal.
     assert!(d.state.agents.is_online("srv01"));
     assert!(

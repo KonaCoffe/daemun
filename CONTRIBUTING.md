@@ -11,7 +11,7 @@
 
 ## 개발 환경
 
-Windows, Rust 1.89 이상, Node.js가 필요해요. release 빌드가 웹 콘솔을 실행 파일 안에 넣기 때문에 웹 콘솔을 먼저 빌드해요.
+Rust 1.89 이상과 Node.js가 필요해요. Windows, Linux, macOS 어디서나 개발할 수 있어요. release 빌드가 웹 콘솔을 실행 파일 안에 넣기 때문에 웹 콘솔을 먼저 빌드해요.
 
 ```powershell
 cd web; npm ci; npm run build; cd ..
@@ -28,8 +28,10 @@ cargo test --workspace
 cargo deny check
 ```
 
-CI는 Windows에서 돌아요. 일부 테스트는 디렉터리 정션(`mklink /J`)과 `.lnk` 바로가기로 홈 감옥을 시험하기
-때문에 Windows에서만 돌고, 정션을 만드는 데 관리자 권한은 필요 없어요.
+CI는 Windows, Ubuntu, macOS에서 같은 검사를 돌리고 Docker 이미지도 빌드해요. 디렉터리 정션(`mklink /J`)과
+`.lnk` 바로가기로 홈 감옥을 시험하는 테스트는 Windows에서만, 심볼릭 링크 탈출 테스트는 Unix에서 돌아요.
+플랫폼마다 다른 부분은 [docs/DESIGN.md §25](docs/DESIGN.md)에 있어요. Windows 전용 코드를 고쳤다면
+Unix 쪽 짝(`#[cfg(unix)]` 모듈)도 함께 고쳐 주세요.
 
 ## 지켜 주세요
 

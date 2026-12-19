@@ -1,11 +1,11 @@
-//! Console output, the daily log file `logs/daemun.YYYY-MM-DD.log`, the audit log and the
+//! Console output, the log files `logs/daemun.YYYY-MM-DD[.N].log` (`retention.rs`), the audit log and the
 //! live log (docs/DESIGN.md §21). M2 owns this file.
 
 use daemun_core::config::DataDir;
 use daemun_core::term;
 use daemun_server::audit::{self, AuditLayer};
 use daemun_server::livelog::{self, LiveLayer, Redacting};
-use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use daemun_server::retention::ServerLogFiles;
 use tracing_subscriber::field::RecordFields;
 use tracing_subscriber::filter::{EnvFilter, filter_fn};
 use tracing_subscriber::fmt::FormatFields;
@@ -23,7 +23,6 @@ impl<'w> FormatFields<'w> for FileFields {
     }
 }
 
-const KEEP_LOG_FILES: usize = 30;
 const DEFAULT_LEVEL: &str = "info,russh=warn";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,15 +115,12 @@ pub fn init(dir: &DataDir, mode: Mode) {
     }
 }
 
-fn file_layers(dir: &DataDir) -> anyhow::Result<(RollingFileAppender, AuditLayer)> {
-    let logs = dir.log_dir();
-    std::fs::create_dir_all(&logs)?;
-    let files = RollingFileAppender::builder()
-        .rotation(Rotation::DAILY)
-        .filename_prefix("daemun")
-        .filename_suffix("log")
-        .max_log_files(KEEP_LOG_FILES)
-        .build(&logs)?;
+fn file_layers(dir: &DataDir) -> anyhow::Result<(ServerLogFiles, AuditLayer)> {
+    // `[retention] log_file_max_mb`; the server applies later changes to the same writer.
+    let max = daemun_core::config::Config::load(dir)
+        .map(|c| u64::from(c.retention.log_file_max_mb) << 20)
+        .unwrap_or(0);
+    let files = ServerLogFiles::new(dir, max)?.install();
     Ok((files, AuditLayer::new(dir)?))
 }
 

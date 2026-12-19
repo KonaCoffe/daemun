@@ -144,6 +144,7 @@ impl AdminService {
             tracing::warn!(error = %e, "firewall rule not synced at startup");
         }
         service.refresh_firewall_state().await;
+        service.spawn_retention();
         Ok(service)
     }
 
@@ -181,6 +182,9 @@ impl AdminService {
                 .clone(),
             run_mode: self.run_mode,
             last_update: self.last_update(),
+            platform: daemun_core::api::Platform::current(),
+            container: daemun_core::api::in_container(),
+            data_dir: self.data_dir().path().display().to_string(),
         }
     }
 

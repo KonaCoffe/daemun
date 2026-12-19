@@ -113,7 +113,7 @@ daemun/                       # 저장소 루트
 | 비동기 | `tokio` (rt-multi-thread, net, fs, sync, signal) | 워커 스레드 수 = `min(코어 수, 8)` |
 | 비밀번호 | `argon2` | Argon2id, CPU 전용 |
 | 설정 | `serde`, `toml` | |
-| 로그 | `tracing`, `tracing-subscriber`, `tracing-appender` | 일 단위 롤링 |
+| 로그 | `tracing`, `tracing-subscriber` | 날짜·크기로 나누는 파일 쓰기는 직접 구현(`retention.rs`) |
 | 서비스 | `windows-service` | SCM 등록/제어 |
 | Win32 / COM | `windows`, `windows-sys` | 방화벽(INetFwPolicy2), 파일 ACL, 파이프 보안 설명자, DPAPI, ConPTY |
 | CLI | `clap` (derive), `rpassword` | |
@@ -199,12 +199,19 @@ daemun agent add|list|del|rekey|update ...            # §18
 ├─ agents.toml               # 등록한 에이전트 (§18.3)
 ├─ usage.toml                # 용량 사용량 캐시 (§16.10)
 ├─ hostkeys\ssh_host_ed25519_key
-├─ logs\daemun.YYYY-MM-DD.log, restart.log, update.log
+├─ logs\daemun.YYYY-MM-DD.log, daemun.YYYY-MM-DD.N.log, restart.log, update.log
 ├─ audit\audit-YYYY-MM-DD.jsonl   # 감사 기록, 한 줄에 JSON 하나, UTC 날짜
 ├─ backup\<시각>\            # 셀프 업데이트 전 설정 백업 (§22)
 └─ update\state.json         # 셀프 업데이트 진행 상태 (§22)
 ```
-ACL: `SYSTEM`, `Administrators` 모든 권한 / 그 외 접근 없음(`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`). 로그 파일은 30개까지 남긴다.
+ACL: `SYSTEM`, `Administrators` 모든 권한 / 그 외 접근 없음(`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`). 로그 파일과 감사 기록 파일의 보관은 아래 "보관"을 따른다.
+
+**보관** (`daemun-server/src/retention.rs`): 감사 기록은 `audit/audit-YYYY-MM-DD.jsonl`, UTC 하루에 한 파일이다. 서버 로그는 `logs/daemun.YYYY-MM-DD.log`로 시작해, 파일이 `log_file_max_mb`를 넘으려 하면 같은 날의 `daemun.YYYY-MM-DD.1.log`, `.2.log` …로 이어 쓴다. 한 줄(이벤트 하나)은 나뉘지 않는다. 다시 시작하면 오늘의 마지막 파일에 이어 쓴다. 이 이름 꼴만 다루고 `restart.log`·`update.log`는 건드리지 않는다.
+- 자동: 서버가 시작할 때, 그 뒤 매시간, 보관 설정을 바꿨을 때 `[retention]`대로 정리한다. 먼저 `*_days`보다 오래된 날의 파일을 지우고(오늘 파일은 남긴다), 이어서 모두 합친 크기가 `*_max_mb`를 넘으면 가장 오래된 파일부터 지운다. 크기 기준에서는 가장 새 파일(지금 쓰는 파일)만 남기므로, 디버그 수준으로 하루 만에 많이 쌓여도 오늘의 앞쪽 파일부터 지워져 전체가 `log_max_mb` 안에 머문다. 0은 제한 없음. 실제로 지운 것이 있을 때만 감사 기록 `log-prune`(peer `retention`)을 남긴다.
+- 실행 중 변경: CLI `daemun log retention [--audit-days N] [--audit-max-mb N] [--log-days N] [--log-max-mb N] [--log-file-max-mb N]`, 웹 `GET/PUT /api/v1/logs/retention`과 **설정 › 로그 보관**. `config.toml`에 저장하고, 파일 크기는 다음 줄부터, 정리는 바로 새 기준을 따른다. 서버가 멈춰 있으면 CLI가 파일만 고친다. `log_file_max_mb`는 `log_max_mb`보다 클 수 없다. 보관을 줄이면 감사 기록이 지워질 수 있으므로 웹에서는 터미널 권한 관리자만 바꿀 수 있고, 감사 기록 `retention-set`이 남는다.
+- 감사 기록 항목의 `target`·`detail`은 4KB, `action`은 128바이트에서 자른다.
+- 수동: CLI `daemun log usage`, `daemun log prune {audit|server} --keep-days N`(서버가 멈춰 있으면 파일을 직접 다룬다), 웹 `GET /api/v1/logs/storage`, `POST /api/v1/logs/prune {kind, keep_days}`와 감사 기록·서버 로그 화면의 "보관" 영역. `keep_days`는 1 이상(오늘 포함 N일 남김). 감사 기록을 지우는 것은 흔적을 지우는 일이므로 웹에서는 터미널 권한 관리자만 할 수 있고, 언제나 감사 기록 `log-prune`이 오늘 파일에 남는다.
+- 조회: 감사 기록 조회(`AuditLog::query`)는 날짜 파일을 뒤에서부터 64KB씩 읽어 최신 항목부터 돌려주고, `limit`(기본 500, 최대 5,000)에 차거나 `from`보다 이른 항목을 만나면 멈춘다. 메모리는 돌려주는 항목만큼만 쓰고, 64KB가 넘는 줄은 읽지 않고 건너뛴다.
 
 - 서비스 설치 때만이 아니라 **폴더에 무언가를 쓰는 모든 경로가 쓰기 전에** 잠근다(`acl::secure_data_dir`): `daemun run`, `user`·`share`·`port`·`firewall`·`admin`(서버가 없으면 파일을 직접 고친다), `hostkey`, 서비스 시작, 에이전트의 `enroll`·`run`·서비스 시작. 없으면 만든다. `ProgramData`는 `Users`에게 읽기와 만들기를 물려주므로, 잠그기 전에 쓰면 호스트 키와 계정 파일을 다른 사용자가 읽을 수 있다.
 - 권한 상승 상태(또는 SYSTEM)면 소유자를 `Administrators`로 바꾼다. 권한 상승 없이 실행하면 소유자는 그대로 두고 실행한 계정에도 모든 권한을 준다. 그러지 않으면 자기 폴더를 읽지 못한다. 이때 폴더 소유자가 실행한 계정도 관리자도 아니면 거부한다(소유자는 언제든 잠금을 풀 수 있다).
@@ -238,6 +245,13 @@ listen   = "127.0.0.1:8022"     # 기본은 로컬만. 외부에 열려면 tls_c
 # tls_cert = 'C:\certs\web.pem'
 # tls_key  = 'C:\certs\web.key'
 session_ttl_secs = 28800
+
+[retention]                     # §7.1 보관. 0이면 제한 없음
+audit_days     = 365
+audit_max_mb   = 4096           # 감사 기록 전체
+log_days       = 30
+log_max_mb     = 2048           # 서버 로그 전체
+log_file_max_mb = 100           # 서버 로그 파일 하나. 넘으면 같은 날의 다음 파일로
 ```
 처음 실행할 때 기본값으로 만든다. 로그 수준은 설정 파일이 아니라 환경 변수 `DAEMUN_LOG`(기본 `info,russh=warn`)와 실행 중 변경(§21)으로 정한다.
 
@@ -1033,7 +1047,7 @@ perm  = "rw"
 ## 21. 실시간 로그
 
 - tracing 레이어 하나가 최근 로그를 고정 크기 링 버퍼(5,000줄)에 두고 broadcast로 내보낸다. 파일 로그(§7.1)는 그대로다.
-- 웹: **로그** 화면. SSE `GET /api/v1/logs/stream?level=..&share=..&user=..`로 실시간 표시하고, 처음에 버퍼 내용을 보낸다. 일시정지, 수준·대상 필터, 검색, 내려받기. 관리자만 볼 수 있다. 스트림은 먼저 구독한 뒤 버퍼를 보내므로 그 사이의 줄을 놓치지 않는다. 읽는 쪽이 뒤처지면 끊지 않고 `skipped` 이벤트로 건너뛴 줄 수를 알린다.
+- 웹: **서버 로그** 화면(감사 기록은 **감사 기록** 화면). 줄마다 메시지는 8KB, 필드 값은 2KB에서 잘라 링 버퍼가 수십 MB를 넘지 않게 한다(파일에는 그대로 쓴다). SSE `GET /api/v1/logs/stream?level=..&share=..&user=..`로 실시간 표시하고, 처음에 버퍼 내용을 보낸다. 일시정지, 수준·대상 필터, 검색, 내려받기. 관리자만 볼 수 있다. 스트림은 먼저 구독한 뒤 버퍼를 보내므로 그 사이의 줄을 놓치지 않는다. 읽는 쪽이 뒤처지면 끊지 않고 `skipped` 이벤트로 건너뛴 줄 수를 알린다.
 - CLI: `daemun log tail [-f] [-n 50] [--level warn] [--share nas] [--user alice] [--grep 530]`. 제어 파이프는 요청 하나에 응답 하나인 형식을 그대로 두고, `-f`는 "이 번호 다음 줄"(`log_since`)을 0.5초마다 묻는다.
 - 원격 연산과 점검은 `remote{share=...}` span 안에서 돈다. 그래서 공유 폴더로 거를 수 있다. 콘솔과 파일이 span 필드 서식을 공유하면 파일에 색 코드가 섞이므로, 파일 쪽은 필드 서식기를 다른 타입으로 둔다.
 - 실행 중 상세 로그: `daemun log level remote=debug [--for 30m]`(웹 `GET/PUT /api/v1/logs/level`에도 같은 선택), `default`로 되돌린다. 지정 시간이 지나면 원래 수준으로 돌아간다. 연결 문제를 잡을 때 FTP 명령·응답 코드, TLS 단계, SSH 인증 방식이 보인다. 수준을 바꾸면 감사 기록 `log-level`이 남는다.
@@ -1142,3 +1156,25 @@ bob,/공용,pub,,r
 - **크기**: 웹 터미널로 `daemun.exe`(`x86_64-pc-windows-gnu` 릴리스)가 약 614 KiB 커졌다. `web/dist`가 1,048 → 1,384 KiB(xterm 청크), 나머지는 axum `ws` 기능(tokio-tungstenite, sha1)이다.
 
 **테스트**: `daemun-web/src/tests.rs`가 실제 TCP로 서버를 띄우고 가짜 에코 터미널과 WebSocket 클라이언트로 다른 Origin·Origin 없음 403, 쿠키 없음 401, 권한 없음 403, 입출력과 크기 변경, 종료 코드, 유휴 4001, 권한 회수·로그아웃 4003, `agent:srv01` 대상이 목록과 `open`까지 가는지 본다. `daemun-agent/tests/terminal.rs`가 프로세스 안 에이전트로 목록(`--shell` 없는 에이전트는 빠짐), 셸 열기, `--shell` 없음 403, 없는 에이전트 404, 터널이 끊긴 뒤 목록에서 빠지고 409, 입력을 닫은 뒤에도 에이전트가 다음 터미널을 여는지 확인한다.
+
+## 25. Linux, macOS, Docker
+
+같은 크레이트가 Linux와 macOS에서도 빌드된다. 플랫폼마다 다른 코드는 `#[cfg(windows)]`/`#[cfg(unix)]` 모듈 쌍으로 두고, 바깥으로 내보내는 함수 이름과 시그니처는 같게 맞춘다.
+
+| 주제 | Windows | Unix (Linux, macOS) | 파일 |
+|---|---|---|---|
+| 데이터 폴더 기본값 | `%ProgramData%\Daemun` | Linux `/var/lib/daemun`, macOS `/Library/Application Support/Daemun` (에이전트는 `daemun-agent`/`DaemunAgent`) | `daemun-core/src/config.rs`, `daemun-agent/src/config.rs` |
+| 데이터 폴더 잠금(§7.1) | ACL | `0700`. 이 계정도 root도 아닌 사용자가 소유하면 시작 거부 | `daemun-core/src/acl.rs` |
+| 제어 채널(§11) | 이름 있는 파이프 | `<데이터 폴더>/control.sock`(`0600`). 서버는 `peer_cred`로 root와 자기 uid만 받고, CLI는 소켓 파일 소유자가 root나 자기 uid일 때만 보낸다. 응답하지 않는 낡은 소켓은 지우고 새로 만든다 | `daemun-server/src/control.rs`, `daemun-core/src/ipc.rs` |
+| 비밀 정보(§16.9) | DPAPI | `<데이터 폴더>/secret.key`(32바이트, `0600`) AES-256-GCM, 연관 데이터는 v2 엔트로피. 파일 형식(`dpapi:v2:`)은 같다. 키 위치는 `acl::secure_data_dir`가 정한다 | `daemun-core/src/secret.rs` |
+| 핸들 기반 파일 작업(§16.8) | `FILE_FLAG_OPEN_REPARSE_POINT`, `GetFinalPathNameByHandleW` | 링크 자체 열기: Linux `O_PATH\|O_NOFOLLOW`, macOS `O_EVTONLY\|O_SYMLINK`. 최종 경로: `/proc/self/fd/N`, `F_GETPATH`. 삭제: 부모 폴더 fd에서 장치·inode가 검사한 것과 같은지 본 뒤 `unlinkat`. 이름 변경: `renameat2(RENAME_NOREPLACE)`, `renamex_np(RENAME_EXCL)` | `daemun-server/src/fs/win.rs` |
+| 경로 비교 키 | 소문자, `\` | 대소문자 그대로, `/`. 대소문자만 다른 형제 폴더로 나가지 못한다 | 같은 파일 |
+| 셸(§17), 웹 터미널(§24) | `cmd.exe`, ConPTY, 잡 오브젝트 | `$SHELL`(없으면 `/bin/sh`). pty는 `openpty` + `setsid` + `TIOCSCTTY`, pty 없으면 자기 프로세스 그룹. 끝낼 때 `killpg(SIGKILL)` | `daemun-server/src/shell.rs` |
+| 종료 신호 | Ctrl+C, 서비스 제어 | Ctrl+C와 SIGTERM (`daemun_server::shutdown_signal`) | `daemun-server/src/lib.rs` |
+| 서비스 | `daemun service` | systemd·launchd 파일(`packaging/linux`, `packaging/macos`). `daemun service`는 안내만 한다 | |
+| 방화벽(§10), 셀프 업데이트(§22) | 지원 | 없음 | |
+| 웹 콘솔 안내 문구 | Windows 기준 | `GET /api/v1/status`의 `platform`(`windows`·`linux`·`macos`·`unix`), `container`(`/.dockerenv`·`/run/.containerenv`), `data_dir`로 예시 경로, 셸 계정, 22번 포트, 재시작 방법, 방화벽 안내를 바꾼다. 필드가 없는 옛 서버는 Windows로 본다 | `daemun-core/src/api.rs`, `web/src/lib/platform.ts` |
+
+**Docker**: `Dockerfile`은 Node로 `web/dist`를 빌드하고, Rust로 `daemun`·`daemun-agent`를 빌드해 `debian:bookworm-slim`에 넣는다. uid 10001 `daemun` 계정, PID 1은 `tini`, 볼륨 `/var/lib/daemun`·`/srv/sftp`, 포트 2222·8022. `packaging/docker/entrypoint.sh`는 `config.toml`이 없을 때만 SFTP `0.0.0.0:2222`, 웹 콘솔 `0.0.0.0:8022`(루프백이 아니라 TLS 필수이므로 자체 서명 인증서를 만듦), 방화벽 관리 끔으로 설정을 쓴다. CI의 `docker` 작업이 이미지를 빌드하고 `daemun status`로 확인한다.
+
+**테스트**: CI가 Windows, Ubuntu, macOS에서 같은 검사를 돌린다. 정션·`.lnk` 테스트는 Windows 전용이고, Unix에서는 `tests/mounts.rs`의 `symlinks_lead_to_the_users_folders_only`가 링크 탈출을, `tests/shell.rs`와 `terminal.rs`가 `sh` 문법으로 셸을 시험한다.

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd daemon for Daemun on macOS.
+    sudo install -m755 target/release/daemun /usr/local/bin/daemun
+    sudo install -m644 packaging/macos/io.github.konnacoffe.daemun.plist /Library/LaunchDaemons/
+    sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.konnacoffe.daemun.plist
+  Runs as root with its data in /Library/Application Support/Daemun; manage it with
+  `sudo daemun user add ...`. Stop: sudo launchctl bootout system/io.github.konnacoffe.daemun
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.github.konnacoffe.daemun</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/daemun</string>
+        <string>run</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardErrorPath</key>
+    <string>/Library/Logs/daemun.log</string>
+</dict>
+</plist>

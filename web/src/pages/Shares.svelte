@@ -6,6 +6,7 @@
   import ErrorBox from "../lib/ErrorBox.svelte";
   import Confirm from "../lib/Confirm.svelte";
   import Meter from "../lib/Meter.svelte";
+  import { examplePath, inContainer, isWindows } from "../lib/platform";
 
   let shares = $state<ShareInfo[] | null>(null);
   let error: unknown = $state(null);
@@ -224,7 +225,9 @@
       if (v.trim() !== "" && v.trim() !== dflt) o[k] = v.trim();
     };
     set("host", host);
-    if (port.trim() !== "") o.port = Number(port);
+    // `bind:value` on a number input hands back a number (or null when empty), not a string.
+    const p = String(port ?? "").trim();
+    if (p !== "") o.port = Number(p);
     set("user", user);
     set("root", root, "/");
     if (kind === "ftp") {
@@ -452,8 +455,12 @@
     {#if !remote}
       <div class="field">
         <label for="sp">폴더</label>
-        <input id="sp" type="text" class="mono" placeholder="D:\공용 또는 \\nas\share\dept" required bind:value={path} />
-        <p class="hint">서버에 이미 있는 폴더여야 합니다. 네트워크 공유는 서비스가 이 컴퓨터 계정(도메인\컴퓨터$)으로 접근합니다.</p>
+        <input id="sp" type="text" class="mono" placeholder={examplePath("share")} required bind:value={path} />
+        <p class="hint">
+          {#if isWindows()}서버에 이미 있는 폴더여야 합니다. 네트워크 공유는 서비스가 이 컴퓨터 계정(도메인\컴퓨터$)으로 접근합니다.
+          {:else if inContainer()}컨테이너 안의 폴더여야 합니다. 호스트 폴더는 볼륨(-v)으로 넣어 두세요.
+          {:else}서버에 이미 있는 폴더여야 합니다. 네트워크 공유(NFS, SMB)는 운영체제에서 먼저 마운트해 두세요.{/if}
+        </p>
       </div>
       <div class="field">
         <label for="sq">용량 제한</label>
@@ -462,7 +469,7 @@
       </div>
       <div class="field">
         <label class="row-check"><input type="checkbox" bind:checked={allowLinks} />사용자가 이 폴더 안에 심볼릭 링크를 만들 수 있음</label>
-        <p class="hint">기존 링크와 바로가기는 이 설정과 상관없이 따라갑니다.</p>
+        <p class="hint">{isWindows() ? "기존 링크와 바로가기는" : "기존 심볼릭 링크는"} 이 설정과 상관없이 따라갑니다.</p>
       </div>
     {:else}
       <div class="pair">
@@ -521,7 +528,7 @@
           </div>
         </div>
       {/if}
-      <p class="hint secret-note">비밀번호와 키는 이 컴퓨터에서만 풀 수 있게 암호화해 저장하며, 이 화면에도 다시 보여 주지 않습니다.</p>
+      <p class="hint secret-note">{isWindows() ? "비밀번호와 키는 이 컴퓨터에서만 풀 수 있게 암호화해 저장하며" : "비밀번호와 키는 데이터 폴더의 secret.key로 암호화해 저장하며"}, 이 화면에도 다시 보여 주지 않습니다.</p>
       <div class="pair">
         <div class="field">
           <label for="rr">원격 폴더</label>

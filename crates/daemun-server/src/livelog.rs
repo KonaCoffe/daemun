@@ -22,6 +22,10 @@ use tracing_subscriber::registry::LookupSpan;
 
 /// Lines kept in memory.
 pub const RING: usize = 5000;
+/// Longest message and field value a live log line keeps; the log file has them whole
+/// (up to its daily limit).
+const MAX_MESSAGE: usize = 8 * 1024;
+const MAX_FIELD: usize = 2 * 1024;
 
 type Reload = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
@@ -380,11 +384,14 @@ where
             .remove("log.target")
             .unwrap_or_else(|| meta.target().to_string());
         fields.retain(|k, _| !k.starts_with("log."));
-        let message = redact(&readable(&c.message)).into_owned();
+        // The ring holds RING lines; capping each keeps it within a few tens of MB.
+        let mut message = redact(&readable(&c.message)).into_owned();
+        crate::audit::clip(&mut message, MAX_MESSAGE);
         for v in fields.values_mut() {
             if let std::borrow::Cow::Owned(r) = redact(v) {
                 *v = r;
             }
+            crate::audit::clip(v, MAX_FIELD);
         }
         hub().push(LogLine {
             seq: 0,

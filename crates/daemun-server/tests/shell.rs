@@ -1,5 +1,5 @@
 //! Shell and exec channels for an account with the `shell` right, over a russh client.
-#![cfg(windows)]
+//! Commands are `cmd.exe` syntax on Windows and `sh` syntax elsewhere.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -125,7 +125,12 @@ async fn exec(port: u16, command: &str, input: Option<&[u8]>) -> Outcome {
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_returns_output_and_exit_code() {
     let server = start(true).await;
-    let o = exec(server.port, "echo hi& cd& exit 3", None).await;
+    let cmd = if cfg!(windows) {
+        "echo hi& cd& exit 3"
+    } else {
+        "echo hi; pwd; exit 3"
+    };
+    let o = exec(server.port, cmd, None).await;
     let out = String::from_utf8_lossy(&o.out);
     assert!(!o.refused);
     assert!(out.starts_with("hi"), "{out:?}");
@@ -142,11 +147,21 @@ async fn exec_returns_output_and_exit_code() {
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_reads_input_until_eof_and_keeps_stderr_apart() {
     let server = start(true).await;
-    let o = exec(server.port, "sort", Some(b"pear\r\napple\r\n")).await;
-    assert_eq!(String::from_utf8_lossy(&o.out), "apple\r\npear\r\n");
+    let nl = if cfg!(windows) { "\r\n" } else { "\n" };
+    let input = format!("pear{nl}apple{nl}");
+    let o = exec(server.port, "sort", Some(input.as_bytes())).await;
+    assert_eq!(
+        String::from_utf8_lossy(&o.out),
+        format!("apple{nl}pear{nl}")
+    );
     assert_eq!(o.status, Some(0));
 
-    let o = exec(server.port, "echo out& echo err 1>&2", None).await;
+    let cmd = if cfg!(windows) {
+        "echo out& echo err 1>&2"
+    } else {
+        "echo out; echo err 1>&2"
+    };
+    let o = exec(server.port, cmd, None).await;
     assert_eq!(String::from_utf8_lossy(&o.out).trim(), "out");
     assert_eq!(String::from_utf8_lossy(&o.err).trim(), "err");
 }
@@ -161,8 +176,14 @@ async fn pty_shell_runs_typed_commands() {
         .unwrap();
     ch.request_shell(true).await.unwrap();
     ch.window_change(120, 40, 0, 0).await.unwrap();
-    // The caret keeps the echoed input from matching: only the output has "marker".
-    ch.data(&b"echo mark^er\r"[..]).await.unwrap();
+    // The caret (quotes in sh) keeps the echoed input from matching: only the output has
+    // "marker".
+    let typed: &[u8] = if cfg!(windows) {
+        b"echo mark^er\r"
+    } else {
+        b"echo mark\"\"er\r"
+    };
+    ch.data(typed).await.unwrap();
     ch.data(&b"exit 5\r"[..]).await.unwrap();
     let o = collect(&mut ch).await;
     assert!(

@@ -47,7 +47,10 @@ pub fn run(dir: &AgentDir, cmd: Cmd) -> anyhow::Result<()> {
 
 #[cfg(not(windows))]
 pub fn run(_dir: &AgentDir, _cmd: Cmd) -> anyhow::Result<()> {
-    anyhow::bail!("the agent service runs on Windows only; use `daemun-agent run`")
+    anyhow::bail!(
+        "`daemun-agent service` manages the Windows service. On Linux and macOS run \
+         `daemun-agent run` under systemd or launchd (packaging/linux/daemun-agent.service)"
+    )
 }
 
 #[cfg(windows)]

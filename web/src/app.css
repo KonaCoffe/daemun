@@ -70,6 +70,9 @@ label { display: block; font-weight: 500; margin-bottom: 6px; }
 .hint { color: var(--ink-soft); font-size: var(--t-small); margin-top: 6px; }
 input[type=text], input[type=password], input[type=number], input[type=search], select { font: inherit; color: var(--ink); background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; width: 100%; }
 textarea { font: inherit; color: var(--ink); background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; width: 100%; resize: vertical; }
+/* The native arrow sits against the border and differs per OS: draw our own with the same inset as the text. */
+select { appearance: none; -webkit-appearance: none; padding-right: 38px; background-image: url("./assets/icons/chevron-down.svg"); background-repeat: no-repeat; background-position: right 14px center; background-size: 12px 8px; cursor: pointer; text-overflow: ellipsis; }
+select:disabled { cursor: default; opacity: .6; }
 input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--gunchung); outline-offset: 0; border-color: var(--gunchung); }
 .field { margin-bottom: 18px; }
 .checks { display: flex; flex-wrap: wrap; gap: 8px 18px; }

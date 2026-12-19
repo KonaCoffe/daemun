@@ -1,6 +1,5 @@
 //! M9: remote shares. An FTP server (libunftp, in process) and another Daemun server (as the
 //! SFTP remote) are mounted into an account and used through a real SFTP client.
-#![cfg(windows)]
 
 use std::sync::Arc;
 

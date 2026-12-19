@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { runModeText } from "../lib/platform";
   import { api, type LastUpdate } from "../api";
   import { app, refreshStatus } from "../state.svelte";
   import { bytes, duration, ago, clock } from "../lib/format";
@@ -133,7 +134,7 @@
           {/each}
         </ul>
       {/if}
-      <p class="hint mt-s"><a href="/audit">기록 전체 보기</a></p>
+      <p class="hint mt-s"><a href="/audit">감사 기록 전체 보기</a></p>
     </div>
   </section>
 
@@ -144,7 +145,7 @@
       <dt>방화벽 규칙</dt><dd><span class="state {fw.cls}">{fw.text}</span></dd>
       <dt>SFTP 주소</dt><dd class="mono">{s.listen_addr}:{s.port}</dd>
       <dt>웹 관리 주소</dt><dd class="mono">{location.origin}</dd>
-      <dt>실행 중</dt><dd>{s.run_mode === "service" ? "Windows 서비스" : "콘솔(daemun run)"}, {duration(s.uptime_secs)}째</dd>
+      <dt>실행 중</dt><dd>{runModeText(s.run_mode)}, {duration(s.uptime_secs)}째</dd>
       {#if upd}<dt>마지막 업데이트</dt><dd><span class="state {upd.cls}">{upd.text}</span></dd>{/if}
     </dl>
   </section>

@@ -2,6 +2,7 @@
   import { api, type Mount, type ShareInfo, type UserInfo, type UserPatch } from "../api";
   import { PERMS, limit } from "./format";
   import ErrorBox from "./ErrorBox.svelte";
+  import { examplePath, shellAccount } from "./platform";
 
   let { onsaved }: { onsaved: (message: string) => void } = $props();
 
@@ -117,7 +118,7 @@
     </div>
     <div class="field">
       <label for="uh">홈 폴더</label>
-      <input id="uh" type="text" class="mono" placeholder="D:\sftp\vendor-jp" required bind:value={home} />
+      <input id="uh" type="text" class="mono" placeholder={examplePath("home")} required bind:value={home} />
       <p class="hint">서버에 이미 있는 폴더여야 합니다.</p>
     </div>
     <div class="field">
@@ -163,7 +164,7 @@
     <div class="field">
       <label class="row-check"><input type="checkbox" bind:checked={shell} />SSH 셸과 명령 실행 허용</label>
       <p class="hint" class:warn-text={shell}>
-        명령은 Daemun 서비스 계정(LocalSystem)으로 실행되어 서버 전체를 다룰 수 있습니다. 서버 관리자에게만 허용하세요.
+        명령은 {shellAccount()}으로 실행되어 그 계정이 할 수 있는 모든 일을 할 수 있습니다. 서버 관리자에게만 허용하세요.
         {#if editing?.shell && !shell}저장하면 이 계정의 접속이 모두 끊깁니다.{/if}
       </p>
     </div>

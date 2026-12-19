@@ -11,8 +11,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Json, Router, middleware};
 use daemun_core::api::{
-    AdminError, AuditQuery, FirewallState, NewShare, NewUser, SharePatch, Status, UserPatch,
+    AdminError, AuditQuery, FirewallState, LogKind, LogStorage, NewShare, NewUser, PruneResult,
+    SharePatch, Status, UserPatch,
 };
+use daemun_core::config::RetentionConfig;
 use daemun_core::shares::ShareKind;
 use daemun_core::users::Mount;
 use futures_util::{Stream, StreamExt};
@@ -122,6 +124,9 @@ pub fn routes(state: AppState) -> Router {
         .route("/events", get(events))
         .route("/logs/stream", get(log_stream))
         .route("/logs/level", get(log_level).put(set_log_level))
+        .route("/logs/storage", get(log_storage))
+        .route("/logs/retention", get(get_retention).put(set_retention))
+        .route("/logs/prune", post(prune_logs))
         .route("/terminal", get(crate::terminal::open))
         .route("/terminal/targets", get(crate::terminal::targets))
         .route_layer(middleware::from_fn_with_state(
@@ -472,7 +477,7 @@ async fn query_audit(
         action: blank(p.action),
         limit: p.limit,
     };
-    Ok(Json(s.admin.query_audit(&q)?))
+    Ok(Json(s.admin.query_audit(&q).await?))
 }
 
 /// When a stream ends: at shutdown, when the session expires, or once the session is no
@@ -556,6 +561,42 @@ async fn log_stream(
         .chain(live)
         .take_until(Box::pin(end));
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn log_storage(State(s): State<AppState>) -> ApiResult<Json<LogStorage>> {
+    Ok(Json(s.admin.log_storage()?))
+}
+
+#[derive(Deserialize)]
+struct Prune {
+    kind: LogKind,
+    keep_days: u32,
+}
+
+/// Removing audit records hides what was done, so it takes a server administrator.
+async fn prune_logs(
+    State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+    JsonBody(b): JsonBody<Prune>,
+) -> ApiResult<Json<PruneResult>> {
+    if b.kind == LogKind::Audit {
+        server_admin(&s, &admin, "cleaning up the audit log")?;
+    }
+    Ok(Json(s.admin.prune_logs(b.kind, b.keep_days, &admin)?))
+}
+
+async fn get_retention(State(s): State<AppState>) -> Json<RetentionConfig> {
+    Json(s.admin.retention())
+}
+
+/// Shorter keeping removes audit records, so this takes a server administrator too.
+async fn set_retention(
+    State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+    JsonBody(r): JsonBody<RetentionConfig>,
+) -> ApiResult<Json<RetentionConfig>> {
+    server_admin(&s, &admin, "changing how long logs are kept")?;
+    Ok(Json(s.admin.set_retention(r, &admin).await?))
 }
 
 async fn log_level() -> impl IntoResponse {

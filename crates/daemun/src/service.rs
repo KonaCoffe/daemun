@@ -49,7 +49,11 @@ pub fn run(dir: &DataDir, cmd: Cmd) -> anyhow::Result<()> {
 pub fn run(dir: &DataDir, cmd: Cmd) -> anyhow::Result<()> {
     match cmd {
         Cmd::Update(args) => crate::update::run(dir, args),
-        _ => anyhow::bail!("the Daemun service runs on Windows only; use `daemun run`"),
+        _ => anyhow::bail!(
+            "`daemun service` manages the Windows service. On Linux and macOS run `daemun run` \
+             under systemd or launchd (packaging/linux/daemun.service, \
+             packaging/macos/io.github.konnacoffe.daemun.plist), or use the Docker image"
+        ),
     }
 }
 

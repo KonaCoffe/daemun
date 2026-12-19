@@ -7,6 +7,7 @@ pub mod limits;
 pub mod listener;
 pub mod livelog;
 pub mod remote;
+pub mod retention;
 pub mod sessions;
 mod sftp;
 mod shell;
@@ -276,6 +277,30 @@ async fn run_connection(
     match result {
         Ok(()) => tracing::debug!(%peer, "connection closed"),
         Err(e) => tracing::debug!(%peer, error = %e, "connection ended with error"),
+    }
+}
+
+/// Waits for Ctrl+C, and on Unix also for SIGTERM (what `docker stop`, systemd and launchd
+/// send), so a foreground run shuts down cleanly under a service manager.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

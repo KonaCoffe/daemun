@@ -1,0 +1,7 @@
+.git
+target
+dist
+web/node_modules
+web/dist
+web/build-info
+**/*.tmp

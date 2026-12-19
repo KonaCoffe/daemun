@@ -22,6 +22,47 @@ export interface Status {
   run_mode: RunMode;
   /** Outcome of the most recent self-update or rollback; null when none has run. */
   last_update?: LastUpdate | null;
+  /** What the server runs on; missing from servers that ran on Windows only. */
+  platform?: Platform;
+  /** Inside a Docker or Podman container. */
+  container?: boolean;
+  /** The server's data folder. */
+  data_dir?: string;
+}
+
+export type Platform = "windows" | "linux" | "macos" | "unix";
+
+/** `audit`: who did what. `server`: everything the server logged. */
+export type LogKind = "audit" | "server";
+
+export interface LogUsage {
+  files: number;
+  bytes: number;
+  /** Oldest day kept, YYYY-MM-DD (UTC). */
+  oldest: string | null;
+  /** Days the hourly cleanup keeps; 0 keeps everything. */
+  keep_days: number;
+  /** MB the hourly cleanup keeps in all, oldest days first; 0 for no limit. */
+  max_mb: number;
+}
+
+export interface LogStorage {
+  audit: LogUsage;
+  server: LogUsage;
+}
+
+/** `[retention]` in config.toml; 0 means no limit. */
+export interface Retention {
+  audit_days: number;
+  audit_max_mb: number;
+  log_days: number;
+  log_max_mb: number;
+  log_file_max_mb: number;
+}
+
+export interface PruneResult {
+  files: number;
+  bytes: number;
 }
 
 export type UpdatePhase = "prepared" | "stopped" | "swapped" | "started" | "verified" | "rolled-back" | "failed";
@@ -366,6 +407,10 @@ export const api = {
     return "/api/v1/logs/stream" + (q.size ? "?" + q : "");
   },
   logLevel: () => request<LogLevelInfo>("GET", "/logs/level"),
+  logStorage: () => request<LogStorage>("GET", "/logs/storage"),
+  retention: () => request<Retention>("GET", "/logs/retention"),
+  setRetention: (r: Retention) => request<Retention>("PUT", "/logs/retention", r),
+  pruneLogs: (kind: LogKind, keep_days: number) => request<PruneResult>("POST", "/logs/prune", { kind, keep_days }),
   terminalTargets: () => request<TerminalTarget[]>("GET", "/terminal/targets"),
   /** The terminal's WebSocket address; the session cookie and Origin go with it. */
   terminalUrl: (target: string, cols: number, rows: number) => {

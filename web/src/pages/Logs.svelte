@@ -4,6 +4,7 @@
   import { api, type LogLevelInfo, type LogLine, type ShareInfo, type UserInfo } from "../api";
   import { say } from "../lib/toast.svelte";
   import ErrorBox from "../lib/ErrorBox.svelte";
+  import LogKeeping from "../lib/LogKeeping.svelte";
 
   const KEEP = 5000;
 
@@ -145,8 +146,8 @@
 
 <div class="page-head">
   <div>
-    <h1>로그</h1>
-    <p>원격 공유 폴더가 끊긴 이유, 거부된 로그인, 원격 서버의 응답이 실시간으로 나옵니다.</p>
+    <h1>서버 로그</h1>
+    <p>서버가 지금 하는 일을 실시간으로 봅니다. 원격 공유 폴더가 끊긴 이유, 거부된 로그인, 원격 서버의 응답 같은 문제 확인용입니다. 누가 무엇을 했는지는 <a href="/audit">감사 기록</a>에서 찾으세요.</p>
   </div>
 </div>
 
@@ -231,3 +232,4 @@
     </div>
   {/each}
 </div>
+<LogKeeping kind="server" />
