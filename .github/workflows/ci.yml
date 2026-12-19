@@ -1,29 +1,38 @@
-# docs/DESIGN.md §14: checks every push and pull request that touches more than docs (Markdown,
-# docs/, design/, LICENSE); a v* tag always runs, builds the release zip, MSI, setup.exe,
-# .deb and .rpm and attaches them to a draft GitHub release, which a maintainer reviews and
-# publishes.
+# docs/DESIGN.md §14: runs as little as it can.
+# - A pull request into develop is checked on Ubuntu only.
+# - A pull request into release is checked on Windows, Ubuntu and macOS, and the image builds.
+#   What reaches main came through release, so pull requests into main and back-merges from
+#   main are not checked again, and pushes to branches run nothing.
+# - A v* tag only packages: the zip, MSI, setup.exe, .deb and .rpm go to a draft GitHub
+#   release, which a maintainer reviews and publishes.
+# Pull requests that change only docs (Markdown, docs/, design/, LICENSE) run nothing, and a
+# newer push to the same pull request cancels the older run.
 name: ci
 
 on:
   push:
-    branches: [develop, release, main]
     tags: ["v*"]
-    # Path filters do not apply to tag pushes, so a release always builds.
-    paths-ignore: ["**.md", "docs/**", "design/**", "LICENSE"]
   pull_request:
+    branches: [develop, release]
     paths-ignore: ["**.md", "docs/**", "design/**", "LICENSE"]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Third-party actions are pinned to a commit; the comment is the tag it was when pinned.
 
 jobs:
   check:
+    if: github.event_name != 'push' && github.head_ref != 'main'
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(github.base_ref == 'develop' && '["ubuntu-latest"]' || '["windows-latest", "ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -57,6 +66,7 @@ jobs:
 
   # The Linux container image builds (not pushed).
   docker:
+    if: github.event_name != 'push' && github.base_ref != 'develop' && github.head_ref != 'main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -72,7 +82,6 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [check, docker]
     runs-on: windows-latest
     permissions:
       contents: write
