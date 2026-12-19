@@ -1334,4 +1334,4 @@ API 오류는 `{code, message, reason?, params?}`다. `code`는 종류(`not_foun
 
 ### 26.5 문서
 
-사용자 문서는 한국어가 원본이고, 같은 이름에 `.en.md`를 붙인 영어판을 함께 둔다(`README`, `CONTRIBUTING`, `docs/DESIGN`, `docs/LOADTEST`, `packaging/docker/README`, `design/README`). 각 문서 맨 위에 언어 전환 줄이 있다. 한국어판을 고치면 영어판도 같은 커밋에서 고친다. 절 번호(§N)는 두 판이 같다.
+사용자 문서는 한국어가 원본이고, 같은 이름에 `.en.md`를 붙인 영어판을 함께 둔다(`README`, `CONTRIBUTING`, `docs/DESIGN`, `docs/LOADTEST`, `docs/PERFORMANCE`, `packaging/docker/README`, `design/README`). 각 문서 맨 위에 언어 전환 줄이 있다. 한국어판을 고치면 영어판도 같은 커밋에서 고친다. 절 번호(§N)는 두 판이 같다.

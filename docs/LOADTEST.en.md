@@ -151,7 +151,7 @@ If the equipment supports both FTPS and SFTP, **SFTP is recommended** based on t
 ## 6. Remaining work
 
 - Verify against real equipment FTP (especially embedded servers with connection limits) and real per-unit IPs on port 990.
-- Run the equipment and user simulators on a different PC from Daemun to measure Daemun's own limits.
+- Run the equipment and user simulators on a different PC from Daemun to measure Daemun's own limits. This also tells whether the collapse at 200–280 pieces of equipment on Windows hardware (§9) comes from Daemun or from the emulator on the same PC.
 - Request batching is not applied to remote SFTP shares (§16.7) (this scenario was FTPS).
 
 ## 7. FTPS vs. SFTP
@@ -229,3 +229,79 @@ Agent shares used to open one more inner SSH layer inside the outer SSH connecti
 | 240 | 1,193 | 297 | 297 | 432% | 191% | 194% |
 
 These were measured separately on the same day on the same PC. Under the 15-user baseline all three are sufficient, and as users increase, SFTP and the agent hold up about equally. If you can install software on the equipment and it sits behind NAT or a firewall, use the agent; if the equipment provides an SFTP server, use SFTP; if neither, FTPS.
+
+## 9. Windows hardware (2026-12-19, v0.1.0 installed)
+
+Windows 11 Pro, Intel i7-14700K (28 threads), 64 GB of memory. The stages of §4 and §7 ran against the v0.1.0 `daemun.exe` installed
+from the MSI, using `scripts/loadtest.ps1` (§9.1), plus stages that hold 20 users and add equipment. The equipment emulator, Daemun and
+the analyst emulator share one PC. Each stage ran 20 seconds, and no stage had gaps. The ranges drawn from this are in
+[PERFORMANCE.en.md](PERFORMANCE.en.md).
+
+### 9.1 Running
+
+It runs in Windows PowerShell 5.1 with `equipment_bench.exe` (same folder) and the installed `daemun.exe`. On Windows the control channel
+has one name per PC (`\\.\pipe\daemun-ctl`), so a test Daemun cannot run next to the installed service. `-StopService` stops the
+service for the test and starts it again afterwards.
+
+```powershell
+.\loadtest.ps1 -Stages "40:15:10 40:60:10 40:240:10" -Proto ftps -Duration 20 -KeepGoing -StopService
+.\loadtest.ps1 -Equip 40 -Users 15 -PerUser 10 -Proto sftp -StopService -Work C:\bench\w1   # keeps the work folder and logs
+```
+
+Besides the columns of `loadtest.sh` it shows the CPU of the equipment emulator (`equipCPU`) and the analyst emulator (`tailCPU`).
+
+### 9.2 More users (40 pieces of equipment)
+
+| users | per user | FTPS p99 | poll99 | Daemun CPU | MB | SFTP p99 | poll99 | Daemun CPU | MB |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 15 | 10 | 335 | 63 | 143% | 24 | 342 | 49 | 58% | 12 |
+| 15 | 40 | 356 | 83 | 361% | 26 | 341 | 68 | 198% | 14 |
+| 30 | 10 | 332 | 74 | 252% | 17 | 330 | 35 | 132% | 13 |
+| 60 | 10 | 339 | 83 | 377% | 22 | 331 | 49 | 186% | 34 |
+| 120 | 10 | 565 | 368 | 528% | 32 | 354 | 70 | 215% | 41 |
+| 240 | 10 | **1,054** | 659 | 567% | 59 | 388 | 117 | 326% | 44 |
+| 480 | 10 | **1,616** | 1,004 | 576% | 93 | 600 | 411 | 462% | 76 |
+| 960 | 10 | **2,538** | 1,540 | 545% | 167 | **1,284** | 818 | 458% | 145 |
+
+(ms. Bold values are over one second. No stage had errors.)
+
+Against the Mac (§4.3, §7), one poll (poll99) at the base load takes 49–63 ms on Windows and 2–5 ms on the Mac, and Daemun uses 2–4 times
+the CPU on Windows. Past 120 users the two latencies come close, because the FTPS data-connection queue sets them.
+
+### 9.3 More equipment
+
+15 users:
+
+| equipment | per user | FTPS p99 | poll99 | Daemun CPU | SFTP p99 | poll99 | Daemun CPU |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 80 | 20 | 368 | 109 | 185% | 367 | 81 | 100% |
+| 160 | 40 | 491 | 239 | 301% | 410 | 144 | 152% |
+| 320 | 80 | **3,630** | 2,612 | 285% | **4,533** | 2,537 | 110% |
+
+20 users, each watching a quarter of the equipment:
+
+| equipment | per user | FTPS p99 | poll99 | Daemun CPU | emulator CPU | SFTP p99 | poll99 | Daemun CPU | emulator CPU |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 40 | 10 | 342 | 56 | 186% | | 319 | 30 | 47% | |
+| 80 | 20 | 402 | 132 | 279% | | 356 | 67 | 100% | |
+| 160 | 40 | 521 | 327 | 385% | | 401 | 118 | 176% | |
+| 200 | 50 | 856 | 562 | 422% | 390% | 476 | 221 | 194% | 149% |
+| 240 | 60 | **1,617** | 957 | 415% | 367% | 577 | 382 | 202% | 152% |
+| 280 | 70 | **3,509** | 2,559 | 348% | 326% | **2,048** | 1,498 | 159% | 124% |
+| 320 | 80 | **5,886** | 5,264 | 261% | 256% | **4,467** | 3,373 | 169% | 142% |
+| 480 | 120 | 17,973, 91 errors | | 63% | | 15,160, 76 errors | | 49% | |
+| 640 | 160 | 2,922 errors | | 22% | | 2,994 errors | | 12% | |
+
+(200–320 were measured again separately; the first run at 320 gave FTPS 4,923 and SFTP 4,541 ms. From 480 on the errors are 10-second timeouts.)
+
+- Adding equipment does not slow things gradually: they collapse at one point (FTPS 200–240, SFTP 240–280).
+- At the collapse Daemun's CPU drops, and with the emulator it stays under a third of the PC. The number of user requests does not explain it
+  either (40 pieces of equipment and 240 users poll 8,000 times a second, yet SFTP p99 is 388 ms). Whether the cause is the number of
+  equipment connections itself or the same-PC emulator writing and reading hundreds of log files is not settled (§6).
+
+### 9.4 Other observations
+
+- When the analyst emulator disconnects at the end of a stage, a `russh_sftp::server: I/O: broken pipe` warning is left per user. These are not errors during the test.
+- From 480 users on, `russh_cryptovec ... VirtualLock: locked page limit reached (256 pages)` appeared. The limit for locking SSH key
+  buffers in memory was exceeded; nothing stops working, but those buffers can reach the page file.
+- On the equipment side every TLS session after the first was resumed (§4.2).

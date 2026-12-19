@@ -1334,4 +1334,4 @@ API errors are `{code, message, reason?, params?}`. `code` is the kind (`not_fou
 
 ### 26.5 Documents
 
-User documents are written in Korean, with an English version next to each under the same name plus `.en.md` (`README`, `CONTRIBUTING`, `docs/DESIGN`, `docs/LOADTEST`, `packaging/docker/README`, `design/README`). Each starts with a language switch line. A change to the Korean version updates the English one in the same commit. Section numbers (§N) are the same in both.
+User documents are written in Korean, with an English version next to each under the same name plus `.en.md` (`README`, `CONTRIBUTING`, `docs/DESIGN`, `docs/LOADTEST`, `docs/PERFORMANCE`, `packaging/docker/README`, `design/README`). Each starts with a language switch line. A change to the Korean version updates the English one in the same commit. Section numbers (§N) are the same in both.
