@@ -127,6 +127,10 @@ With FTPS-only equipment and many users, Daemun sends identical requests to the 
 ## 7. Known issues
 
 - **480 users or more on Windows**: a `VirtualLock: locked page limit reached (256 pages)` warning appears. Memory holding SSH keys is
-  locked so it is never written to the page file, and the process limit was exceeded. Nothing stops working, but those keys are not locked.
+  locked so it is never written to the page file, and the SSH library (`russh-cryptovec`) caps that at 256 pages (1 MiB); no Windows
+  setting raises it. Nothing stops working, but sessions that arrive past the cap have unlocked keys that can reach the page file. On
+  servers with hundreds of concurrent connections, encrypt the page file so keys never rest on disk in the clear: run
+  `fsutil behavior set EncryptPagingFile 1` from an administrator command prompt and restart (check with
+  `fsutil behavior query EncryptPagingFile`). A change that lets the cap be set has been proposed to russh ([russh#880](https://github.com/Eugeny/russh/pull/880)).
 - **One Daemun per Windows PC**: the control channel has one name per PC (`\\.\pipe\daemun-ctl`), so a second Daemun's CLI reaches the
   first server even with `--data-dir`. When splitting or chaining gateways, use separate machines.
