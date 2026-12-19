@@ -50,6 +50,9 @@ svg.i { width: 20px; height: 20px; flex: none; }
 .rail .foot { margin-top: auto; display: flex; flex-direction: column; gap: 10px; font-size: var(--t-small); color: var(--ink-soft); padding: 0 8px; }
 .rail .foot button { all: unset; cursor: pointer; display: flex; align-items: center; gap: 10px; color: var(--ink-soft); }
 .rail .foot button:hover { color: var(--ink); }
+.lang select { font: inherit; font-size: var(--t-small); color: var(--ink-soft); background: transparent; border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; }
+.lang select:focus-visible { outline: 2px solid var(--gunchung); outline-offset: 1px; }
+.login .lang { display: flex; justify-content: flex-end; margin-top: 20px; }
 main { padding: 40px 48px 64px; max-width: 1120px; width: 100%; min-width: 0; }
 .page-head { display: flex; align-items: end; justify-content: space-between; gap: 24px; margin-bottom: 28px; }
 .page-head p { color: var(--ink-soft); margin-top: 6px; }

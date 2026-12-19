@@ -15,6 +15,10 @@
   <a href="CONTRIBUTING.md">기여하기</a>
 </p>
 
+<p align="center">
+  <b>한국어</b> | <a href="README.en.md">English</a>
+</p>
+
 **Daemun**(대문)은 Rust로 만든 가벼운 설치형 SSH/SFTP 서버예요. Windows Server를 위해 만들었고, Linux·macOS와 Docker에서도 돌아요.
 [russh](https://github.com/Eugeny/russh)와 [russh-sftp](https://github.com/AspectUnk/russh-sftp) 위에서 돌아요.
 Windows 계정 대신 자체 계정을 쓰고, 계정마다 홈 폴더 밖으로 나가지 못하게 가두고, 런타임 설치 없이 `.exe` 하나로 실행돼요.
@@ -51,6 +55,7 @@ Windows 계정 대신 자체 계정을 쓰고, 계정마다 홈 폴더 밖으로
 | **포트 변경** | 실행 중에 SFTP 포트를 바꿔도 접속이 끊기지 않음 |
 | **방화벽** | 포트가 아니라 `daemun.exe` 프로세스에 거는 Windows 방화벽 규칙. 어느 포트에서 듣든 그 포트만 열림 |
 | **웹 콘솔** | 실행 파일에 들어 있는 관리 화면. 대문, 포트, 계정, 공유 폴더, 접속 중, 기록, 로그, 설정 |
+| **다국어** | 웹 콘솔은 한국어(기본)와 영어. `<데이터 폴더>/i18n/`에 언어팩 JSON을 두면 다시 빌드하지 않고 언어를 더하거나 문구를 고침. CLI와 로그는 영어 |
 | **공유 폴더** | 로컬 폴더나 UNC 폴더를 계정의 원하는 경로(`/공용`, `/teams/a`)에 자기 권한으로 연결. 바꾸면 접속 중인 세션에도 바로 반영 |
 | **링크와 바로가기** | 심볼릭 링크, 정션, `.lnk` 바로가기는 계정의 폴더 안을 가리킬 때만 따라가고, 아니면 깨진 링크로 보임 |
 | **용량 제한** | 홈 폴더별, 공유 폴더별 제한 |
@@ -112,6 +117,34 @@ cd "C:\Program Files\Daemun"
 $machine = [Environment]::GetEnvironmentVariable("Path", "Machine")
 [Environment]::SetEnvironmentVariable("Path", "$machine;C:\Program Files\Daemun", "Machine")
 ```
+
+### 설치 프로그램 (setup.exe, MSI)
+
+릴리스의 `daemun-<버전>-x86_64-windows-setup.exe`를 실행하면 위 과정을 화면에서 해요. 한국어와 영어 중에 고를 수 있고,
+SFTP 포트, 웹 콘솔(포트, 다른 컴퓨터 접속 허용 시 TLS 인증서와 키), 첫 웹 콘솔 관리자를 물은 뒤 설치해요.
+`C:\Program Files\Daemun`에 설치하고, 그 폴더를 PATH에 넣고, 서비스를 등록해 시작해요. 다시 실행하면 설정 유지 업데이트,
+설정 변경, 제거 중에 고를 수 있어요. 제거해도 `%ProgramData%\Daemun`(설정, 계정, 호스트 키, 로그)은 남아요.
+
+화면 없이 설치하려면 같은 릴리스의 `.msi`를 써요. 관리자를 만드는 일은 직접 해요.
+
+```powershell
+msiexec /i daemun-<버전>-x86_64-windows.msi /qn DAEMUN_PORT=2222 DAEMUN_WEB=127.0.0.1:8022
+daemun admin add admin            # 새 관리자 터미널에서. 비밀번호는 프롬프트로
+```
+
+`DAEMUN_WEB`에는 `off`도 쓸 수 있고, 루프백이 아닌 주소에는 `DAEMUN_WEB_CERT`와 `DAEMUN_WEB_KEY`(PEM 경로)가 필요해요.
+이미 있는 `config.toml`은 `DAEMUN_UPDATE=1`일 때만 바뀌어요. 자세한 동작은 [docs/DESIGN.md §14.3](docs/DESIGN.md)에 있어요.
+
+### Linux 패키지 (deb, rpm)
+
+```bash
+sudo apt install ./daemun_<버전>-1_amd64.deb        # 또는 sudo dnf install ./daemun-<버전>-1.x86_64.rpm
+sudo -u daemun daemun admin add admin               # 첫 웹 콘솔 관리자
+systemctl status daemun
+```
+
+패키지는 `daemun` 계정과 `/var/lib/daemun`(`0700`)을 만들고 서비스를 켜서 시작해요(SFTP 2222, 웹 콘솔 `127.0.0.1:8022`).
+업그레이드하면 다시 시작하고, 제거해도 데이터 폴더는 남겨요. `daemun-agent` 서비스는 설치만 하고 켜지 않아요.
 
 ### 릴리스 zip
 

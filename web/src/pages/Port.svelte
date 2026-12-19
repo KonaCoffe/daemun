@@ -6,6 +6,7 @@
   import ErrorBox from "../lib/ErrorBox.svelte";
   import Icon from "../lib/Icon.svelte";
   import { isWindows, port22Hint } from "../lib/platform";
+  import { t, parts } from "../i18n/index.svelte";
 
   const s = $derived(app.status);
   let next = $state<number | undefined>();
@@ -56,7 +57,7 @@
     error = null;
     const port = Number(next);
     if (!Number.isInteger(port) || port < 1 || port > 65535 || port === s?.port) {
-      say("1부터 65535 사이의 다른 포트를 입력하세요");
+      say(t("1부터 65535 사이의 다른 포트를 입력하세요"));
       return;
     }
     target = port;
@@ -66,7 +67,7 @@
     try {
       app.status = await api.changePort(port);
       for (const k of PORT_STEPS) if (steps[k].state !== "fail") steps[k].state = "done";
-      say(`포트를 ${port}로 바꿨습니다`);
+      say(t("포트를 {port}로 바꿨습니다", { port }));
     } catch (err) {
       error = err;
       for (const k of PORT_STEPS) if (steps[k].state === "run") steps[k].state = "fail";
@@ -80,7 +81,7 @@
     fwBusy = true;
     try {
       fwOverride = await api.syncFirewall();
-      say("방화벽 규칙을 다시 맞췄습니다");
+      say(t("방화벽 규칙을 다시 맞췄습니다"));
     } catch (err) {
       fwError = err;
     } finally {
@@ -91,36 +92,36 @@
 
 <div class="page-head">
   <div>
-    <h1>포트</h1>
-    <p>접속 중인 사람은 끊기지 않습니다. 새 포트가 열린 것을 확인한 다음에 옛 포트를 닫습니다.</p>
+    <h1>{t("포트")}</h1>
+    <p>{t("접속 중인 사람은 끊기지 않습니다. 새 포트가 열린 것을 확인한 다음에 옛 포트를 닫습니다.")}</p>
   </div>
 </div>
 <form class="portform" onsubmit={submit}>
   <div class="field">
-    <label for="newPort">새 포트</label>
+    <label for="newPort">{t("새 포트")}</label>
     <input id="newPort" type="number" min="1" max="65535" inputmode="numeric" required bind:value={next} />
   </div>
-  <button class="btn btn-primary" disabled={busy}>포트 바꾸기</button>
+  <button class="btn btn-primary" disabled={busy}>{t("포트 바꾸기")}</button>
 </form>
-<p class="hint">지금 포트는 <b>{s?.port ?? "…"}</b>입니다. {port22Hint()}</p>
+<p class="hint">{#each parts("지금 포트는 {port}입니다.") as p, i (i)}{#if p.slot === "port"}<b>{s?.port ?? "…"}</b>{:else}{p.text}{/if}{/each} {port22Hint()}</p>
 <ErrorBox {error} />
 <ol class="steps">
   {#each PORT_STEPS as k (k)}
     <li class={steps[k].state}>
-      {labels[k].title}
-      {#if steps[k].message}<small>{steps[k].message}</small>{:else if labels[k].hint}<small>{labels[k].hint}</small>{/if}
+      {t(labels[k].title)}
+      {#if steps[k].message}<small>{steps[k].message}</small>{:else if labels[k].hint}<small>{t(labels[k].hint)}</small>{/if}
     </li>
   {/each}
 </ol>
 
 <section>
-  <h2>방화벽</h2>
+  <h2>{t("방화벽")}</h2>
   <dl class="facts">
-    <dt>규칙</dt><dd><span class="state {fw.cls}">{fw.text}</span></dd>
+    <dt>{t("규칙")}</dt><dd><span class="state {fw.cls}">{fw.text}</span></dd>
   </dl>
   {#if isWindows()}
     <p class="mt-m">
-      <button type="button" class="btn btn-quiet" disabled={fwBusy} onclick={sync}><Icon name="firewall" />규칙 다시 맞추기</button>
+      <button type="button" class="btn btn-quiet" disabled={fwBusy} onclick={sync}><Icon name="firewall" />{t("규칙 다시 맞추기")}</button>
     </p>
   {/if}
   <ErrorBox error={fwError} />

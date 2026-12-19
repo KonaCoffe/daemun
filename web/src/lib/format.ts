@@ -1,3 +1,5 @@
+import { t } from "../i18n/index.svelte";
+
 export function bytes(n: number): string {
   if (n < 1024) return `${n} B`;
   const units = ["KB", "MB", "GB", "TB"];
@@ -10,15 +12,15 @@ export function bytes(n: number): string {
   return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
 }
 
-/** "3일 4시간", "14분", "40초". */
+/** "3일 4시간", "14분", "40초" (in the console's language). */
 export function duration(secs: number): string {
   const d = Math.floor(secs / 86400);
   const h = Math.floor((secs % 86400) / 3600);
   const m = Math.floor((secs % 3600) / 60);
-  if (d > 0) return h > 0 ? `${d}일 ${h}시간` : `${d}일`;
-  if (h > 0) return m > 0 ? `${h}시간 ${m}분` : `${h}시간`;
-  if (m > 0) return `${m}분`;
-  return `${Math.max(0, Math.floor(secs))}초`;
+  if (d > 0) return h > 0 ? t("{d}일 {h}시간", { d, h }) : t("{d}일", { d });
+  if (h > 0) return m > 0 ? t("{h}시간 {m}분", { h, m }) : t("{h}시간", { h });
+  if (m > 0) return t("{m}분", { m });
+  return t("{s}초", { s: Math.max(0, Math.floor(secs)) });
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -34,14 +36,25 @@ export function clock(unix: number): string {
 
 export function ago(ms: number): string {
   const s = Math.round((Date.now() - ms) / 1000);
-  return s < 60 ? "방금" : `${duration(s)} 전`;
+  return s < 60 ? t("방금") : t("{duration} 전", { duration: duration(s) });
 }
 
+const perm = (key: "r" | "w" | "d" | "m", label: string, long: string) => ({
+  key,
+  get label() {
+    return t(label);
+  },
+  get long() {
+    return t(long);
+  },
+});
+
+/** Permission letters with their names in the console's language. */
 export const PERMS = [
-  { key: "r", label: "읽기", long: "읽기" },
-  { key: "w", label: "쓰기", long: "쓰기" },
-  { key: "d", label: "삭제", long: "삭제·이름 변경" },
-  { key: "m", label: "폴더", long: "폴더 만들기" },
+  perm("r", "읽기", "읽기"),
+  perm("w", "쓰기", "쓰기"),
+  perm("d", "삭제", "삭제·이름 변경"),
+  perm("m", "폴더", "폴더 만들기"),
 ] as const;
 
 /** "10GB" style limit as the server prints it, made readable. */
@@ -56,7 +69,7 @@ export function usage(used: number | null, q: string | number | null): { text: s
   if (q === null) return null;
   const total = typeof q === "number" ? q : parseSize(q);
   const u = used ?? 0;
-  return { text: `${used === null ? "계산 중" : bytes(u)} / ${limit(q)}`, ratio: total > 0 ? Math.min(1, u / total) : 0 };
+  return { text: `${used === null ? t("계산 중") : bytes(u)} / ${limit(q)}`, ratio: total > 0 ? Math.min(1, u / total) : 0 };
 }
 
 export function parseSize(s: string): number {

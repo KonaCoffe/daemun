@@ -6,6 +6,7 @@ use std::path::Path;
 use daemun_core::api::{
     AdminError, AdminResult, Event, NewShare, ShareInfo, SharePatch, ShareTestReport, ShareTestStep,
 };
+use daemun_core::reason::Reason;
 use daemun_core::shares::{self, Share, ShareDb, ShareKind};
 use daemun_core::users;
 
@@ -49,10 +50,10 @@ impl AdminService {
         let name = share.name.clone();
         self.edit_shares(move |db, _| {
             if db.get(&share.name).is_some() {
-                return Err(AdminError::Conflict(format!(
-                    "share '{}' already exists",
-                    share.name
-                )));
+                return Err(Reason::ShareExists {
+                    name: share.name.clone(),
+                }
+                .into());
             }
             db.add(Share {
                 name: share.name,
@@ -77,14 +78,14 @@ impl AdminService {
         };
         let target = name.to_string();
         self.edit_shares(move |db, _| {
-            let s = db
-                .get_mut(&target)
-                .map_err(|_| AdminError::NotFound(format!("share '{target}'")))?;
+            let s = db.get_mut(&target).map_err(|_| {
+                AdminError::from(Reason::ShareNotFound {
+                    name: target.to_string(),
+                })
+            })?;
             if let Some(mut kind) = kind {
                 if std::mem::discriminant(&kind) != std::mem::discriminant(&s.kind) {
-                    return Err(AdminError::Invalid(
-                        "a share cannot change its kind; add a new share instead".into(),
-                    ));
+                    return Err(Reason::ShareKindFixed.into());
                 }
                 kind.keep_secrets_from(&s.kind);
                 s.kind = kind;
@@ -117,14 +118,17 @@ impl AdminService {
         // Checked under the lock, so a mount added meanwhile is not dropped unasked.
         self.edit_shares(move |db, accounts| {
             if db.get(&target).is_none() {
-                return Err(AdminError::NotFound(format!("share '{target}'")));
+                return Err(AdminError::from(Reason::ShareNotFound {
+                    name: target.to_string(),
+                }));
             }
             let users = mounted_by(accounts, &target);
             if !users.is_empty() && !force {
-                return Err(AdminError::Conflict(format!(
-                    "share '{target}' is mounted by {}: remove those mounts first, or force",
-                    users.join(", ")
-                )));
+                return Err(Reason::ShareMounted {
+                    name: target.to_string(),
+                    users: users.join(", "),
+                }
+                .into());
             }
             db.remove(&target)?;
             accounts.unmount_share(&target);
@@ -138,17 +142,16 @@ impl AdminService {
     /// Checks that the share's folder exists and can be listed and written; for a remote
     /// share, also the connection, the login and (SFTP) the host key.
     pub async fn test_share(&self, name: &str) -> AdminResult<ShareTestReport> {
-        let share = self
-            .state
-            .shares()
-            .get(name)
-            .cloned()
-            .ok_or_else(|| AdminError::NotFound(format!("share '{name}'")))?;
+        let share = self.state.shares().get(name).cloned().ok_or_else(|| {
+            AdminError::from(Reason::ShareNotFound {
+                name: name.to_string(),
+            })
+        })?;
         if let ShareKind::Local { path } = &share.kind {
             let path = path.clone();
             return tokio::task::spawn_blocking(move || test_local(&path))
                 .await
-                .map_err(|e| AdminError::Internal(e.to_string()));
+                .map_err(|e| AdminError::Internal(e.to_string().into()));
         }
         let outcome = crate::remote::test(&self.state.remotes, &share.kind).await;
         let steps: Vec<_> = outcome
@@ -170,15 +173,15 @@ impl AdminService {
     /// Trusts an SFTP share's host key (`SHA256:...`), as `share test` showed it.
     pub async fn trust_share(&self, name: &str, fingerprint: &str) -> AdminResult<()> {
         if self.state.remotes.own_host_key() == Some(fingerprint.trim()) {
-            return Err(AdminError::Invalid(
-                "that is this Daemun server's own host key; a share cannot relay to itself".into(),
-            ));
+            return Err(Reason::ShareSelfRelay.into());
         }
         let (target, fp) = (name.to_string(), fingerprint.to_string());
         self.edit_shares(move |db, _| {
-            let s = db
-                .get_mut(&target)
-                .map_err(|_| AdminError::NotFound(format!("share '{target}'")))?;
+            let s = db.get_mut(&target).map_err(|_| {
+                AdminError::from(Reason::ShareNotFound {
+                    name: target.to_string(),
+                })
+            })?;
             s.kind.trust(&fp).map_err(invalid)
         })
         .await?;
@@ -190,14 +193,16 @@ impl AdminService {
     /// and tries at once. Returns the state it ends in.
     pub async fn reconnect_share(&self, name: &str) -> AdminResult<daemun_core::api::ShareHealth> {
         let shares = self.state.shares();
-        let s = shares
-            .get(name)
-            .ok_or_else(|| AdminError::NotFound(format!("share '{name}'")))?;
+        let s = shares.get(name).ok_or_else(|| {
+            AdminError::from(Reason::ShareNotFound {
+                name: name.to_string(),
+            })
+        })?;
         if !s.kind.is_remote() {
-            return Err(AdminError::Invalid(format!(
-                "'{}' is a local folder; only remote shares connect",
-                s.name
-            )));
+            return Err(Reason::ShareNotRemote {
+                name: s.name.clone(),
+            }
+            .into());
         }
         let health = self
             .state
@@ -234,7 +239,7 @@ impl AdminService {
             Ok::<_, AdminError>((shares, accounts, changed))
         })
         .await
-        .map_err(|e| AdminError::Internal(e.to_string()))??;
+        .map_err(|e| AdminError::Internal(e.to_string().into()))??;
         self.state.replace_shares(shares);
         if users_changed {
             self.state.replace_users(accounts);
@@ -261,12 +266,13 @@ fn check_kind(kind: &ShareKind) -> AdminResult<ShareKind> {
         ShareKind::Ftp(_) | ShareKind::Sftp(_) | ShareKind::Agent(_) => Ok(kind.clone()),
         ShareKind::Local { path } => Ok(ShareKind::Local {
             path: users::normalize_home(path).map_err(|e| {
-                let hint = if path.to_string_lossy().starts_with(r"\\") {
-                    " (the service reaches network shares as this computer's account, DOMAIN\\HOST$)"
-                } else {
-                    ""
-                };
-                AdminError::Invalid(format!("{e}{hint}"))
+                let network = path.to_string_lossy().starts_with(r"\\");
+                match e.downcast_ref::<Reason>() {
+                    Some(Reason::FolderMissing { path }) if network => {
+                        AdminError::from(Reason::NetworkFolderMissing { path: path.clone() })
+                    }
+                    _ => AdminError::invalid(e),
+                }
             })?,
         }),
     }

@@ -199,7 +199,7 @@ pub(crate) fn clip(s: &mut String, max: usize) {
 }
 
 fn internal(e: impl std::fmt::Display) -> AdminError {
-    AdminError::Internal(format!("reading the audit log: {e}"))
+    AdminError::Internal(format!("reading the audit log: {e}").into())
 }
 
 fn matches(q: &AuditQuery, e: &AuditEntry) -> bool {

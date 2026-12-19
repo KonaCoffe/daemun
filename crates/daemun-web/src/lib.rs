@@ -3,6 +3,7 @@
 mod api;
 mod assets;
 mod auth;
+pub mod i18n;
 mod terminal;
 mod tls;
 
@@ -52,6 +53,8 @@ pub(crate) struct Inner {
     pub terminal_check: Duration,
     /// Listening on loopback: requests must name a loopback host (see [`loopback_host`]).
     pub loopback: bool,
+    /// Console languages: built-in packs and `<data folder>/i18n/*.json` (§26).
+    pub i18n: i18n::Packs,
 }
 
 pub(crate) type AppState = Arc<Inner>;
@@ -137,7 +140,9 @@ pub(crate) fn new_state(
         admin.data_dir().path().to_path_buf(),
         admin.agents().clone(),
     ));
+    let i18n = i18n::Packs::load(&admin.data_dir().path().join("i18n"));
     Arc::new(Inner {
+        i18n,
         admins: AdminStore::new(admin.data_dir().admins_file()),
         admin,
         sessions: Sessions::default(),
@@ -200,6 +205,7 @@ pub(crate) fn router(state: AppState) -> Router {
     };
     Router::new()
         .nest("/api/v1", api::routes(state.clone()))
+        .merge(i18n::routes().with_state(state.clone()))
         .fallback(assets::serve)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

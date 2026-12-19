@@ -17,6 +17,8 @@
   import Terminal from "./pages/Terminal.svelte";
   import Offline from "./pages/Offline.svelte";
   import NotFound from "./pages/NotFound.svelte";
+  import LangPicker from "./lib/LangPicker.svelte";
+  import { t } from "./i18n/index.svelte";
 
   const nav = [
     { path: "/", icon: "gate", label: "대문", page: Dashboard },
@@ -35,7 +37,8 @@
   const current = $derived(shown.find((n) => n.path === route.path));
 
   $effect(() => {
-    document.title = app.admin ? `${current?.label ?? "없는 페이지"} · Daemun 관리` : "Daemun 관리";
+    const page = current ? t(current.label) : t("없는 페이지");
+    document.title = app.admin ? t("{page} · Daemun 관리", { page }) : t("Daemun 관리");
   });
 
   onMount(() => {
@@ -46,7 +49,7 @@
 <svelte:document onclick={interceptLinks} />
 
 {#if !app.ready}
-  <div class="boot">불러오는 중…</div>
+  <div class="boot">{t("불러오는 중…")}</div>
 {:else if app.offline && !app.admin}
   <main><Offline /></main>
 {:else if !app.admin}
@@ -57,14 +60,15 @@
       <a class="brand" href="/"
         ><img src={logo} alt="" /><span><b>Daemun</b><small>{app.status?.listen_addr ?? ""}{app.status ? `:${app.status.port}` : ""}</small></span></a
       >
-      <nav class="nav" aria-label="주 메뉴">
+      <nav class="nav" aria-label={t("주 메뉴")}>
         {#each shown as n (n.path)}
-          <a href={n.path} aria-current={route.path === n.path ? "page" : undefined}><Icon name={n.icon} /><span>{n.label}</span></a>
+          <a href={n.path} aria-current={route.path === n.path ? "page" : undefined}><Icon name={n.icon} /><span>{t(n.label)}</span></a>
         {/each}
       </nav>
       <div class="foot">
-        <span>{app.admin}으로 로그인함</span>
-        <button type="button" onclick={logout}><Icon name="logout" />로그아웃</button>
+        <span>{t("{admin}으로 로그인함", { admin: app.admin })}</span>
+        <button type="button" onclick={logout}><Icon name="logout" />{t("로그아웃")}</button>
+        <LangPicker />
         <span>v{app.status?.version ?? ""}</span>
       </div>
     </aside>

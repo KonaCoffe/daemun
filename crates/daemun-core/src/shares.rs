@@ -7,6 +7,7 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::fsutil::write_atomic;
+use crate::reason::Reason;
 use crate::remote::{AgentShare, FtpShare, FtpTls, Opts, SftpShare};
 use crate::secret::Secret;
 use crate::size::ByteSize;
@@ -226,7 +227,7 @@ pub fn validate_share_name(name: &str) -> anyhow::Result<()> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
     if !ok {
-        bail!("share name must be 1-32 chars of a-z, 0-9, '_', '-', '.'");
+        return Err(Reason::InvalidShareName.into());
     }
     Ok(())
 }
@@ -280,7 +281,10 @@ impl ShareDb {
     pub fn add(&mut self, share: Share) -> anyhow::Result<()> {
         share.check()?;
         if self.get(&share.name).is_some() {
-            bail!("share '{}' already exists", share.name);
+            return Err(Reason::ShareExists {
+                name: share.name.clone(),
+            }
+            .into());
         }
         self.shares.push(share);
         Ok(())
@@ -290,7 +294,7 @@ impl ShareDb {
         let before = self.shares.len();
         self.shares.retain(|s| !s.name.eq_ignore_ascii_case(name));
         if self.shares.len() == before {
-            bail!("no such share '{name}'");
+            return Err(Reason::ShareNotFound { name: name.into() }.into());
         }
         Ok(())
     }

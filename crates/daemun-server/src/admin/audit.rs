@@ -7,6 +7,7 @@ use daemun_core::api::{
     AdminError, AdminResult, AuditEntry, AuditQuery, LogKind, LogStorage, PruneResult,
 };
 use daemun_core::config::RetentionConfig;
+use daemun_core::reason::Reason;
 
 use super::AdminService;
 use crate::retention;
@@ -17,14 +18,14 @@ impl AdminService {
         let (log, q) = (self.audit.clone(), q.clone());
         tokio::task::spawn_blocking(move || log.query(&q))
             .await
-            .map_err(|e| AdminError::Internal(format!("audit query: {e}")))?
+            .map_err(|e| AdminError::Internal(format!("audit query: {e}").into()))?
     }
 
     pub fn log_storage(&self) -> AdminResult<LogStorage> {
         let keep = self.config().retention;
         let usage = |kind, days, mb| {
             retention::usage(self.data_dir(), kind, days, mb)
-                .map_err(|e| AdminError::Internal(format!("reading the log folder: {e}")))
+                .map_err(|e| AdminError::Internal(format!("reading the log folder: {e}").into()))
         };
         Ok(LogStorage {
             audit: usage(LogKind::Audit, keep.audit_days, keep.audit_max_mb)?,
@@ -37,7 +38,7 @@ impl AdminService {
     /// `by` is the web administrator who asked, empty from the CLI.
     pub fn prune_logs(&self, kind: LogKind, keep_days: u32, by: &str) -> AdminResult<PruneResult> {
         if keep_days == 0 {
-            return Err(AdminError::Invalid("keep at least 1 day".into()));
+            return Err(Reason::KeepAtLeastOneDay.into());
         }
         let done = self.prune(kind, keep_days)?;
         tracing::info!(target: "audit", user = %by, peer = "admin", op = "log-prune", path = %format!("{} keep {keep_days}d: {} files", name(kind), done.files));
@@ -46,7 +47,7 @@ impl AdminService {
 
     fn prune(&self, kind: LogKind, keep_days: u32) -> AdminResult<PruneResult> {
         retention::prune(self.data_dir(), kind, keep_days)
-            .map_err(|e| AdminError::Internal(format!("cleaning up {}: {e}", name(kind))))
+            .map_err(|e| AdminError::Internal(format!("cleaning up {}: {e}", name(kind)).into()))
     }
 
     /// The `[retention]` cleanup: once at start, then every hour, by age and then by size.
@@ -75,7 +76,7 @@ impl AdminService {
             }
             if mb > 0 {
                 let r = retention::prune_to_size(self.data_dir(), kind, u64::from(mb) << 20)
-                    .map_err(|e| AdminError::Internal(e.to_string()));
+                    .map_err(|e| AdminError::Internal(e.to_string().into()));
                 self.auto_pruned(kind, format!("keep {mb} MB"), r);
             }
         }
@@ -93,9 +94,7 @@ impl AdminService {
         by: &str,
     ) -> AdminResult<RetentionConfig> {
         if r.log_file_max_mb > 0 && r.log_max_mb > 0 && r.log_file_max_mb > r.log_max_mb {
-            return Err(AdminError::Invalid(
-                "log_file_max_mb must not be larger than log_max_mb".into(),
-            ));
+            return Err(Reason::LogFileOverTotal.into());
         }
         {
             // Config writers take this lock, so a port change and this do not undo each other.
@@ -103,7 +102,7 @@ impl AdminService {
             let mut cfg = self.config();
             cfg.retention = r.clone();
             cfg.save(&self.dir)
-                .map_err(|e| AdminError::Internal(format!("saving config.toml: {e:#}")))?;
+                .map_err(|e| AdminError::Internal(format!("saving config.toml: {e:#}").into()))?;
             *self.config.write().expect("config lock poisoned") = cfg;
         }
         retention::set_server_log_file_max(u64::from(r.log_file_max_mb) << 20);

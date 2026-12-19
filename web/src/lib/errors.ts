@@ -1,0 +1,66 @@
+// The console's text for each server error reason (crates/daemun-core/src/reason.rs,
+// docs/DESIGN.md §26). The server's own message stays English; this is what admins read.
+// Keys are Korean source strings for t(); `{name}` placeholders come from the error's params.
+import type { ErrorParams, Reason } from "../api";
+import { t } from "../i18n/index.svelte";
+
+const REASONS: Record<Reason, string> = {
+  api_not_found: "없는 API 주소입니다.",
+  user_not_found: "{name} 계정이 없습니다.",
+  share_not_found: "{name} 공유 폴더가 없습니다.",
+  agent_not_found: "{name} 에이전트가 없습니다.",
+  session_not_found: "{id} 세션이 없습니다. 이미 끊겼을 수 있습니다.",
+  terminal_target_not_found: "터미널을 열 대상 {target}이(가) 없습니다.",
+  user_exists: "{name} 계정이 이미 있습니다.",
+  share_exists: "{name} 공유 폴더가 이미 있습니다.",
+  share_mounted: "{name} 공유 폴더를 {users} 계정이 쓰고 있습니다. 그 마운트를 먼저 빼거나 강제로 지우세요.",
+  import_stale: "가져오는 동안 계정이나 공유 폴더가 바뀌었습니다. 파일을 다시 확인하세요.",
+  not_listening: "서버가 포트를 열고 있지 않습니다.",
+  port_in_use: "{port}번 포트는 다른 프로그램이 쓰고 있습니다.",
+  port_reserved: "{port}번 포트는 쓸 수 없습니다. 시스템이 예약했거나 다른 프로그램이 독점하고 있습니다.",
+  agent_offline: "{name} 에이전트가 연결돼 있지 않습니다.",
+  bad_request: "요청 형식이 맞지 않습니다: {detail}",
+  port_out_of_range: "포트는 1에서 65535 사이여야 합니다.",
+  invalid_session_id: "{id}은(는) 세션 번호가 아닙니다.",
+  invalid_user_name: "계정 이름은 1~32자의 영문 소문자, 숫자, '_', '-', '.'만 쓸 수 있습니다.",
+  invalid_share_name: "공유 폴더 이름은 1~32자의 영문 소문자, 숫자, '_', '-', '.'만 쓸 수 있습니다.",
+  password_too_short: "비밀번호는 {min}자 이상이어야 합니다.",
+  folder_missing: "{path} 폴더가 없습니다.",
+  network_folder_missing: "{path} 폴더가 없습니다. 서비스는 네트워크 공유에 이 컴퓨터 계정(DOMAIN\\HOST$)으로 접근합니다.",
+  invalid_mount_path: "마운트 경로 {path}이(가) 올바르지 않습니다.",
+  mount_at_root: "'/'에는 마운트할 수 없습니다. 홈 폴더 자리입니다.",
+  invalid_sub_path: "하위 경로 {sub}이(가) 올바르지 않습니다.",
+  duplicate_mount: "{path}에 마운트가 두 개 있습니다.",
+  mount_share_missing: "{share} 공유 폴더가 없습니다.",
+  share_kind_fixed: "공유 폴더의 종류는 바꿀 수 없습니다. 새 공유 폴더를 추가하세요.",
+  share_self_relay: "이 Daemun 서버 자신의 호스트 키입니다. 공유 폴더가 자기 자신을 중계할 수는 없습니다.",
+  share_not_remote: "{name}은(는) 로컬 폴더입니다. 원격 공유 폴더만 연결합니다.",
+  keep_at_least_one_day: "적어도 1일은 남겨야 합니다.",
+  log_file_over_total: "로그 파일 하나의 크기는 전체 보관 크기보다 클 수 없습니다.",
+  needs_terminal_right: "{what}에는 터미널 권한이 필요합니다. 서비스 계정만큼 넓은 권한이기 때문입니다.",
+  csrf_mismatch: "요청 확인 값이 맞지 않습니다. 페이지를 새로 고치세요.",
+  terminal_not_allowed: "이 관리자는 터미널을 열 수 없습니다(daemun admin set <이름> --terminal true).",
+  terminal_cross_origin: "터미널은 관리 콘솔 안에서만 열 수 있습니다.",
+  admin_name_is_account: "SFTP 계정 중에도 {admin}이(가) 있습니다. 에이전트 셸은 어떤 계정과도 이름이 겹치지 않는 관리자로 여세요.",
+  agent_no_shell: "{name} 에이전트는 셸을 허용하지 않습니다(--shell로 등록하세요).",
+};
+
+/** `needs_terminal_right` names what needed it. */
+const PRIVILEGES: Record<string, string> = {
+  home_folder: "계정의 홈 폴더 정하기",
+  shell: "계정에 셸 주기",
+  agents: "계정이 에이전트에 닿게 하기",
+  wide_account: "셸이나 에이전트가 있는 계정의 비밀번호 바꾸기와 켜기",
+  share_folder: "이 서버의 폴더 공유하기",
+  audit_prune: "감사 기록 정리하기",
+  retention: "로그 보관 기간 바꾸기",
+};
+
+/** The reason in the console's language, or null for a reason this console does not know. */
+export function reasonText(reason: string, params: ErrorParams): string | null {
+  const source = REASONS[reason as Reason];
+  if (!source) return null;
+  const values = { ...params };
+  if (typeof values.what === "string" && PRIVILEGES[values.what]) values.what = t(PRIVILEGES[values.what]);
+  return t(source, values);
+}

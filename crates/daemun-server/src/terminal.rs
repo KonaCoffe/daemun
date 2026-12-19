@@ -10,6 +10,7 @@ use std::time::Duration;
 use daemun_core::agents::Grant;
 use daemun_core::api::{AdminError, AdminResult};
 use daemun_core::perm::Perm;
+use daemun_core::reason::Reason;
 use russh::{ChannelMsg, Disconnect};
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -88,16 +89,22 @@ impl LocalTerminals {
             .list()
             .into_iter()
             .find(|a| a.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| AdminError::NotFound(format!("no agent '{name}'")))?;
+            .ok_or_else(|| {
+                AdminError::from(Reason::AgentNotFound {
+                    name: name.to_string(),
+                })
+            })?;
         if !info.online {
-            return Err(AdminError::Conflict(format!(
-                "agent '{name}' is not connected"
-            )));
+            return Err(Reason::AgentOffline {
+                name: name.to_string(),
+            }
+            .into());
         }
         if !info.shell {
-            return Err(AdminError::Forbidden(format!(
-                "agent '{name}' does not allow shells (enroll it with --shell)"
-            )));
+            return Err(Reason::AgentNoShell {
+                name: name.to_string(),
+            }
+            .into());
         }
         // The agent audits the shell under the web admin's name; admin names follow the
         // same rules as account names, so it accepts it as an identity.
@@ -110,7 +117,9 @@ impl LocalTerminals {
             .agents
             .open_shell(name, by, grant, size.cols, size.rows)
             .await
-            .map_err(|e| AdminError::Internal(format!("cannot open a shell on '{name}': {e:#}")))?;
+            .map_err(|e| {
+                AdminError::Internal(format!("cannot open a shell on '{name}': {e:#}").into())
+            })?;
         Ok(relay_agent(shell))
     }
 }
@@ -148,7 +157,7 @@ impl Terminals for LocalTerminals {
                     // whom to name in the audit log.
                     user: format!("web:{by}"),
                 })
-                .map_err(|e| AdminError::Internal(format!("cannot start the shell: {e}"))),
+                .map_err(|e| AdminError::Internal(format!("cannot start the shell: {e}").into())),
                 Target::Agent(name) => self.open_agent(name, size, by).await,
             }
         })

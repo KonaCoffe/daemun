@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use daemun_core::api::{AdminError, AdminResult, SessionInfo};
+use daemun_core::reason::Reason;
 use russh::Disconnect;
 use russh::server::Handle;
 
@@ -93,7 +94,7 @@ impl SessionRegistry {
             .lock()
             .get(&id)
             .cloned()
-            .ok_or_else(|| AdminError::NotFound(format!("session {id}")))?;
+            .ok_or_else(|| AdminError::from(Reason::SessionNotFound { id: id.to_string() }))?;
         tracing::info!(target: "audit", user = %entry.user, peer = %entry.peer, op = "kick", path = "");
         tokio::spawn(async move {
             let _ = entry

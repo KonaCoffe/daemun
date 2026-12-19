@@ -4,6 +4,7 @@
   import { api, type Retention } from "../api";
   import { say } from "./toast.svelte";
   import ErrorBox from "./ErrorBox.svelte";
+  import { t } from "../i18n/index.svelte";
 
   let r = $state<Retention | null>(null);
   let busy = $state(false);
@@ -26,14 +27,14 @@
     if (!r) return;
     const next = Object.fromEntries(fields.map((f) => [f.key, Number(r![f.key])])) as unknown as Retention;
     if (Object.values(next).some((v) => !Number.isInteger(v) || v < 0)) {
-      say("0 이상의 정수를 입력하세요");
+      say(t("0 이상의 정수를 입력하세요"));
       return;
     }
     busy = true;
     error = null;
     try {
       r = await api.setRetention(next);
-      say("저장했습니다. 새 기준으로 바로 정리했습니다");
+      say(t("저장했습니다. 새 기준으로 바로 정리했습니다"));
     } catch (e) {
       error = e;
     } finally {
@@ -43,24 +44,24 @@
 </script>
 
 <section>
-  <h2>로그 보관</h2>
+  <h2>{t("로그 보관")}</h2>
   <p class="hint">
-    감사 기록과 서버 로그를 얼마나 남길지 정합니다. 저장하면 서버를 다시 시작하지 않아도 바로 적용되고, 새 기준으로 한 번 정리합니다.
-    그 뒤에는 매시간 정리합니다. 0이면 제한하지 않습니다. 오늘 쓰고 있는 파일은 지우지 않습니다.
+    {t("감사 기록과 서버 로그를 얼마나 남길지 정합니다. 저장하면 서버를 다시 시작하지 않아도 바로 적용되고, 새 기준으로 한 번 정리합니다.")}
+    {t("그 뒤에는 매시간 정리합니다. 0이면 제한하지 않습니다. 오늘 쓰고 있는 파일은 지우지 않습니다.")}
   </p>
   {#if r}
     <form class="retention mt-m" onsubmit={save}>
       {#each fields as f (f.key)}
         <div class="field">
-          <label for="ret-{f.key}">{f.label}</label>
+          <label for="ret-{f.key}">{t(f.label)}</label>
           <div class="unit">
             <input id="ret-{f.key}" type="number" min="0" inputmode="numeric" required bind:value={r[f.key]} />
-            <span>{f.unit}</span>
+            <span>{t(f.unit)}</span>
           </div>
-          <p class="hint">{f.hint}</p>
+          <p class="hint">{t(f.hint)}</p>
         </div>
       {/each}
-      <button class="btn btn-primary" disabled={busy}>저장</button>
+      <button class="btn btn-primary" disabled={busy}>{t("저장")}</button>
     </form>
   {/if}
   <ErrorBox {error} />

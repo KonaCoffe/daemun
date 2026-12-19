@@ -7,9 +7,10 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "check": "svelte-check --tsconfig ./tsconfig.json && node scripts/check-i18n.mjs",
     "fonts": "node scripts/subset-fonts.mjs",
-    "licenses": "node scripts/third-party.mjs"
+    "licenses": "node scripts/third-party.mjs",
+    "check-i18n": "node scripts/check-i18n.mjs"
   },
   "devDependencies": {
     "@fontsource/gowun-batang": "^5.3.1",

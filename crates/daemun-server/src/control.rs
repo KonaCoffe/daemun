@@ -95,7 +95,7 @@ pub async fn dispatch(admin: &AdminService, req: Request) -> Response {
                     minutes.map(|m| std::time::Duration::from_secs(m * 60)),
                 )
                 .map_or_else(
-                    |e| Response::Error(daemun_core::api::AdminError::Invalid(e)),
+                    |e| Response::Error(daemun_core::api::AdminError::Invalid(e.into())),
                     Response::LogLevel,
                 ),
         },
@@ -160,7 +160,7 @@ where
     while let Ok(Some(line)) = lines.next_line().await {
         let resp = match serde_json::from_str::<Request>(&line) {
             Ok(req) => dispatch(&admin, req).await,
-            Err(e) => Response::Error(AdminError::Invalid(format!("bad request: {e}"))),
+            Err(e) => Response::Error(AdminError::Invalid(format!("bad request: {e}").into())),
         };
         let mut out = serde_json::to_vec(&resp).expect("responses serialize");
         out.push(b'\n');

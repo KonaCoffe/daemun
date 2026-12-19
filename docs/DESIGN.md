@@ -422,7 +422,8 @@ pub trait Firewall {
 ### 12.1 구성
 - `daemun-web` crate: axum 라우터를 서버 프로세스 안에서 함께 실행한다.
 - `web/` (Svelte 5 + Vite + TypeScript)를 `npm run build` → `web/dist`. `rust-embed`가 빌드할 때 exe에 넣는다. 런타임에는 Node가 필요 없다.
-- 개발 중에는 Vite dev server(5173)가 `/api`를 `127.0.0.1:8022`로 프록시한다(WebSocket 포함).
+- 개발 중에는 Vite dev server(5173)가 `/api`와 `/i18n`을 `127.0.0.1:8022`로 프록시한다(WebSocket 포함).
+- 화면 문구는 한국어 원문을 키로 번역한다. 언어팩, 오류 사유 코드는 §26.
 - 라우팅은 클라이언트 쪽(hash 아님, History API). 서버는 `/api/*`가 아닌 모르는 경로에 `index.html`을 돌려준다.
 
 ### 12.2 API (`/api/v1`, JSON)
@@ -504,7 +505,7 @@ pub trait Firewall {
 - 대상: `x86_64-pc-windows-msvc`, `.cargo/config.toml`에 `rustflags = ["-C", "target-feature=+crt-static"]`(arm64 msvc도 같음) → VC++ 재배포 패키지 불필요. gnu 교차 빌드(`x86_64-pc-windows-gnu`)는 시험용이고 UCRT `api-ms-win-crt-*`와 시스템 DLL만 가져온다.
 - 릴리스 프로필: `lto = "thin"`, `codegen-units = 1`, `strip = true`. `panic`은 기본값(`unwind`)이라 세션 하나의 패닉이 전체를 죽이지 않는다.
 - 빌드 순서: `npm ci && npm run build` (web/) → `cargo build --release`. `web/dist`가 없으면 `daemun-web`의 `build.rs`가 안내 메시지와 함께 실패한다.
-- 배포 형태: zip(포터블: `daemun.exe`, `daemun-agent.exe`, LICENSE, THIRDPARTY.md)과 해시 파일. MSI는 없다.
+- 배포 형태: zip(포터블: `daemun.exe`, `daemun-agent.exe`, LICENSE, THIRDPARTY.md)과 해시 파일, Windows MSI와 그것을 담은 setup.exe, Linux deb·rpm(§14.3).
 - CI: GitHub Actions `ci.yml` 하나(`windows-latest`). 외부 액션은 커밋 SHA로 고정하고 주석에 태그를 적는다. 태그 이름 같은 `github.*` 값은 `run:` 스크립트에 직접 넣지 않고 `env:`로 넘긴다. 문서만 바뀐 경우(`*.md`, `docs/`, `design/`, `LICENSE`)를 뺀 모든 push·PR에 `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo deny check`, `svelte-check`, npm 라이선스 검사. `v*` 태그면 패키징한 뒤 GitHub 릴리스 **초안**을 만든다.
 - 통합 테스트: 테스트에서 서버를 임의 포트로 띄우고 russh 클라이언트 + russh-sftp 클라이언트로 업로드/다운로드/경로 탈출 시도(`..`, `\`, `:`, `CON`, 정션)를 검증.
 
@@ -517,7 +518,7 @@ pub trait Firewall {
 
 **패키징 스크립트** (`packaging/scripts/package.sh`, bash)
 - CI(`windows-latest`의 Git Bash)와 macOS 교차 빌드에서 같은 스크립트를 쓴다. 순서: 버전 확인 → `npm ci && npm run build` → `cargo build --release --target <대상>` → 서명 훅 → 고지 생성 → zip + 해시 파일.
-- 넣는 exe는 `cargo metadata`의 워크스페이스 bin 대상 전부다.
+- 넣는 exe는 `cargo metadata`의 워크스페이스 bin 대상 전부다. MSI를 담는 `daemun-setup`만 뺀다(§14.3).
 - 압축은 `zip` → `7z` → PowerShell `Compress-Archive` 순으로 있는 것을 쓴다.
 - 해시 파일은 대상마다 겹치지 않게 `daemun-<버전>-<arch>-windows.sha256`이고, zip과 각 exe의 SHA-256을 담는다(`service update --sha256`에 쓸 값).
 
@@ -537,6 +538,93 @@ pub trait Firewall {
 - 코드 서명 인증서가 없어서 릴리스는 서명하지 않은 채로 나가고, Windows SmartScreen이 처음 실행 때 경고할 수 있다.
 - `package.sh`에는 서명 훅이 있다: `DAEMUN_SIGN_CMD`에 파일 하나를 서명하는 명령을 주면(마지막 인자가 exe 경로) 해시를 계산하기 전에 서명한다. 예: `signtool sign /fd SHA256 /tr <타임스탬프 URL> /td SHA256 /f cert.pfx /p ...`, 또는 Azure Trusted Signing. 비어 있으면 서명하지 않고 그 사실을 알린다. 서명 명령이 실패하면 스크립트가 멈춘다.
 - 셀프 업데이트는 Authenticode 서명을 확인하지 않는다.
+
+### 14.3 설치 프로그램과 패키지
+
+| 대상 | 형식 | 도구 | 하는 일 |
+|---|---|---|---|
+| Windows | `setup.exe` | `crates/daemun-setup` (egui, CPU 그리기) | 한국어(기본)/영어 화면에서 설정을 묻고, 안에 담은 MSI를 조용히 실행한 뒤 첫 웹 콘솔 관리자를 만든다 |
+| Windows | `.msi` | `cargo-wix` (WiX v3), `crates/daemun/wix/main.wxs` | Program Files 설치, 서비스 등록·시작. 제거 때 서비스와 Daemun 방화벽 규칙을 지우고 데이터 폴더는 남긴다 |
+| Debian/Ubuntu | `.deb` | `cargo-deb` | `daemun`·`daemun-agent` 계정과 데이터 폴더, 설치 때 `daemun` 활성화·시작, 업그레이드 때 재시작 |
+| RHEL/Rocky/Fedora | `.rpm` | `cargo-generate-rpm` | 위와 같음 |
+| 공통 | zip | `package.sh` | 지금처럼 포터블. `daemun service install`로 직접 등록 |
+
+```
+crates/daemun/wix/main.wxs          MSI 정의
+crates/daemun/src/installer.rs      숨은 명령 `daemun install-config`: MSI가 config.toml을 쓸 때 부른다
+crates/daemun/src/packaging_tests.rs 패키지 파일과 코드가 같은지 보는 테스트
+crates/daemun-setup/                setup.exe (Windows 전용 코드, 다른 OS에서는 안내만 하는 main)
+packaging/linux/package/*.service   패키지용 unit (packaging/linux/*.service에서 만든다)
+packaging/debian/{postinst,postrm}  계정, 데이터 폴더. systemd 처리는 cargo-deb가 #DEBHELPER# 자리에 넣는다
+packaging/rpm/*.sh                  %post(계정·폴더, 설치 때 활성화·시작), %preun(중지·해제), %postun(업그레이드 재시작)
+packaging/scripts/installer.sh      package.sh 다음에 msi와 setup.exe를 만든다
+```
+
+**빌드**
+
+```bash
+# Windows (Git Bash). cargo-wix와 WiX Toolset v3(3.14.1 바이너리 zip, WIX가 bin\candle.exe의 상위 폴더)가 필요하다.
+cargo install cargo-wix --version 0.3.9 --locked
+packaging/scripts/package.sh            # zip, 서명 훅 (§14.2)
+packaging/scripts/installer.sh          # dist/daemun-<버전>-<arch>-windows.msi, ...-setup.exe, 해시 추가
+
+# 손으로: msi만, 또는 MSI를 담은 setup.exe만
+cargo wix -p daemun --no-build --target x86_64-pc-windows-msvc
+DAEMUN_MSI=<msi 경로> cargo build --release -p daemun-setup --target x86_64-pc-windows-msvc
+
+# deb / rpm: Linux에서, 지원할 가장 오래된 배포판(glibc)에서 빌드한다.
+cargo install cargo-deb cargo-generate-rpm
+(cd web && npm ci && npm run build)
+cargo build --release --locked -p daemun -p daemun-agent
+cargo deb -p daemun --no-build              # target/debian/daemun_<버전>-1_<arch>.deb
+cargo generate-rpm -p crates/daemun         # target/generate-rpm/daemun-<버전>-1.<arch>.rpm
+```
+
+- `DAEMUN_MSI` 없이 빌드한 setup.exe는 화면만 볼 수 있고 설치는 하지 않는다. MSI를 담은 빌드만 매니페스트로 관리자 권한을 요청한다. 디버그 빌드는 `DAEMUN_SETUP_PAGE`(`server`·`console`·`admin`·`review`·`choose`·`done` 등), `DAEMUN_SETUP_LANG`(`ko`·`en`), `DAEMUN_SETUP_SHOT`(PNG 경로)으로 화면 하나를 열거나 찍는다.
+- `package.sh`는 `daemun-setup`을 zip에 넣지 않는다. `installer.sh`는 zip에 들어간(서명했다면 서명된) exe를 MSI에 담고, 서명 훅으로 msi와 setup.exe도 서명한다.
+- 릴리스 CI(§14): `release` 작업이 zip 다음에 msi·setup.exe를 만들어 초안에 올리고, `linux-packages` 작업이 ubuntu-latest에서 deb·rpm을 만들어 같은 초안에 더한다.
+
+**MSI** (`main.wxs`)
+- `C:\Program Files\Daemun\daemun.exe`, `daemun-agent.exe`(실행하지 않음, `daemun agent update`에 쓴다). 이 폴더를 시스템 PATH에 더한다.
+- 서비스는 `daemun service install`과 같다: 이름 `Daemun`, 표시 이름, 설명, 자동 시작, LocalSystem, 실패 시 5초·5초·60초 뒤 재시작(하루 뒤 횟수 초기화, 오류 코드로 끝나도 적용). 인자는 `service run`뿐이라 기본 데이터 폴더 `%ProgramData%\Daemun`을 쓰고, CLI도 플래그 없이 같은 폴더를 찾는다. 설치 폴더는 바꿀 수 없다.
+- `InstallFiles` 다음, 서비스 시작 전에 SYSTEM으로 `daemun install-config "port=…" "web=…" "cert=…|" "key=…|" "update=…"`를 실행한다. 이 명령은 먼저 `acl::secure_data_dir`로 데이터 폴더를 잠그고(일반 사용자가 미리 넣어 둔 파일이 있으면 거부해서 설치가 실패한다), config.toml이 없을 때만 쓴다. 있으면 `DAEMUN_UPDATE=1`일 때만 받은 값만 바꾼다. 그래서 복구와 업그레이드는 관리자가 고친 설정을 그대로 둔다. 빈 값은 바꾸지 않는다. 끝의 `|`는 경로 끝 `\`가 닫는 따옴표를 먹지 않게 하는 것이고 명령이 떼어 낸다.
+- 공개 속성: `DAEMUN_PORT`(SFTP 포트), `DAEMUN_WEB`(`주소:포트` 또는 `off`), `DAEMUN_WEB_CERT`·`DAEMUN_WEB_KEY`(PEM 경로), `DAEMUN_UPDATE`. 값 검사는 `daemun-core`의 `config::{check_port, check_web_listen, Config::apply_install}` 하나로 하고 setup.exe도 같은 함수를 쓴다: 포트 1~65535, SFTP와 웹 콘솔은 다른 포트, 루프백이 아닌 웹 콘솔은 인증서와 키가 둘 다 있어야 한다(§12).
+- 서비스 시작이 실패해도(포트 사용 중 등) 설치는 실패하지 않는다. setup.exe가 10초 동안 서비스 상태를 보고 알려 준다.
+- 제거: 서비스 중지·삭제, PowerShell `Remove-NetFirewallRule -Group Daemun`으로 서버가 만든 규칙(§10의 그룹)만 지운다. 업그레이드(`MajorUpgrade`)는 규칙을 남긴다. 데이터 폴더는 MSI가 만들지 않으므로 지우지도 않는다.
+
+**setup.exe** (`crates/daemun-setup`)
+- winit 창에 egui를 CPU로 그린다(softbuffer). 원격 데스크톱·VM처럼 그래픽 장치가 없어도 뜬다. 글꼴은 Windows의 Segoe UI·맑은 고딕·Consolas를 읽어 쓰고 egui 기본 글꼴은 넣지 않는다(라이선스 허용 목록, §4).
+- 언어는 Windows 표시 언어가 한국어면 한국어, 아니면 영어이고 창 오른쪽 위에서 바꾼다.
+- 화면: 시작 → SFTP 포트(사용 중인지 확인) → 웹 콘솔(사용 여부, 포트, "다른 컴퓨터에서도 접속 허용"이면 PEM 인증서·키 파일) → 첫 관리자(이름, 비밀번호 두 번, 웹 터미널 허용, §24) → 확인 → 설치.
+- 이미 설치돼 있거나 데이터 폴더에 config.toml이 있으면 "설정 유지하고 다시 설치/업데이트", "설정 바꾸고 설치"(바꾼 값만 `DAEMUN_UPDATE=1`로 넘긴다), "제거"(데이터는 남김) 중에서 고른다. 더 새 버전이 설치돼 있으면 멈춘다. `daemun service install`로 등록한 서비스가 있으면 `daemun service uninstall`을 먼저 하라고 안내한다.
+- 임시 폴더에 MSI를 쓰고 공유 읽기로만 열어 둔 채 다시 읽어 비교한 뒤 `MsiInstallProductW`로 설치한다(창 없음, 진행률은 외부 UI 콜백, 로그 `%TEMP%\daemun-setup.log`).
+- 관리자는 설치된 `daemun.exe admin add --password-stdin [--terminal] -- <이름>`으로 만든다. 비밀번호는 파이프로만 넘기고 명령줄에 두지 않는다. 관리자가 이미 있으면 그대로 두고, 한 명 더 추가할지 고를 수 있다.
+- `daemun.exe`는 파이프로 실행되면(stdin이 터미널이 아니면) 끝에 Enter를 기다리지 않는다. 설치 프로그램이 멈추지 않게 하려는 것이다.
+
+**Linux 패키지**
+
+| 시점 | deb | rpm |
+|---|---|---|
+| 설치 | `daemun`·`daemun-agent` 시스템 계정(셸 `/bin/sh`: SSH 셸 세션이 이 계정의 `$SHELL`로 돈다)과 `/var/lib/daemun`·`/var/lib/daemun-agent`(`0700`, 그 계정 소유) → `daemun` 활성화·시작 | 같음. 실행 중인 systemd가 없으면(이미지 빌드, chroot) 활성화만 |
+| 업그레이드 | 재시작(cargo-deb의 `restart-after-upgrade`) | 실행 중이면 `%postun`이 `try-restart`, 멈췄지만 활성화돼 있으면 `%post`가 시작 |
+| 제거 | 중지·비활성화 | 같음 |
+| purge | 데이터 폴더와 계정은 남기고 안내만 | 해당 없음 |
+
+- 바이너리는 `/usr/bin/daemun`, `/usr/bin/daemun-agent`, unit은 `/usr/lib/systemd/system/`. config.toml은 패키지에 없다. 서버가 첫 시작 때 기본값(SFTP 2222, 웹 콘솔 `127.0.0.1:8022`)으로 쓴다.
+- `daemun-agent` unit은 설치만 하고 켜지 않는다. `sudo -u daemun-agent daemun-agent enroll ...`(§18) 다음에 `systemctl enable --now daemun-agent`.
+- 첫 관리자: `sudo -u daemun daemun admin add <이름>`. 서버와 같은 계정으로 실행해야 파일 소유자가 맞고 제어 소켓(§11)에 닿는다.
+- 패키지로 설치하면(`/usr/lib/systemd/system/daemun.service`가 있으면) `daemun service ...`는 `systemctl`과 패키지 관리자를 쓰라고 안내한다. unit을 바꾸려면 `systemctl edit daemun`(drop-in).
+- 방화벽(firewalld, ufw)은 건드리지 않는다.
+
+**코드와 패키지 파일을 맞추는 방법**: 패키지 파일은 커밋해 두고 `crates/daemun/src/packaging_tests.rs`가 비교한다.
+- `main.wxs`의 서비스 이름·표시 이름·설명·계정·시작 방식·복구 동작(`sc.exe failure` 문자열)이 `service.rs`의 `SERVICE_*` 상수와 같은지, 제거가 `firewall::GROUP` 그룹의 규칙을 지우는지, `install-config`에 넘기는 키와 setup.exe가 넘기는 속성이 MSI에 선언돼 있는지 문자열로 확인한다.
+- `packaging/linux/package/*.service`는 손으로 설치하는 `packaging/linux/*.service`에서 앞의 설치 안내 주석을 바꾸고 `/usr/local/bin/`을 `/usr/bin/`으로 바꾼 것이다. 손 설치 unit을 고치면 테스트가 실패하면서 아래 명령을 안내한다.
+
+```bash
+DAEMUN_BLESS=1 cargo test -p daemun packaging
+```
+
+- WiX·msiexec·setup.exe 실행은 Windows에서만 확인할 수 있다. macOS에서는 `x86_64-pc-windows-gnu` 교차 clippy·빌드로 컴파일만 확인한다.
 
 ---
 
@@ -1189,3 +1277,59 @@ bob,/공용,pub,,r
 **Docker**: `Dockerfile`은 Node로 `web/dist`를 빌드하고, Rust로 `daemun`·`daemun-agent`를 빌드해 `debian:bookworm-slim`에 넣는다. uid 10001 `daemun` 계정, PID 1은 `tini`, 볼륨 `/var/lib/daemun`·`/srv/sftp`, 포트 2222·8022. `packaging/docker/entrypoint.sh`는 `config.toml`이 없을 때만 SFTP `0.0.0.0:2222`, 웹 콘솔 `0.0.0.0:8022`(루프백이 아니라 TLS 필수이므로 자체 서명 인증서를 만듦), 방화벽 관리 끔으로 설정을 쓴다. CI의 `docker` 작업이 이미지를 빌드하고 `daemun status`로 확인한다.
 
 **테스트**: CI가 Windows, Ubuntu, macOS에서 같은 검사를 돌린다. 정션·`.lnk` 테스트는 Windows 전용이고, Unix에서는 `tests/mounts.rs`의 `symlinks_lead_to_the_users_folders_only`가 링크 탈출을, `tests/shell.rs`와 `terminal.rs`가 `sh` 문법으로 셸을 시험한다.
+
+## 26. 다국어
+
+관리 콘솔은 한국어(기본)와 영어로 바꿔 쓸 수 있고, 언어팩을 더해 언어를 늘린다. CLI와 서버 로그, API의 `message`는 영어로 둔다.
+
+### 26.1 원문 키와 언어팩
+
+- 콘솔은 한국어로 쓰고, 그 한국어 문구를 키로 다른 언어 문구를 찾는다(gettext 방식). 한국어는 팩이 없다.
+  - `t("계정")`, `t("{name} 계정을 지웠습니다", { name })`. 개수는 `n` 인자와 복수형 묶음(`{"one": "...", "other": "..."}`, `Intl.PluralRules` 범주)으로 고른다.
+  - 문장 가운데 `<code>`나 링크가 들어가면 `parts("… {cmd} …")`로 나눠 그 자리에 요소를 넣는다. `{@html}`은 쓰지 않는다.
+  - 런타임은 `web/src/i18n/index.svelte.ts`. 모든 `t()`가 현재 언어 상태를 읽으므로 언어를 바꾸면 새로 불러오지 않고 그 자리에서 다시 그린다.
+- 언어팩은 JSON 파일 하나에 언어 하나다.
+
+  ```json
+  { "lang": "ja", "name": "日本語",
+    "messages": { "계정": "アカウント", "파일 {n}개": { "other": "{n} 件" } } }
+  ```
+
+- 내장 팩은 `crates/daemun-web/i18n/`의 `ko.json`(목록용, 문구 없음)과 화면 묶음별 `en.common.json`·`en.accounts.json`·`en.server.json`이다. 같은 언어의 파일은 이름 순서로 합친다.
+- **추가 팩**: `<데이터 폴더>/i18n/*.json`을 시작할 때 이름 순서로 읽는다. 새 `lang`이면 언어가 늘고, 있는 언어면 그 문구를 덮어쓴다. 다시 빌드하지 않아도 되고, 고친 팩은 서버를 다시 시작하면 보인다. 형식이 틀린 팩(언어 태그, 복수형 이름, 값 종류, 모르는 필드)은 경고 로그를 남기고 건너뛴다. 번역 파일 하나 때문에 서비스가 서지 않게 하지 않는다.
+- 팩에 없는 문구는 영어로, 영어에도 없으면 한국어 원문으로 보인다.
+
+### 26.2 서버와 언어 고르기
+
+| 경로 | 내용 |
+|---|---|
+| `GET /i18n/langs.json` | 언어 목록 `[{ lang, name }]` |
+| `GET /i18n/<lang>.json` | 그 언어의 문구(합친 것) |
+
+- 로그인 화면에서도 쓰므로 세션 없이 열려 있고 `Cache-Control: no-cache`다. 다른 응답과 같은 보안 헤더와 루프백 `Host` 검사(§12.4)를 거친다. 코드는 `daemun-web/src/i18n.rs`.
+- 언어 선택 상자는 로그인 화면과 왼쪽 메뉴 아래에 있다. 고른 언어는 `localStorage`(`daemun.lang`)에 두고, 없으면 한국어다. 고른 언어의 팩을 받은 뒤 첫 화면을 그려서 한국어가 잠깐 비치지 않는다.
+- 개발 중에는 Vite가 `/i18n`도 `127.0.0.1:8022`로 프록시한다.
+
+### 26.3 서버 오류의 사유 코드
+
+API 오류는 `{code, message, reason?, params?}`다. `code`는 종류(`not_found`, `conflict`, `invalid`, `forbidden`, `not_implemented`, `internal`)이고 HTTP 상태를 정한다. `message`는 영어 문장으로 CLI와 로그에 그대로 쓴다. `reason`은 오류마다 정한 안정된 코드이고 `params`는 그 값들이다.
+
+```json
+{ "code": "not_found", "message": "no such user 'bob'", "reason": "user_not_found", "params": { "name": "bob" } }
+```
+
+- 사유 코드는 `daemun-core/src/reason.rs`의 `Reason`이다. 영어 문장(`Display`)과 종류(`Reason::kind`)를 함께 정한다. 코어 함수는 `anyhow::Result`를 돌려주면서 `Err(Reason::X.into())`로 사유를 싣고, `AdminError::from(anyhow::Error)`와 `AdminError::invalid`가 `downcast_ref`로 다시 찾는다.
+- 콘솔은 `web/src/lib/errors.ts`의 `Record<Reason, 한국어 원문>`으로 문구를 고르고 `params`로 자리를 채운다. 모르는 사유(더 새 서버)나 사유 없는 오류는 종류별 안내 뒤에 서버의 영어 문장을 괄호로 붙인다.
+- 코드와 값 이름은 API다. 새로 더하는 것은 자유지만 이름을 바꾸거나 다른 뜻으로 다시 쓰지 않는다. 사유가 없는 옛 클라이언트도 `code`와 `message`만 읽으면 된다(제어 채널의 CLI 포함). 모르는 `reason`은 버리고 나머지를 읽는다.
+- `needs_terminal_right`의 `what`은 `Privilege` 값(`home_folder`, `shell`, `agents`, `wide_account`, `share_folder`, `audit_prune`, `retention`)이고 콘솔이 따로 번역한다.
+- 아직 사유가 없는 오류: 내부 오류, 원격 공유 설정·에이전트 토큰·업데이트 검증처럼 CLI에서 주로 보는 오류, CSV 가져오기의 줄별 오류, 포트 전환 단계 메시지. 이들은 영어 문장이 그대로 보인다.
+
+### 26.4 빠뜨림 검사
+
+- `npm run check`가 `web/scripts/check-i18n.mjs`를 돌린다. `web/src`의 한국어는 모두 큰따옴표 리터럴(키)이어야 하고, 마크업 글자·속성값(`placeholder="…"`)·템플릿 문자열·작은따옴표 안의 한국어는 실패다. 키마다 영어 팩에 같은 `{자리}`를 가진 문구가 있어야 하고, 영어 팩에 쓰이지 않는 문구가 없어야 한다. 줄에 `i18n-ignore`가 있으면 건너뛴다(언어 자신의 이름).
+- `daemun-web`의 `the_console_knows_every_reason`이 `Reason`의 모든 코드가 `web/src/api.ts`의 `Reason` 타입에 있는지 본다. `errors.ts`의 `Record<Reason, …>`가 문구 빠짐을 타입 검사로 막는다.
+- `i18n.rs` 테스트가 추가 팩 합치기·덮어쓰기·잘못된 팩 거부를, `tests.rs`가 세션 없이 팩을 받는지와 오류 응답의 `reason`·`params`를 본다.
+
+### 26.5 문서
+
+사용자 문서는 한국어가 원본이고, 같은 이름에 `.en.md`를 붙인 영어판을 함께 둔다(`README`, `CONTRIBUTING`, `docs/DESIGN`, `docs/LOADTEST`, `packaging/docker/README`, `design/README`). 각 문서 맨 위에 언어 전환 줄이 있다. 한국어판을 고치면 영어판도 같은 커밋에서 고친다. 절 번호(§N)는 두 판이 같다.

@@ -4,6 +4,7 @@
   import { clock } from "../lib/format";
   import ErrorBox from "../lib/ErrorBox.svelte";
   import LogKeeping from "../lib/LogKeeping.svelte";
+  import { t, parts } from "../i18n/index.svelte";
   import emptyImg from "../assets/empty-audit.webp";
 
   const periods = [
@@ -80,33 +81,35 @@
     "web-login": "웹 관리 로그인",
     "web-login-failed": "웹 관리 로그인 실패",
   };
-  const label = (a: string) => actionLabel[a] ?? a;
+  const label = (a: string) => (a in actionLabel ? t(actionLabel[a]) : a);
 </script>
 
 <div class="page-head">
   <div>
-    <h1>감사 기록</h1>
-    <p>누가, 언제, 무엇을 했는지 남깁니다. 로그인, 파일 올리기·지우기·이름 변경, 셸 명령, 관리 작업이 대상입니다. 서버 동작과 오류는 <a href="/logs">서버 로그</a>에서 봅니다.</p>
+    <h1>{t("감사 기록")}</h1>
+    <p>
+      {#each parts("누가, 언제, 무엇을 했는지 남깁니다. 로그인, 파일 올리기·지우기·이름 변경, 셸 명령, 관리 작업이 대상입니다. 서버 동작과 오류는 {link}에서 봅니다.") as p, i (i)}{#if p.slot === "link"}<a href="/logs">{t("서버 로그")}</a>{:else}{p.text}{/if}{/each}
+    </p>
   </div>
 </div>
 <div class="filters">
   <div class="field">
-    <label for="fDay">기간</label>
+    <label for="fDay">{t("기간")}</label>
     <select id="fDay" bind:value={period}>
-      {#each periods as p (p.key)}<option value={p.key}>{p.label}</option>{/each}
+      {#each periods as p (p.key)}<option value={p.key}>{t(p.label)}</option>{/each}
     </select>
   </div>
   <div class="field">
-    <label for="fUser">계정</label>
+    <label for="fUser">{t("계정")}</label>
     <select id="fUser" bind:value={user}>
-      <option value="">모두</option>
+      <option value="">{t("모두")}</option>
       {#each users as u (u.name)}<option value={u.name}>{u.name}</option>{/each}
     </select>
   </div>
   <div class="field">
-    <label for="fOp">동작</label>
+    <label for="fOp">{t("동작")}</label>
     <select id="fOp" bind:value={action}>
-      <option value="">모두</option>
+      <option value="">{t("모두")}</option>
       {#each actions as a (a)}<option value={a}>{label(a)}</option>{/each}
     </select>
   </div>
@@ -115,12 +118,12 @@
 {#if entries && entries.length === 0}
   <div class="empty">
     <img src={emptyImg} alt="" />
-    <h3>이 조건에 맞는 기록이 없습니다</h3>
+    <h3>{t("이 조건에 맞는 기록이 없습니다")}</h3>
   </div>
 {:else if entries}
   <div class="tbl-wrap">
     <table>
-      <thead><tr><th>시각</th><th>계정</th><th>주소</th><th>동작</th><th>대상</th></tr></thead>
+      <thead><tr><th>{t("시각")}</th><th>{t("계정")}</th><th>{t("주소")}</th><th>{t("동작")}</th><th>{t("대상")}</th></tr></thead>
       <tbody>
         {#each entries as e, i (i)}
           <tr>

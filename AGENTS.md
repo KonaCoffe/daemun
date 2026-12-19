@@ -23,6 +23,9 @@ cargo deny check
 cargo test -p daemun-server --test sftp       # 통합 테스트 하나만
 docker build -t daemun .                       # 또는 docker compose up -d --build
 scripts/loadtest-ladder.sh                     # 설비 로그 부하 시험 (docs/LOADTEST.md, release 빌드와 equipment_bench 예제 필요)
+cargo deb -p daemun --no-build                 # .deb (release 빌드 뒤, cargo-deb). rpm은 cargo generate-rpm -p crates/daemun
+packaging/scripts/installer.sh                 # Windows: package.sh 다음에 .msi(cargo-wix, WiX v3)와 setup.exe (DESIGN.md §14.3)
+DAEMUN_BLESS=1 cargo test -p daemun packaging  # packaging/linux/*.service를 고친 뒤 패키지용 unit 다시 만들기
 ```
 
 다른 플랫폼 컴파일 확인 (C 크로스 컴파일러 없이 ring을 통과시키는 방법, macOS에서 확인함):
@@ -38,17 +41,19 @@ CC_x86_64_pc_windows_gnu=clang CFLAGS_x86_64_pc_windows_gnu="--target=x86_64-w64
 
 ## 크레이트와 의존 방향
 
-`daemun-core` ← `daemun-server` ← `daemun-web` ← `daemun`(CLI 실행 파일), `daemun-agent`(server에 의존). core는 네트워크 코드도 다른 크레이트 의존도 없다.
+`daemun-core` ← `daemun-server` ← `daemun-web` ← `daemun`(CLI 실행 파일), `daemun-agent`(server에 의존). `daemun-setup`(Windows 설치 프로그램)은 core에만 의존한다. core는 네트워크 코드도 다른 크레이트 의존도 없다.
 
 | 위치 | 내용 |
 |---|---|
-| `crates/daemun-core/src` | 설정(`config.rs`: `Config`, `DataDir`), 계정(`users.rs`), 관리자(`admins.rs`), 공유(`shares.rs`, `remote.rs`), 권한 `r/w/d/m`(`perm.rs`), SFTP 경로 문법(`vfs.rs`: `split`/`normalize`), 비밀(`secret.rs`), 데이터 폴더 잠금(`acl.rs`), 방화벽(`firewall.rs`), CLI↔서버 프로토콜(`ipc.rs`: `Request`/`Response`, `control_address`), 관리 API 타입(`api.rs`), 셀프 업데이트 기록(`update/`) |
+| `crates/daemun-core/src` | 설정(`config.rs`: `Config`, `DataDir`), 계정(`users.rs`), 관리자(`admins.rs`), 공유(`shares.rs`, `remote.rs`), 권한 `r/w/d/m`(`perm.rs`), SFTP 경로 문법(`vfs.rs`: `split`/`normalize`), 비밀(`secret.rs`), 데이터 폴더 잠금(`acl.rs`), 방화벽(`firewall.rs`), CLI↔서버 프로토콜(`ipc.rs`: `Request`/`Response`, `control_address`), 관리 API 타입(`api.rs`), 오류 사유 코드(`reason.rs`), 셀프 업데이트 기록(`update/`) |
 | `crates/daemun-server/src` | `ssh.rs`(russh 핸들러, 인증, 채널), `sftp.rs`(SFTP 서브시스템), `fs/`(파일 계층: `mod.rs`의 `UserFs`, `mounts.rs`의 `MountTable`, `quota.rs`, `win.rs` 핸들 기반 작업 — 이름과 달리 Unix 구현도 여기), `remote/`(FTP·FTPS·SFTP 중계, 상태), `shell.rs`(셸/exec, 웹 터미널 프로세스), `terminal.rs`(웹 터미널 대상), `control.rs`(CLI 제어 채널 서버/클라이언트), `admin/`(모든 관리 작업의 단일 진입점 `AdminService`), `listener.rs`(포트 무중단 교체), `limits.rs`, `sessions.rs`, `audit.rs`, `livelog.rs`(실시간 로그), `retention.rs`(서버 로그 파일 쓰기·나누기, 감사 기록·서버 로그 보관·정리, `[retention]`), `agents.rs`(에이전트 터널), `lib.rs`(`State`, 호스트 키, `shutdown_signal`) |
-| `crates/daemun-web/src` | axum `/api/v1`(`api.rs`), 로그인·CSRF(`auth.rs`), WebSocket 터미널, TLS, SPA 내장(`assets.rs`, `build.rs`), 라우터 테스트(`tests.rs`) |
+| `crates/daemun-web/src` | axum `/api/v1`(`api.rs`), 언어팩 `/i18n`(`i18n.rs`, 내장 팩은 `crates/daemun-web/i18n/`), 로그인·CSRF(`auth.rs`), WebSocket 터미널, TLS, SPA 내장(`assets.rs`, `build.rs`), 라우터 테스트(`tests.rs`) |
 | `crates/daemun/src` | CLI 하위 명령마다 파일 하나(`user.rs`, `share.rs`, `port.rs`, `session.rs`, `log.rs`, `admin.rs`, `agent.rs`), `run.rs`(서버 기동·종료), `ctl.rs`(제어 채널 클라이언트), `service.rs`(Windows 서비스), `update/`, `logging.rs` |
 | `crates/daemun-agent/src` | 에이전트: 등록(`enroll.rs`), 터널(`lib.rs`), 서비스, 업데이트 |
-| `web/` | Svelte 5 + Vite SPA. `src/pages/*.svelte` 화면, `src/api.ts` API 클라이언트. 디자인 규칙은 `design/README.md` |
-| `packaging/` | 릴리스 zip 스크립트(Git Bash), `linux/*.service`(systemd), `macos/*.plist`(launchd), `docker/entrypoint.sh` |
+| `crates/daemun-setup/src` | Windows setup.exe: egui를 CPU로 그리는 한국어/영어 화면(`app.rs`, `window.rs`, `raster.rs`, `text.rs`), 빌드 때 `DAEMUN_MSI`의 MSI를 담아 조용히 설치하고 `daemun admin add --password-stdin`으로 첫 관리자(`install.rs`). Windows가 아니면 안내만 하는 main. 설정 값 검사는 core `config::{check_port, check_web_listen, Config::apply_install}` |
+| `crates/daemun/wix/main.wxs` | MSI(cargo-wix). 서비스 설정은 `service.rs`의 `SERVICE_*` 상수와 같아야 하고 `src/packaging_tests.rs`가 확인한다. config.toml은 숨은 명령 `daemun install-config`(`installer.rs`)가 쓴다 |
+| `web/` | Svelte 5 + Vite SPA. `src/pages/*.svelte` 화면, `src/api.ts` API 클라이언트, `src/i18n/` 번역 런타임, `src/lib/errors.ts` 오류 사유 문구. 디자인 규칙은 `design/README.md` |
+| `packaging/` | 릴리스 zip·설치 프로그램 스크립트(Git Bash, `scripts/package.sh`, `scripts/installer.sh`), `linux/*.service`(systemd, 손 설치용)와 `linux/package/*.service`(deb·rpm용, 앞의 것에서 생성), `debian/`·`rpm/` 패키지 스크립트(메타데이터는 `crates/daemun/Cargo.toml`), `macos/*.plist`(launchd), `docker/entrypoint.sh` |
 | `Dockerfile`, `compose.yaml` | Node→Rust→`debian:bookworm-slim` 멀티 스테이지, uid 10001, `tini`, 볼륨 `/var/lib/daemun`·`/srv/sftp`, 포트 2222·8022 |
 
 관리 작업은 CLI(제어 채널)와 웹 API가 모두 `AdminService`(`daemun-server/src/admin/`)를 거친다. 서버가 돌고 있으면 CLI는 서버에 요청하고(`ctl::call`), 멈춰 있으면 파일을 직접 고친다.
@@ -83,8 +88,14 @@ CC_x86_64_pc_windows_gnu=clang CFLAGS_x86_64_pc_windows_gnu="--target=x86_64-w64
 
 ## 문서와 스타일
 
-- 사용자 문서(README, CONTRIBUTING, DESIGN, `packaging/docker/README.md`)는 한국어, 코드·주석·커밋 메시지는 영어.
-- 동작을 바꾸면 `docs/DESIGN.md`의 해당 절도 고친다.
+- 사용자 문서(README, CONTRIBUTING, DESIGN, LOADTEST, `packaging/docker/README.md`, `design/README.md`)는 한국어가 원본이고, 같은 이름에 `.en.md`를 붙인 영어판을 함께 둔다. 한국어판을 고치면 영어판도 같은 커밋에서 고친다(절 번호 §N은 같게). 코드·주석·커밋 메시지는 영어.
+- 동작을 바꾸면 `docs/DESIGN.md`와 `docs/DESIGN.en.md`의 해당 절도 고친다.
+
+## 다국어 (DESIGN §26)
+
+- CLI 출력, 서버 로그, API 오류의 `message`는 영어. 웹 콘솔만 다국어다(한국어 기본, 영어 내장, `<데이터 폴더>/i18n/*.json` 추가 팩).
+- 웹 콘솔 문구는 한국어 원문을 키로 `t("…")`/`parts("…")`에 넣는다(`web/src/i18n/index.svelte.ts`). 마크업 글자·속성값·템플릿 문자열에 한국어를 직접 쓰지 않는다. 새 문구는 `crates/daemun-web/i18n/en.<묶음>.json`에 영어를 더한다. `npm run check`(`scripts/check-i18n.mjs`)가 빠짐과 안 쓰는 문구를 잡는다.
+- 관리 작업 오류는 문자열 대신 `daemun_core::reason::Reason`으로 만든다(`Err(Reason::X { .. }.into())`). 새 사유를 더하면 `web/src/api.ts`의 `Reason`과 `web/src/lib/errors.ts`의 문구도 더한다(`the_console_knows_every_reason` 테스트, TS 타입 검사). 코드 이름은 API라 바꾸거나 다시 쓰지 않는다.
 - 커밋 메시지는 접두어 없이 바뀐 동작을 문장으로 쓴다(예: "The control pipe must be ours on both ends").
 - `unsafe` 블록에는 `// SAFETY:` 주석을 단다.
 - 의존성을 추가하면 `deny.toml` 라이선스 허용 목록을 통과해야 하고, 서드파티 Action은 커밋으로 고정한다.

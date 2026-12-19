@@ -9,6 +9,7 @@
   import { mirrorStyles } from "../lib/cspStyles";
   import ErrorBox from "../lib/ErrorBox.svelte";
   import { isWindows, shellAccount } from "../lib/platform";
+  import { t, parts } from "../i18n/index.svelte";
 
   type Phase = "idle" | "connecting" | "open" | "closed";
 
@@ -41,25 +42,25 @@
 
   const selected = $derived(targets.find((t) => t.id === target));
 
-  function label(t: TerminalTarget): string {
-    return t.kind === "server" ? "이 서버 (Daemun)" : `에이전트 ${t.name ?? t.id}`;
+  function label(x: TerminalTarget): string {
+    return x.kind === "server" ? t("이 서버 (Daemun)") : t("에이전트 {name}", { name: x.name ?? x.id });
   }
 
   /** What the close code means; see crates/daemun-web/src/terminal.rs. */
   function why(code: number, reason: string): string {
     switch (code) {
       case 1000:
-        return `셸이 끝났습니다${reason ? ` (${reason})` : ""}.`;
+        return reason ? t("셸이 끝났습니다 ({reason}).", { reason }) : t("셸이 끝났습니다.");
       case 1001:
-        return "서버가 멈추는 중이라 닫혔습니다.";
+        return t("서버가 멈추는 중이라 닫혔습니다.");
       case 4001:
-        return "15분 동안 입력이 없어 닫았습니다.";
+        return t("15분 동안 입력이 없어 닫았습니다.");
       case 4003:
-        return "로그아웃했거나 터미널 권한이 없어져 닫았습니다.";
+        return t("로그아웃했거나 터미널 권한이 없어져 닫았습니다.");
       case 4011:
-        return "터미널을 시작하지 못했습니다. 위의 메시지를 확인하세요.";
+        return t("터미널을 시작하지 못했습니다. 위의 메시지를 확인하세요.");
       default:
-        return "연결이 거부되었거나 끊겼습니다.";
+        return t("연결이 거부되었거나 끊겼습니다.");
     }
   }
 
@@ -154,11 +155,17 @@
 
 <div class="page-head">
   <div>
-    <h1>터미널</h1>
+    <h1>{t("터미널")}</h1>
     {#if selected?.kind === "agent"}
-      <p>명령은 에이전트 {selected.name}의 서비스 계정으로 실행됩니다. 에이전트가 <code>--shell</code>로 등록되어 연결된 경우에만 목록에 나옵니다.</p>
+      <p>
+        {#each parts("명령은 에이전트 {name}의 서비스 계정으로 실행됩니다. 에이전트가 {flag}로 등록되어 연결된 경우에만 목록에 나옵니다.", { name: selected.name ?? selected.id }) as p, i (i)}{#if p.slot === "flag"}<code>--shell</code>{:else}{p.text}{/if}{/each}
+      </p>
     {:else}
-      <p>명령은 {isWindows() ? "서비스 계정(LocalSystem), 곧 서버 관리자 권한" : shellAccount()}으로 실행됩니다. 셸을 허용한 연결된 에이전트도 대상으로 고를 수 있습니다.</p>
+      <p>
+        {t("명령은 {account}으로 실행됩니다. 셸을 허용한 연결된 에이전트도 대상으로 고를 수 있습니다.", {
+          account: isWindows() ? t("서비스 계정(LocalSystem), 곧 서버 관리자 권한") : shellAccount(),
+        })}
+      </p>
     {/if}
   </div>
 </div>
@@ -166,21 +173,21 @@
 <ErrorBox {error} />
 
 <div class="term-bar">
-  <label for="tmTarget">대상</label>
+  <label for="tmTarget">{t("대상")}</label>
   <select id="tmTarget" bind:value={target} disabled={phase === "connecting" || phase === "open"}>
-    {#each targets as t (t.id)}<option value={t.id}>{label(t)}</option>{/each}
+    {#each targets as x (x.id)}<option value={x.id}>{label(x)}</option>{/each}
   </select>
   {#if phase === "open"}
-    <span class="state">연결됨</span>
-    <button type="button" class="btn btn-quiet btn-sm" onclick={disconnect}>끊기</button>
+    <span class="state">{t("연결됨")}</span>
+    <button type="button" class="btn btn-quiet btn-sm" onclick={disconnect}>{t("끊기")}</button>
   {:else}
     <button type="button" class="btn btn-primary btn-sm" disabled={phase === "connecting" || !targets.length} onclick={connect}>
-      {phase === "closed" ? "다시 열기" : phase === "connecting" ? "여는 중…" : "열기"}
+      {phase === "closed" ? t("다시 열기") : phase === "connecting" ? t("여는 중…") : t("열기")}
     </button>
     {#if phase === "closed"}<span class="state off">{closedWhy}</span>{/if}
   {/if}
   <span class="spacer"></span>
-  <span class="hint">입력이 15분 없으면 닫힙니다. 열고 닫은 기록이 감사 로그에 남습니다.</span>
+  <span class="hint">{t("입력이 15분 없으면 닫힙니다. 열고 닫은 기록이 감사 로그에 남습니다.")}</span>
 </div>
 
 <div class="term-host">

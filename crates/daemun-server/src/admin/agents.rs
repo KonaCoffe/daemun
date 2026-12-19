@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use daemun_core::api::{AdminError, AdminResult, AgentInfo, AgentToken, AgentUpdateResult};
+use daemun_core::reason::Reason;
 use daemun_core::update::check;
 
 use super::AdminService;
@@ -36,7 +37,7 @@ impl AdminService {
 
     /// Registers `name` and returns a token good for one enrollment within 24 hours.
     pub async fn add_agent(&self, name: &str, address: Option<String>) -> AdminResult<AgentToken> {
-        agents::validate_name(name).map_err(|e| AdminError::Invalid(e.to_string()))?;
+        agents::validate_name(name).map_err(|e| AdminError::Invalid(e.to_string().into()))?;
         self.token(name, address, false)
     }
 
@@ -47,7 +48,9 @@ impl AdminService {
         address: Option<String>,
     ) -> AdminResult<AgentToken> {
         if self.state.agents.db().get(name).is_none() {
-            return Err(AdminError::NotFound(format!("agent '{name}'")));
+            return Err(AdminError::from(Reason::AgentNotFound {
+                name: name.to_string(),
+            }));
         }
         self.token(name, address, true)
     }
@@ -57,7 +60,7 @@ impl AdminService {
             .state
             .agents
             .issue_token(name, rekey)
-            .map_err(|e| AdminError::Conflict(e.to_string()))?;
+            .map_err(|e| AdminError::Conflict(e.to_string().into()))?;
         let status = self.status();
         let host = address.unwrap_or_else(|| default_address(&status.listen_addr));
         let token = Token {
@@ -82,10 +85,11 @@ impl AdminService {
 
     /// Forgets the agent and cuts its tunnel at once. Shares that use it stay, failing.
     pub async fn remove_agent(&self, name: &str) -> AdminResult<()> {
-        self.state
-            .agents
-            .remove(name)
-            .map_err(|_| AdminError::NotFound(format!("agent '{name}'")))?;
+        self.state.agents.remove(name).map_err(|_| {
+            AdminError::from(Reason::AgentNotFound {
+                name: name.to_string(),
+            })
+        })?;
         tracing::info!(target: "audit", user = "", peer = "admin", op = "agent-del", path = %name);
         Ok(())
     }
@@ -111,15 +115,14 @@ impl AdminService {
         allow_downgrade: bool,
         wait: Duration,
     ) -> AdminResult<Vec<AgentUpdateResult>> {
-        let invalid = |e: anyhow::Error| AdminError::Invalid(format!("{e:#}"));
-        let bytes = tokio::fs::read(exe)
-            .await
-            .map_err(|e| AdminError::Invalid(format!("cannot read {}: {e}", exe.display())))?;
+        let invalid = |e: anyhow::Error| AdminError::Invalid(format!("{e:#}").into());
+        let bytes = tokio::fs::read(exe).await.map_err(|e| {
+            AdminError::Invalid(format!("cannot read {}: {e}", exe.display()).into())
+        })?;
         if !bytes.starts_with(b"MZ") {
-            return Err(AdminError::Invalid(format!(
-                "{} is not a Windows program",
-                exe.display()
-            )));
+            return Err(AdminError::Invalid(
+                format!("{} is not a Windows program", exe.display()).into(),
+            ));
         }
         let actual = agents::sha256_hex(&bytes);
         if let Some(want) = &sha256 {
@@ -140,7 +143,9 @@ impl AdminService {
         } else {
             for n in &names {
                 if db.get(n).is_none() {
-                    return Err(AdminError::NotFound(format!("agent '{n}'")));
+                    return Err(AdminError::from(Reason::AgentNotFound {
+                        name: n.to_string(),
+                    }));
                 }
             }
             names
