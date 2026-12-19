@@ -60,6 +60,6 @@ Fixes made on `release` also go to `develop` with a pull request. `main` and `re
 ## PRs
 
 - One topic per PR. Briefly describe what changes for users.
-- All of the checks above must pass.
+- All of the checks above must pass. CI checks PRs into `develop` on Ubuntu only, so check changes that touch Windows or macOS yourself; all three systems are checked on PRs into `release`.
 - PRs from outside contributors run CI only after a maintainer approves.
 - By contributing, you agree that your code is released under the [MIT License](LICENSE).

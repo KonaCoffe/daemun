@@ -506,7 +506,7 @@ pub trait Firewall {
 - 릴리스 프로필: `lto = "thin"`, `codegen-units = 1`, `strip = true`. `panic`은 기본값(`unwind`)이라 세션 하나의 패닉이 전체를 죽이지 않는다.
 - 빌드 순서: `npm ci && npm run build` (web/) → `cargo build --release`. `web/dist`가 없으면 `daemun-web`의 `build.rs`가 안내 메시지와 함께 실패한다.
 - 배포 형태: zip(포터블: `daemun.exe`, `daemun-agent.exe`, LICENSE, THIRDPARTY.md)과 해시 파일, Windows MSI와 그것을 담은 setup.exe, Linux deb·rpm(§14.3).
-- CI: GitHub Actions `ci.yml` 하나(`windows-latest`). 외부 액션은 커밋 SHA로 고정하고 주석에 태그를 적는다. 태그 이름 같은 `github.*` 값은 `run:` 스크립트에 직접 넣지 않고 `env:`로 넘긴다. 문서만 바뀐 경우(`*.md`, `docs/`, `design/`, `LICENSE`)를 뺀 `develop`·`release`·`main` push와 모든 PR에 `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo deny check`, `svelte-check`, npm 라이선스 검사. `v*` 태그면 패키징한 뒤 GitHub 릴리스 **초안**을 만든다.
+- CI: GitHub Actions `ci.yml` 하나(`windows-latest`). 외부 액션은 커밋 SHA로 고정하고 주석에 태그를 적는다. 태그 이름 같은 `github.*` 값은 `run:` 스크립트에 직접 넣지 않고 `env:`로 넘긴다. 검사(`cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo deny check`, `svelte-check`, npm 라이선스 검사)는 PR에서만 돌고, 가능한 한 적게 돈다. `develop`으로 가는 PR은 Ubuntu에서만, `release`로 가는 PR은 Windows·Ubuntu·macOS와 Docker 이미지 빌드까지. `main`으로 가는 PR과 `main`에서 되돌리는 병합은 `release`에서 검사한 것이라 다시 돌지 않고, 브랜치 push에는 아무것도 돌지 않는다. 문서만 바꾼 PR(`*.md`, `docs/`, `design/`, `LICENSE`)도 돌지 않고, 같은 PR에 새로 푸시하면 앞의 실행은 취소된다. `v*` 태그는 검사 없이 패키징만 하고 GitHub 릴리스 **초안**을 만든다. 손으로 돌리면(`workflow_dispatch`) 전체 검사를 한다.
 - 통합 테스트: 테스트에서 서버를 임의 포트로 띄우고 russh 클라이언트 + russh-sftp 클라이언트로 업로드/다운로드/경로 탈출 시도(`..`, `\`, `:`, `CON`, 정션)를 검증.
 
 **라이선스 검사와 고지**
