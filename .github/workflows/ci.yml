@@ -6,7 +6,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [develop, release, main]
     tags: ["v*"]
     # Path filters do not apply to tag pushes, so a release always builds.
     paths-ignore: ["**.md", "docs/**", "design/**", "LICENSE"]

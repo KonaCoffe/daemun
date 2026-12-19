@@ -506,7 +506,7 @@ pub trait Firewall {
 - 릴리스 프로필: `lto = "thin"`, `codegen-units = 1`, `strip = true`. `panic`은 기본값(`unwind`)이라 세션 하나의 패닉이 전체를 죽이지 않는다.
 - 빌드 순서: `npm ci && npm run build` (web/) → `cargo build --release`. `web/dist`가 없으면 `daemun-web`의 `build.rs`가 안내 메시지와 함께 실패한다.
 - 배포 형태: zip(포터블: `daemun.exe`, `daemun-agent.exe`, LICENSE, THIRDPARTY.md)과 해시 파일, Windows MSI와 그것을 담은 setup.exe, Linux deb·rpm(§14.3).
-- CI: GitHub Actions `ci.yml` 하나(`windows-latest`). 외부 액션은 커밋 SHA로 고정하고 주석에 태그를 적는다. 태그 이름 같은 `github.*` 값은 `run:` 스크립트에 직접 넣지 않고 `env:`로 넘긴다. 문서만 바뀐 경우(`*.md`, `docs/`, `design/`, `LICENSE`)를 뺀 모든 push·PR에 `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo deny check`, `svelte-check`, npm 라이선스 검사. `v*` 태그면 패키징한 뒤 GitHub 릴리스 **초안**을 만든다.
+- CI: GitHub Actions `ci.yml` 하나(`windows-latest`). 외부 액션은 커밋 SHA로 고정하고 주석에 태그를 적는다. 태그 이름 같은 `github.*` 값은 `run:` 스크립트에 직접 넣지 않고 `env:`로 넘긴다. 문서만 바뀐 경우(`*.md`, `docs/`, `design/`, `LICENSE`)를 뺀 `develop`·`release`·`main` push와 모든 PR에 `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo deny check`, `svelte-check`, npm 라이선스 검사. `v*` 태그면 패키징한 뒤 GitHub 릴리스 **초안**을 만든다.
 - 통합 테스트: 테스트에서 서버를 임의 포트로 띄우고 russh 클라이언트 + russh-sftp 클라이언트로 업로드/다운로드/경로 탈출 시도(`..`, `\`, `:`, `CON`, 정션)를 검증.
 
 **라이선스 검사와 고지**
@@ -530,7 +530,8 @@ pub trait Firewall {
 - 릴리스 버전은 `X.Y.Z`(pre-release 없음). 1.0 전에는 기능이 들어가면 `Y`, 고치기만 하면 `Z`를 올린다. 설정 파일 형식이 바뀌는 릴리스는 `Y`를 올리고 릴리스 노트에 적는다.
 - 릴리스 바로 다음 커밋에서 다음 패치의 `-dev`로 올린다(`0.1.0` 릴리스 → `0.1.1-dev`). semver 순서로 `0.1.0 < 0.1.1-dev < 0.1.1 < 0.2.0`이므로, 개발 빌드는 지난 릴리스 위에 업데이트할 수 있고, 다음 릴리스는 개발 빌드 위에 업데이트할 수 있다. 다음 릴리스가 `Y`를 올리면 `-dev`를 떼면서 번호도 고친다.
 - 같은 `-dev` 번호의 두 개발 빌드끼리는 순서가 없다. 그 사이 업데이트는 `--allow-downgrade`로 한다.
-- 절차: ① `Cargo.toml` 버전을 `X.Y.Z`로 바꾸고 `cargo update -w`(Cargo.lock), 커밋 `Release vX.Y.Z` ② 태그 `vX.Y.Z` ③ CI가 검사·패키징하고 GitHub 릴리스 **초안**을 만든다(본문은 `packaging/notes/vX.Y.Z.md`, 없으면 GitHub이 커밋으로 만든다. 노트는 태그 전에 커밋한다) ④ 사람이 확인하고 공개 ⑤ 다음 커밋에서 `X.Y.(Z+1)-dev`.
+- 브랜치: `develop`은 개발(기본 브랜치), `release`는 릴리스 준비, `main`은 배포한 것. 기능은 `develop`에서 `feature/<이름>`을 만들어 `develop`으로 PR한다. 릴리스는 `develop` → `release` PR로 들여와 버전·노트·고칠 것을 `release`에서 마치고, `release` → `main` PR 병합 뒤 `main` 커밋에 태그를 붙인다. `release`에서 고친 것은 `release` → `develop` PR로 되돌린다. `main`과 `release`는 PR로만 바뀌고, 세 브랜치 모두 삭제와 강제 푸시를 막는다.
+- 절차(`release`에서): ① `Cargo.toml` 버전을 `X.Y.Z`로 바꾸고 `cargo update -w`(Cargo.lock), 커밋 `Release vX.Y.Z` ② `release` → `main` PR 병합, `main` 커밋에 태그 `vX.Y.Z` ③ CI가 검사·패키징하고 GitHub 릴리스 **초안**을 만든다(본문은 `packaging/notes/vX.Y.Z.md`, 없으면 GitHub이 커밋으로 만든다. 노트는 태그 전에 커밋한다) ④ 사람이 확인하고 공개 ⑤ `develop`의 다음 커밋에서 `X.Y.(Z+1)-dev`.
 - `package.sh --tag`는 태그가 `v<버전>`과 같고, 버전에 pre-release가 없고, 작업 트리가 깨끗한지 확인한다. `--tag` 없이 돌리면 시험 빌드다.
 
 ### 14.2 코드 서명
