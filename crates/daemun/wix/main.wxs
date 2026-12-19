@@ -1,8 +1,7 @@
 <?xml version='1.0' encoding='windows-1252'?>
 <!--
-  Daemun MSI (WiX Toolset v3, built with cargo-wix): docs/DESIGN.md §14.3.
-
-      cargo wix -p daemun --no-build
+  Daemun MSI (WiX Toolset v3, built with cargo-wix): docs/DESIGN.md section 14.3.
+  Built by packaging/scripts/installer.sh, which runs cargo wix without building.
 
   Registers the Daemun service the way `daemun service install` does
   (crates/daemun/src/service.rs); a test (crates/daemun/src/packaging_tests.rs) checks
