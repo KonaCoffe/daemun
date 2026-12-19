@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use daemun_core::agents::{
-    FORWARD_ADDRESS, Grant, SERVICE_IDENTITY, UPDATE_MOUNT, UPDATE_SHARE, USER_PREFIX,
+    FORWARD_ADDRESS, Grant, SERVICE_IDENTITY, UPDATE_MOUNT, UPDATE_SHARE, USER_PREFIX, carry,
 };
 use daemun_core::perm::Perm;
 use daemun_core::shares::{Share, ShareDb, ShareKind};
@@ -232,6 +232,25 @@ impl Agent {
         });
     }
 
+    /// Serves one tunnel channel that carries SFTP itself (`carry::SFTP`).
+    fn serve_sftp(
+        self: &Arc<Self>,
+        channel: russh::Channel<client::Msg>,
+        identity: String,
+        grant: Grant,
+    ) {
+        self.admit(&identity, grant);
+        let peer = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            if let Err(e) =
+                daemun_server::serve_sftp(state, &identity, peer, channel.into_stream()).await
+            {
+                tracing::warn!(identity = %identity, error = %e, "SFTP channel ended with an error");
+            }
+        });
+    }
+
     /// Connects, reports and offers the tunnel, again and again until `shutdown`
     /// (§18.6: backoff from 1 s to 60 s with jitter).
     pub async fn run(self: Arc<Self>, shutdown: impl std::future::Future<Output = ()>) {
@@ -344,7 +363,7 @@ impl client::Handler for Tunnel {
         &mut self,
         channel: russh::Channel<client::Msg>,
         connected_address: &str,
-        _connected_port: u32,
+        connected_port: u32,
         originator_address: &str,
         originator_port: u32,
         reply: client::ChannelOpenHandle,
@@ -372,9 +391,26 @@ impl client::Handler for Tunnel {
             );
             return Ok(());
         }
-        reply.accept().await;
-        self.agent
-            .serve_channel(channel, identity.to_string(), grant);
+        match connected_port {
+            carry::SSH => {
+                reply.accept().await;
+                self.agent
+                    .serve_channel(channel, identity.to_string(), grant);
+            }
+            // SFTP without inner SSH: Daemun's own share connections only. Anyone else
+            // (a `-J` client, the web terminal) keeps end-to-end SSH.
+            carry::SFTP if identity == SERVICE_IDENTITY => {
+                reply.accept().await;
+                self.agent.serve_sftp(channel, identity.to_string(), grant);
+            }
+            _ => {
+                tracing::warn!(
+                    identity,
+                    connected_port,
+                    "refused a tunnel channel of an unknown kind"
+                );
+            }
+        }
         Ok(())
     }
 }

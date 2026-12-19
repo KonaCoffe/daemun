@@ -7,6 +7,7 @@ pub mod limits;
 pub mod listener;
 pub mod livelog;
 pub mod remote;
+pub mod retention;
 pub mod sessions;
 mod sftp;
 mod shell;
@@ -32,6 +33,26 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast};
 
 pub use ssh::SshHandler;
+
+/// Serves the SFTP subsystem for `user` straight on `stream`, with no SSH around it: for
+/// an agent's tunnel channel from Daemun, whose outer connection already encrypts it and
+/// authenticates both ends (docs/DESIGN.md §18.1). The account's folders and permissions
+/// apply as on an SSH session.
+pub async fn serve_sftp<S>(
+    state: Arc<State>,
+    user: &str,
+    peer: SocketAddr,
+    stream: S,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let fs = fs::UserFs::new(state, user.to_string())
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot open the folders of '{user}': {e}"))?;
+    russh_sftp::server::run(stream, sftp::SftpHandler::new(fs, peer, None)).await;
+    Ok(())
+}
 
 use crate::fs::quota::QuotaRegistry;
 use crate::sessions::SessionRegistry;
@@ -276,6 +297,30 @@ async fn run_connection(
     match result {
         Ok(()) => tracing::debug!(%peer, "connection closed"),
         Err(e) => tracing::debug!(%peer, error = %e, "connection ended with error"),
+    }
+}
+
+/// Waits for Ctrl+C, and on Unix also for SIGTERM (what `docker stop`, systemd and launchd
+/// send), so a foreground run shuts down cleanly under a service manager.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

@@ -131,6 +131,7 @@ async fn names(sftp: &SftpSession, dir: &str) -> Vec<String> {
     v
 }
 
+#[cfg(windows)]
 fn junction(link: &Path, target: &Path) {
     let ok = std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
@@ -236,6 +237,56 @@ async fn mount_changes_reach_connected_sessions() {
     // The mount the open file was in is gone, so the handle is too.
     file.write_all(b"two").await.unwrap_or(());
     assert!(file.flush().await.is_err() || file.shutdown().await.is_err());
+}
+
+/// The Unix side of `links_lead_to_the_users_folders_only`: symbolic links in place of
+/// junctions (Unix has no shortcuts).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn symlinks_lead_to_the_users_folders_only() {
+    use std::os::unix::fs::symlink;
+    let env = start().await;
+    let sftp = sftp(env.port).await;
+    symlink(env.pub_dir.path(), env.home.path().join("to-pub")).unwrap();
+    symlink(env.outside.path(), env.home.path().join("to-out")).unwrap();
+    symlink(
+        env.outside.path().join("secret.txt"),
+        env.home.path().join("out.txt"),
+    )
+    .unwrap();
+    // Relative, climbing out of the home.
+    symlink("../../../../../../../../../etc", env.home.path().join("up")).unwrap();
+
+    // A link into the share works, with the share's (read-only) permissions.
+    assert_eq!(sftp.read("/to-pub/notice.txt").await.unwrap(), b"shared");
+    assert!(sftp.write("/to-pub/new.txt", b"x").await.is_err());
+    assert!(!env.pub_dir.path().join("new.txt").exists());
+    assert_eq!(sftp.canonicalize("/to-pub").await.unwrap(), "/공용");
+
+    // Links out of the user's folders do not.
+    assert!(sftp.read("/to-out/secret.txt").await.is_err());
+    assert!(sftp.read("/out.txt").await.is_err());
+    assert!(sftp.read_dir("/up").await.is_err());
+    assert!(sftp.read("/up/passwd").await.is_err());
+    assert!(sftp.write("/to-out/new.txt", b"x").await.is_err());
+    assert!(!env.outside.path().join("new.txt").exists());
+
+    // A link whose target is gone leads nowhere, not to wherever it pointed.
+    let gone = env.outside.path().join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    symlink(&gone, env.home.path().join("dangling")).unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    assert!(sftp.write("/dangling/x.txt", b"x").await.is_err());
+    assert!(sftp.create_dir("/dangling/d").await.is_err());
+    assert!(sftp.write("/dangling", b"x").await.is_err());
+    assert!(!gone.exists());
+
+    // Deleting a link leaves the target alone.
+    sftp.remove_file("/to-out").await.unwrap();
+    sftp.remove_file("/out.txt").await.unwrap();
+    assert!(env.outside.path().join("secret.txt").exists());
+    sftp.remove_file("/to-pub").await.unwrap();
+    assert!(env.pub_dir.path().join("notice.txt").exists());
 }
 
 #[cfg(windows)]

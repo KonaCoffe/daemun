@@ -1,0 +1,29 @@
+#!/bin/sh
+# daemun postinst (docs/DESIGN.md §14.3): the service accounts and data folders. The units
+# run Daemun as daemun and the agent as daemun-agent, with their data in /var/lib, and the
+# folders are 0700: only that account (and root) can open them.
+# cargo-deb puts the systemd snippet (enable and start daemun, restart on upgrade) at the
+# marker below. Do not write the marker anywhere else in this file.
+set -e
+
+if [ "$1" = "configure" ]; then
+    for account in daemun daemun-agent; do
+        if ! getent passwd "$account" >/dev/null; then
+            # A real shell: SSH shell sessions run as this account, with its $SHELL.
+            useradd --system --user-group --home-dir /var/lib/$account --no-create-home \
+                --shell /bin/sh --comment "Daemun service" "$account"
+        fi
+        if [ ! -d "/var/lib/$account" ]; then
+            install -d -o "$account" -g "$account" -m 0700 "/var/lib/$account"
+        fi
+    done
+fi
+
+#DEBHELPER#
+
+if [ "$1" = "configure" ] && [ -z "$2" ]; then
+    echo "daemun: SFTP on port 2222, web console on http://127.0.0.1:8022 (this machine only)"
+    echo "daemun: add the first console administrator with: sudo -u daemun daemun admin add <name>"
+    echo "daemun: data and config.toml: /var/lib/daemun, logs: journalctl -u daemun"
+fi
+exit 0

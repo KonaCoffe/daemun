@@ -11,8 +11,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Json, Router, middleware};
 use daemun_core::api::{
-    AdminError, AuditQuery, FirewallState, NewShare, NewUser, SharePatch, Status, UserPatch,
+    AdminError, AuditQuery, FirewallState, LogKind, LogStorage, NewShare, NewUser, PruneResult,
+    SharePatch, Status, UserPatch,
 };
+use daemun_core::config::RetentionConfig;
+use daemun_core::reason::{Privilege, Reason};
 use daemun_core::shares::ShareKind;
 use daemun_core::users::Mount;
 use futures_util::{Stream, StreamExt};
@@ -89,7 +92,11 @@ where
         Json::<T>::from_request(req, state)
             .await
             .map(|Json(v)| JsonBody(v))
-            .map_err(|e| AdminError::Invalid(e.body_text()).into())
+            .map_err(|e| {
+                ApiError::from(AdminError::from(Reason::BadRequest {
+                    detail: e.body_text(),
+                }))
+            })
     }
 }
 
@@ -122,6 +129,9 @@ pub fn routes(state: AppState) -> Router {
         .route("/events", get(events))
         .route("/logs/stream", get(log_stream))
         .route("/logs/level", get(log_level).put(set_log_level))
+        .route("/logs/storage", get(log_storage))
+        .route("/logs/retention", get(get_retention).put(set_retention))
+        .route("/logs/prune", post(prune_logs))
         .route("/terminal", get(crate::terminal::open))
         .route("/terminal/targets", get(crate::terminal::targets))
         .route_layer(middleware::from_fn_with_state(
@@ -141,7 +151,7 @@ pub fn routes(state: AppState) -> Router {
 }
 
 async fn not_found() -> ApiError {
-    AdminError::NotFound("no such API endpoint".into()).into()
+    AdminError::from(Reason::ApiNotFound).into()
 }
 
 async fn status(State(s): State<AppState>) -> Json<Status> {
@@ -166,7 +176,7 @@ async fn change_port(
     JsonBody(req): JsonBody<PortChange>,
 ) -> ApiResult<Json<Status>> {
     if req.port == 0 {
-        return Err(AdminError::Invalid("port must be 1-65535".into()).into());
+        return Err(AdminError::from(Reason::PortOutOfRange).into());
     }
     tracing::info!(admin = %by, port = req.port, "web console: port change");
     s.admin.change_port(req.port, req.firewall).await?;
@@ -197,15 +207,12 @@ async fn list_users(State(s): State<AppState>) -> impl IntoResponse {
 /// Rights that reach as far as the service account (LocalSystem): a folder of the server's
 /// choosing as a home or share, a shell, `ssh -J` to agents. Only an administrator with the
 /// terminal right, itself a server administrator's right, may hand them out (§24).
-fn server_admin(s: &AppState, admin: &str, what: &str) -> ApiResult<()> {
+fn server_admin(s: &AppState, admin: &str, what: Privilege) -> ApiResult<()> {
     let admins = s.admins.load().map_err(AdminError::from)?;
     if admins.get(admin).is_some_and(|a| a.terminal) {
         Ok(())
     } else {
-        Err(AdminError::Forbidden(format!(
-            "{what} needs the terminal right: it reaches as far as the service account"
-        ))
-        .into())
+        Err(AdminError::from(Reason::NeedsTerminalRight { what }).into())
     }
 }
 
@@ -214,7 +221,7 @@ async fn add_user(
     Extension(AdminName(admin)): Extension<AdminName>,
     JsonBody(user): JsonBody<NewUser>,
 ) -> ApiResult<StatusCode> {
-    server_admin(&s, &admin, "choosing an account's home folder")?;
+    server_admin(&s, &admin, Privilege::HomeFolder)?;
     s.admin.add_user(user).await?;
     Ok(StatusCode::CREATED)
 }
@@ -226,13 +233,13 @@ async fn update_user(
     JsonBody(patch): JsonBody<UserPatch>,
 ) -> ApiResult<StatusCode> {
     if patch.home.is_some() {
-        server_admin(&s, &admin, "choosing an account's home folder")?;
+        server_admin(&s, &admin, Privilege::HomeFolder)?;
     }
     if patch.shell == Some(true) {
-        server_admin(&s, &admin, "giving an account a shell")?;
+        server_admin(&s, &admin, Privilege::Shell)?;
     }
     if patch.agents.as_ref().is_some_and(|a| !a.is_empty()) {
-        server_admin(&s, &admin, "letting an account reach agents")?;
+        server_admin(&s, &admin, Privilege::Agents)?;
     }
     // Setting the password of, or turning on, an account that already has such rights
     // would hand them to whoever sets it.
@@ -242,11 +249,7 @@ async fn update_user(
         .into_iter()
         .any(|u| u.name.eq_ignore_ascii_case(&name) && (u.shell || !u.agents.is_empty()));
     if wide && (patch.password.is_some() || patch.enabled == Some(true)) {
-        server_admin(
-            &s,
-            &admin,
-            "setting the password of, or turning on, an account with a shell or agents",
-        )?;
+        server_admin(&s, &admin, Privilege::WideAccount)?;
     }
     s.admin.update_user(&name, patch).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -280,7 +283,11 @@ async fn import_mounts(
     query: Result<Query<ImportParams>, axum::extract::rejection::QueryRejection>,
     body: axum::body::Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    let Query(p) = query.map_err(|e| AdminError::Invalid(e.body_text()))?;
+    let Query(p) = query.map_err(|e| {
+        AdminError::from(Reason::BadRequest {
+            detail: e.body_text(),
+        })
+    })?;
     let (csv, encoding) = daemun_core::mountcsv::decode(&body);
     let report = s
         .admin
@@ -327,7 +334,7 @@ async fn add_share(
     JsonBody(share): JsonBody<NewShare>,
 ) -> ApiResult<StatusCode> {
     if matches!(share.kind, ShareKind::Local { .. }) {
-        server_admin(&s, &admin, "sharing a folder of this server")?;
+        server_admin(&s, &admin, Privilege::ShareFolder)?;
     }
     s.admin.add_share(share).await?;
     Ok(StatusCode::CREATED)
@@ -340,7 +347,7 @@ async fn update_share(
     JsonBody(patch): JsonBody<SharePatch>,
 ) -> ApiResult<StatusCode> {
     if matches!(patch.kind, Some(ShareKind::Local { .. })) {
-        server_admin(&s, &admin, "sharing a folder of this server")?;
+        server_admin(&s, &admin, Privilege::ShareFolder)?;
     }
     s.admin.update_share(&name, patch).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -357,7 +364,11 @@ async fn remove_share(
     Path(name): Path<String>,
     query: Result<Query<Force>, axum::extract::rejection::QueryRejection>,
 ) -> ApiResult<StatusCode> {
-    let Query(f) = query.map_err(|e| AdminError::Invalid(e.body_text()))?;
+    let Query(f) = query.map_err(|e| {
+        AdminError::from(Reason::BadRequest {
+            detail: e.body_text(),
+        })
+    })?;
     s.admin.remove_share(&name, f.force).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -443,7 +454,7 @@ async fn list_sessions(State(s): State<AppState>) -> impl IntoResponse {
 async fn kick_session(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let id: u64 = id
         .parse()
-        .map_err(|_| AdminError::Invalid(format!("'{id}' is not a session id")))?;
+        .map_err(|_| AdminError::from(Reason::InvalidSessionId { id: id.clone() }))?;
     s.admin.kick_session(id)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -463,7 +474,11 @@ async fn query_audit(
     State(s): State<AppState>,
     query: Result<Query<AuditParams>, axum::extract::rejection::QueryRejection>,
 ) -> ApiResult<impl IntoResponse> {
-    let Query(p) = query.map_err(|e| AdminError::Invalid(e.body_text()))?;
+    let Query(p) = query.map_err(|e| {
+        AdminError::from(Reason::BadRequest {
+            detail: e.body_text(),
+        })
+    })?;
     let blank = |v: Option<String>| v.filter(|s| !s.is_empty());
     let q = AuditQuery {
         from_unix: p.from,
@@ -472,7 +487,7 @@ async fn query_audit(
         action: blank(p.action),
         limit: p.limit,
     };
-    Ok(Json(s.admin.query_audit(&q)?))
+    Ok(Json(s.admin.query_audit(&q).await?))
 }
 
 /// When a stream ends: at shutdown, when the session expires, or once the session is no
@@ -525,7 +540,11 @@ async fn log_stream(
     Extension(auth::SessionToken(token)): Extension<auth::SessionToken>,
     query: Result<Query<daemun_core::api::LogFilter>, axum::extract::rejection::QueryRejection>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>> {
-    let Query(filter) = query.map_err(|e| AdminError::Invalid(e.body_text()))?;
+    let Query(filter) = query.map_err(|e| {
+        AdminError::from(Reason::BadRequest {
+            detail: e.body_text(),
+        })
+    })?;
     let hub = daemun_server::livelog::hub();
     // Subscribed first, so no line falls between the backlog and the live part.
     let rx = hub.subscribe();
@@ -558,6 +577,42 @@ async fn log_stream(
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
+async fn log_storage(State(s): State<AppState>) -> ApiResult<Json<LogStorage>> {
+    Ok(Json(s.admin.log_storage()?))
+}
+
+#[derive(Deserialize)]
+struct Prune {
+    kind: LogKind,
+    keep_days: u32,
+}
+
+/// Removing audit records hides what was done, so it takes a server administrator.
+async fn prune_logs(
+    State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+    JsonBody(b): JsonBody<Prune>,
+) -> ApiResult<Json<PruneResult>> {
+    if b.kind == LogKind::Audit {
+        server_admin(&s, &admin, Privilege::AuditPrune)?;
+    }
+    Ok(Json(s.admin.prune_logs(b.kind, b.keep_days, &admin)?))
+}
+
+async fn get_retention(State(s): State<AppState>) -> Json<RetentionConfig> {
+    Json(s.admin.retention())
+}
+
+/// Shorter keeping removes audit records, so this takes a server administrator too.
+async fn set_retention(
+    State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+    JsonBody(r): JsonBody<RetentionConfig>,
+) -> ApiResult<Json<RetentionConfig>> {
+    server_admin(&s, &admin, Privilege::Retention)?;
+    Ok(Json(s.admin.set_retention(r, &admin).await?))
+}
+
 async fn log_level() -> impl IntoResponse {
     Json(daemun_server::livelog::hub().level())
 }
@@ -577,6 +632,6 @@ async fn set_log_level(JsonBody(b): JsonBody<SetLevel>) -> ApiResult<impl IntoRe
             b.spec.as_deref(),
             b.minutes.map(|m| std::time::Duration::from_secs(m * 60)),
         )
-        .map_err(AdminError::Invalid)?;
+        .map_err(|m| AdminError::Invalid(m.into()))?;
     Ok(Json(info))
 }

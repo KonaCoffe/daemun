@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fsutil::write_atomic;
 use crate::perm::Perm;
+use crate::reason::Reason;
 use crate::size::ByteSize;
 use crate::vfs;
 
@@ -54,19 +55,23 @@ pub struct Mount {
 
 /// Checks a mount's path and sub-path, returning them in normal form.
 pub fn normalize_mount(mount: &Mount) -> anyhow::Result<Mount> {
-    let parts = vfs::split(mount.path.as_bytes())
-        .map_err(|_| anyhow::anyhow!("invalid mount path '{}'", mount.path))?;
+    let parts = vfs::split(mount.path.as_bytes()).map_err(|_| Reason::InvalidMountPath {
+        path: mount.path.clone(),
+    })?;
     if parts.is_empty() {
-        bail!("a mount cannot replace '/': that is the home folder");
+        return Err(Reason::MountAtRoot.into());
     }
     if parts.iter().any(|p| !vfs::valid_local_name(p)) {
-        bail!("invalid mount path '{}'", mount.path);
+        return Err(Reason::InvalidMountPath {
+            path: mount.path.clone(),
+        }
+        .into());
     }
     let sub = match &mount.sub {
         None => None,
         Some(sub) => {
             let parts = vfs::split(sub.as_bytes())
-                .map_err(|_| anyhow::anyhow!("invalid sub-path '{sub}'"))?;
+                .map_err(|_| Reason::InvalidSubPath { sub: sub.clone() })?;
             (!parts.is_empty()).then(|| vfs::join(&parts))
         }
     };
@@ -84,7 +89,7 @@ pub fn normalize_mounts(mounts: &[Mount]) -> anyhow::Result<Vec<Mount>> {
     for m in mounts {
         let m = normalize_mount(m)?;
         if out.iter().any(|o| o.path.eq_ignore_ascii_case(&m.path)) {
-            bail!("two mounts at '{}'", m.path);
+            return Err(Reason::DuplicateMount { path: m.path }.into());
         }
         out.push(m);
     }
@@ -131,7 +136,10 @@ pub const MIN_PASSWORD_LEN: usize = 8;
 
 pub fn validate_password(password: &str) -> anyhow::Result<()> {
     if password.chars().count() < MIN_PASSWORD_LEN {
-        bail!("password must be at least {MIN_PASSWORD_LEN} characters");
+        return Err(Reason::PasswordTooShort {
+            min: MIN_PASSWORD_LEN,
+        }
+        .into());
     }
     Ok(())
 }
@@ -139,7 +147,10 @@ pub fn validate_password(password: &str) -> anyhow::Result<()> {
 /// Checks the home folder exists and returns its absolute form without the `\\?\` prefix.
 pub fn normalize_home(home: &Path) -> anyhow::Result<PathBuf> {
     if !home.is_dir() {
-        bail!("home directory {} does not exist", home.display());
+        return Err(Reason::FolderMissing {
+            path: home.display().to_string(),
+        }
+        .into());
     }
     let abs = std::fs::canonicalize(home)?;
     Ok(PathBuf::from(
@@ -154,7 +165,7 @@ pub fn validate_name(name: &str) -> anyhow::Result<()> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
     if !ok {
-        bail!("user name must be 1-32 chars of a-z, 0-9, '_', '-', '.'");
+        return Err(Reason::InvalidUserName.into());
     }
     Ok(())
 }
@@ -207,7 +218,7 @@ impl UserDb {
     ) -> anyhow::Result<()> {
         validate_name(name)?;
         if self.get(name).is_some() {
-            bail!("user '{name}' already exists");
+            return Err(Reason::UserExists { name: name.into() }.into());
         }
         self.users.push(User {
             name: name.to_string(),
@@ -287,7 +298,7 @@ impl UserDb {
         let before = self.users.len();
         self.users.retain(|u| !u.name.eq_ignore_ascii_case(name));
         if self.users.len() == before {
-            bail!("no such user '{name}'");
+            return Err(Reason::UserNotFound { name: name.into() }.into());
         }
         Ok(())
     }

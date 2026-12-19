@@ -2,14 +2,25 @@
 
 use anyhow::bail;
 use daemun_core::api::FirewallState;
-use daemun_core::ipc::{PIPE_NAME, Request, Response};
+use daemun_core::ipc::{Request, Response};
+
+/// The running server's control address, from the data folder this CLI was given.
+static ADDRESS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Called once by `main` with the data folder, before any request.
+pub fn set_data_dir(dir: &std::path::Path) {
+    let _ = ADDRESS.set(daemun_core::ipc::control_address(dir));
+}
 
 /// Sends one request to the running server. `Ok(None)` means no server is running.
 pub fn call(req: Request) -> anyhow::Result<Option<Response>> {
+    let address = ADDRESS.get().cloned().unwrap_or_else(|| {
+        daemun_core::ipc::control_address(daemun_core::config::DataDir::system_default().path())
+    });
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(daemun_server::control::call(PIPE_NAME, &req))
+        .block_on(daemun_server::control::call(&address, &req))
 }
 
 /// Like `call`, but a server-side error becomes this command's error.

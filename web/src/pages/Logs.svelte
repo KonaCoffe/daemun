@@ -4,6 +4,8 @@
   import { api, type LogLevelInfo, type LogLine, type ShareInfo, type UserInfo } from "../api";
   import { say } from "../lib/toast.svelte";
   import ErrorBox from "../lib/ErrorBox.svelte";
+  import LogKeeping from "../lib/LogKeeping.svelte";
+  import { t, tx, parts } from "../i18n/index.svelte";
 
   const KEEP = 5000;
 
@@ -135,7 +137,7 @@
   async function setLevel(spec: string | null) {
     try {
       levelInfo = await api.setLogLevel(spec, spec ? minutes : null);
-      say(spec ? `${minutes}분 동안 자세한 로그를 남깁니다` : "로그 수준을 원래대로 돌렸습니다");
+      say(spec ? t("{n}분 동안 자세한 로그를 남깁니다", { n: minutes }) : t("로그 수준을 원래대로 돌렸습니다"));
       if (spec) level = spec.includes("trace") ? "trace" : level === "trace" ? "trace" : "debug";
     } catch (e) {
       error = e;
@@ -145,8 +147,10 @@
 
 <div class="page-head">
   <div>
-    <h1>로그</h1>
-    <p>원격 공유 폴더가 끊긴 이유, 거부된 로그인, 원격 서버의 응답이 실시간으로 나옵니다.</p>
+    <h1>{t("서버 로그")}</h1>
+    <p>
+      {#each parts("서버가 지금 하는 일을 실시간으로 봅니다. 원격 공유 폴더가 끊긴 이유, 거부된 로그인, 원격 서버의 응답 같은 문제 확인용입니다. 누가 무엇을 했는지는 {link}에서 찾으세요.") as p, i (i)}{#if p.slot === "link"}<a href="/audit">{t("감사 기록")}</a>{:else}{p.text}{/if}{/each}
+    </p>
   </div>
 </div>
 
@@ -154,25 +158,25 @@
   {#if levelInfo}
     {#if raised}
       <p>
-        <span class="state warn">자세한 로그 중</span>
+        <span class="state warn">{t("자세한 로그 중")}</span>
         <code>{levelInfo.spec}</code>
-        {#if levelInfo.until_unix}· {Math.max(0, Math.ceil((levelInfo.until_unix - now) / 60))}분 뒤 원래대로{/if}
-        <button type="button" class="btn btn-quiet btn-sm" onclick={() => setLevel(null)}>지금 원래대로</button>
+        {#if levelInfo.until_unix}· {t("{n}분 뒤 원래대로", { n: Math.max(0, Math.ceil((levelInfo.until_unix - now) / 60)) })}{/if}
+        <button type="button" class="btn btn-quiet btn-sm" onclick={() => setLevel(null)}>{t("지금 원래대로")}</button>
       </p>
     {:else}
       <div class="row-inline">
-        <label for="lvPreset">자세히 남기기</label>
+        <label for="lvPreset">{t("자세히 남기기")}</label>
         <select id="lvPreset" bind:value={preset} disabled={!levelInfo.changeable}>
-          {#each PRESETS as p (p.spec)}<option value={p.spec}>{p.label}</option>{/each}
+          {#each PRESETS as p (p.spec)}<option value={p.spec}>{t(p.label)}</option>{/each}
         </select>
-        <select aria-label="기간" bind:value={minutes} disabled={!levelInfo.changeable}>
-          <option value={10}>10분</option>
-          <option value={30}>30분</option>
-          <option value={60}>1시간</option>
-          <option value={240}>4시간</option>
+        <select aria-label={t("기간")} bind:value={minutes} disabled={!levelInfo.changeable}>
+          <option value={10}>{t("{n}분", { n: 10 })}</option>
+          <option value={30}>{t("{n}분", { n: 30 })}</option>
+          <option value={60}>{t("{n}시간", { n: 1 })}</option>
+          <option value={240}>{t("{n}시간", { n: 4 })}</option>
         </select>
-        <button type="button" class="btn btn-quiet btn-sm" disabled={!levelInfo.changeable} onclick={() => setLevel(preset)}>켜기</button>
-        <span class="hint">평소 수준: <code>{levelInfo.base}</code>. FTP 비밀번호는 자세한 로그에서도 가립니다.</span>
+        <button type="button" class="btn btn-quiet btn-sm" disabled={!levelInfo.changeable} onclick={() => setLevel(preset)}>{t("켜기")}</button>
+        <span class="hint">{#each parts("평소 수준: {base}. FTP 비밀번호는 자세한 로그에서도 가립니다.") as p, i (i)}{#if p.slot === "base"}<code>{levelInfo.base}</code>{:else}{p.text}{/if}{/each}</span>
       </div>
     {/if}
   {/if}
@@ -180,47 +184,47 @@
 
 <div class="filters">
   <div class="field">
-    <label for="lgLevel">수준</label>
+    <label for="lgLevel">{t("수준")}</label>
     <select id="lgLevel" bind:value={level}>
-      <option value="error">오류만</option>
-      <option value="warn">경고 이상</option>
-      <option value="info">정보 이상</option>
-      <option value="debug">자세히</option>
-      <option value="trace">전부</option>
+      <option value="error">{t("오류만")}</option>
+      <option value="warn">{t("경고 이상")}</option>
+      <option value="info">{t("정보 이상")}</option>
+      <option value="debug">{t("자세히")}</option>
+      <option value="trace">{t("전부")}</option>
     </select>
   </div>
   <div class="field">
-    <label for="lgShare">공유 폴더</label>
+    <label for="lgShare">{t("공유 폴더")}</label>
     <select id="lgShare" bind:value={share}>
-      <option value="">모두</option>
+      <option value="">{t("모두")}</option>
       {#each shares as s (s.name)}<option value={s.name}>{s.name}</option>{/each}
     </select>
   </div>
   <div class="field">
-    <label for="lgUser">계정</label>
+    <label for="lgUser">{tx("field", "계정")}</label>
     <select id="lgUser" bind:value={user}>
-      <option value="">모두</option>
+      <option value="">{t("모두")}</option>
       {#each users as u (u.name)}<option value={u.name}>{u.name}</option>{/each}
     </select>
   </div>
   <div class="field grow">
-    <label for="lgText">찾기</label>
-    <input id="lgText" type="search" placeholder="예: timed out, 530" bind:value={typed} />
+    <label for="lgText">{t("찾기")}</label>
+    <input id="lgText" type="search" placeholder={t("예: timed out, 530")} bind:value={typed} />
   </div>
 </div>
 
 <ErrorBox {error} />
 <div class="log-bar">
-  <span class="state" class:off={!live}>{live ? (paused ? "일시정지" : "실시간") : "연결 끊김"}</span>
-  <span class="muted">{lines.length}줄{#if skipped} · 너무 빨라 {skipped}줄을 건너뜀{/if}</span>
+  <span class="state" class:off={!live}>{live ? (paused ? t("일시정지됨") : t("실시간")) : t("연결 끊김")}</span>
+  <span class="muted">{t("{n}줄", { n: lines.length })}{#if skipped} · {t("너무 빨라 {n}줄을 건너뜀", { n: skipped })}{/if}</span>
   <span class="spacer"></span>
-  <button type="button" class="btn btn-quiet btn-sm" onclick={togglePause}>{paused ? "계속" : "일시정지"}</button>
-  <button type="button" class="btn btn-quiet btn-sm" onclick={() => (lines = [])}>화면 지우기</button>
-  <button type="button" class="btn btn-quiet btn-sm" disabled={!lines.length} onclick={download}>내려받기</button>
+  <button type="button" class="btn btn-quiet btn-sm" onclick={togglePause}>{paused ? t("계속") : t("일시정지")}</button>
+  <button type="button" class="btn btn-quiet btn-sm" onclick={() => (lines = [])}>{t("화면 지우기")}</button>
+  <button type="button" class="btn btn-quiet btn-sm" disabled={!lines.length} onclick={download}>{t("내려받기")}</button>
 </div>
 <div class="log-view" bind:this={box} onscroll={scrolled} role="log" aria-live="off">
   {#if lines.length === 0}
-    <p class="muted log-empty">{live ? "조건에 맞는 로그가 아직 없습니다." : "서버에 연결하는 중…"}</p>
+    <p class="muted log-empty">{live ? t("조건에 맞는 로그가 아직 없습니다.") : t("서버에 연결하는 중…")}</p>
   {/if}
   {#each lines as l (l.seq)}
     <div class="log-line lv-{l.level.toLowerCase()}">
@@ -231,3 +235,4 @@
     </div>
   {/each}
 </div>
+<LogKeeping kind="server" />

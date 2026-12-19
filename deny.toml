@@ -2,8 +2,17 @@
 # Run `cargo deny check` from the repository root.
 
 [graph]
-# Daemun ships for Windows only; crates that only other platforms pull in are not shipped.
-targets = ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "aarch64-pc-windows-msvc"]
+# Daemun ships for Windows, Linux (also as a container image) and macOS.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-pc-windows-gnu",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
 all-features = false
 
 [licenses]

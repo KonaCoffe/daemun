@@ -10,6 +10,20 @@ use crate::users::Mount;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\daemun-ctl";
 
+/// Where the running server answers the CLI: the named pipe on Windows, a Unix socket in the
+/// data folder (mode 0600 in a 0700 folder) on Linux and macOS.
+#[cfg(windows)]
+pub fn control_address(_data_dir: &std::path::Path) -> String {
+    PIPE_NAME.to_string()
+}
+
+/// Where the running server answers the CLI: the named pipe on Windows, a Unix socket in the
+/// data folder (mode 0600 in a 0700 folder) on Linux and macOS.
+#[cfg(not(windows))]
+pub fn control_address(data_dir: &std::path::Path) -> String {
+    data_dir.join("control.sock").to_string_lossy().into_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -82,6 +96,18 @@ pub enum Request {
         #[serde(default)]
         filter: crate::api::LogFilter,
         limit: usize,
+    },
+    /// Size of the audit log and server log files, and how long they are kept.
+    LogStorage,
+    /// Shows `[retention]`, or replaces it (`set`) while running.
+    Retention {
+        #[serde(default)]
+        set: Option<crate::config::RetentionConfig>,
+    },
+    /// Removes daily files of `kind` older than `keep_days` (at least 1: today stays).
+    LogPrune {
+        kind: crate::api::LogKind,
+        keep_days: u32,
     },
     /// Shows the log level, or sets it (`spec`, "default" to go back) for `minutes`.
     LogLevel {
@@ -156,6 +182,9 @@ pub enum Response {
         last: u64,
     },
     LogLevel(crate::api::LogLevelInfo),
+    LogStorage(crate::api::LogStorage),
+    Retention(crate::config::RetentionConfig),
+    LogPruned(crate::api::PruneResult),
     Agents(Vec<crate::api::AgentInfo>),
     AgentToken(crate::api::AgentToken),
     AgentUpdate(Vec<crate::api::AgentUpdateResult>),

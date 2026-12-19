@@ -10,6 +10,7 @@ pub mod ipc;
 pub mod lnk;
 pub mod mountcsv;
 pub mod perm;
+pub mod reason;
 pub mod remote;
 pub mod secret;
 pub mod shares;

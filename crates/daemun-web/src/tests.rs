@@ -162,7 +162,23 @@ async fn spa_fallback_serves_index_but_not_for_api_or_assets() {
     let r = send(&f.app, get("/api/v1/no-such-thing", None)).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert_eq!(r.json()["code"], "not_found");
+    assert_eq!(r.json()["reason"], "api_not_found");
     let r = send(&f.app, get("/api/other", None)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn language_packs_are_served_without_a_session() {
+    let f = fixture(true).await;
+    let r = send(&f.app, get("/i18n/langs.json", None)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let langs = r.json();
+    assert_eq!(langs[0]["lang"], "ko");
+    assert!(langs.as_array().unwrap().iter().any(|l| l["lang"] == "en"));
+    let r = send(&f.app, get("/i18n/en.json", None)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["계정"], "Accounts");
+    let r = send(&f.app, get("/i18n/xx.json", None)).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
@@ -275,6 +291,7 @@ async fn state_changes_need_the_csrf_header() {
     .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     assert_eq!(r.json()["code"], "forbidden");
+    assert_eq!(r.json()["reason"], "csrf_mismatch");
     let r = send(
         &f.app,
         json_req("PUT", "/api/v1/gate", gate, Some(&cookie), Some("0000")),
@@ -301,13 +318,20 @@ async fn bad_input_maps_to_invalid() {
         .unwrap();
     let r = send(&f.app, req).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    assert_eq!(r.json()["code"], "invalid");
+    // The web console translates the reason and its params; the message stays English.
+    let body = r.json();
+    assert_eq!(body["code"], "invalid");
+    assert_eq!(body["reason"], "invalid_session_id");
+    assert_eq!(body["params"]["id"], "abc");
+    assert_eq!(body["message"], "'abc' is not a session id");
     let r = send(
         &f.app,
         json_req("PUT", "/api/v1/port", "{", Some(&cookie), Some(&csrf)),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["reason"], "bad_request");
+    assert!(r.json()["params"]["detail"].is_string());
 }
 
 #[tokio::test]
@@ -387,6 +411,7 @@ async fn rights_as_wide_as_the_service_need_the_terminal_right() {
     for (method, path, body) in attempts {
         let r = send(&f.app, json_req(method, path, body, c, t)).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(r.json()["reason"], "needs_terminal_right", "{path}");
     }
     let mut db = AdminDb::load(&f.data.admins_file()).unwrap();
     db.set_terminal("root", true).unwrap();

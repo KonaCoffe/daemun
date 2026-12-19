@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use daemun_core::api::{AdminError, AdminResult, Event, FirewallState, PortStep};
 use daemun_core::firewall::{FirewallRule, NoPermission, SyncOutcome};
+use daemun_core::reason::Reason;
 use tokio::io::AsyncReadExt;
 
 use super::AdminService;
@@ -23,13 +24,13 @@ impl AdminService {
     /// The five-step change of §9.2. Sessions on the old port keep running.
     pub async fn change_port(&self, port: u16, firewall: bool) -> AdminResult<()> {
         if port == 0 {
-            return Err(AdminError::Invalid("port must be 1-65535".into()));
+            return Err(Reason::PortOutOfRange.into());
         }
         let _guard = self.port_change.lock().await;
         let old = self
             .listeners
             .local_addr()
-            .ok_or_else(|| AdminError::Conflict("the server is not listening".into()))?
+            .ok_or_else(|| AdminError::from(Reason::NotListening))?
             .port();
         if old == port {
             return Ok(());
@@ -77,7 +78,7 @@ impl AdminService {
         // 3. The new port answers with an SSH banner.
         let check = self_check(new_addr, self.listeners.gate_open()).await;
         self.step(port, PortStep::SelfCheck, check.clone());
-        check.map_err(AdminError::Internal)?;
+        check.map_err(|m| AdminError::Internal(m.into()))?;
 
         // 4. Save, then stop accepting on the old port. Saving first keeps a failure
         // recoverable: the old listener is still up.
@@ -86,7 +87,7 @@ impl AdminService {
         if let Err(e) = cfg.save(&self.dir) {
             let msg = format!("saving config.toml: {e:#}");
             self.step(port, PortStep::StopOld, Err(msg.clone()));
-            return Err(AdminError::Internal(msg));
+            return Err(AdminError::Internal(msg.into()));
         }
         *self.config.write().expect("config lock poisoned") = cfg;
         self.listeners.commit().await.map_err(AdminError::from)?;
@@ -102,7 +103,7 @@ impl AdminService {
             Ok(outcome) => tracing::info!(?outcome, port, "firewall rule synced"),
             Err(e) if e.is::<NoPermission>() => {
                 self.refresh_firewall_state().await;
-                return Err(AdminError::Forbidden(e.to_string()));
+                return Err(AdminError::Forbidden(e.to_string().into()));
             }
             Err(e) => return Err(e.into()),
         }
@@ -181,7 +182,7 @@ impl AdminService {
             Err(e) => {
                 let msg = format!("{e:#}");
                 self.step(port, step, Err(msg.clone()));
-                Err(AdminError::Internal(msg))
+                Err(AdminError::Internal(msg.into()))
             }
         }
     }
@@ -210,15 +211,11 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 
 fn bind_error(port: u16, e: &std::io::Error) -> AdminError {
     match e.kind() {
-        std::io::ErrorKind::AddrInUse => {
-            AdminError::Conflict(format!("port {port} is in use by another program"))
-        }
+        std::io::ErrorKind::AddrInUse => Reason::PortInUse { port }.into(),
         // WSAEACCES: reserved by Hyper-V/WinNAT (`netsh int ipv4 show excludedportrange
         // tcp`) or held exclusively by another program.
-        std::io::ErrorKind::PermissionDenied => AdminError::Conflict(format!(
-            "port {port} cannot be used: reserved by the system or held by another program"
-        )),
-        _ => AdminError::Internal(format!("binding port {port}: {e}")),
+        std::io::ErrorKind::PermissionDenied => Reason::PortReserved { port }.into(),
+        _ => AdminError::Internal(format!("binding port {port}: {e}").into()),
     }
 }
 

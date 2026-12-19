@@ -49,9 +49,51 @@ pub fn run(dir: &DataDir, cmd: Cmd) -> anyhow::Result<()> {
 pub fn run(dir: &DataDir, cmd: Cmd) -> anyhow::Result<()> {
     match cmd {
         Cmd::Update(args) => crate::update::run(dir, args),
-        _ => anyhow::bail!("the Daemun service runs on Windows only; use `daemun run`"),
+        // The .deb and .rpm put the unit here (docs/DESIGN.md §14.3); the package manager
+        // owns it, so it is not installed or removed by hand.
+        _ if PACKAGED_UNITS
+            .iter()
+            .any(|u| std::path::Path::new(u).exists()) =>
+        {
+            anyhow::bail!(
+                "Daemun was installed from a package, which runs it as the systemd service \
+             {LINUX_UNIT}: use `sudo systemctl start|stop|restart|status {LINUX_UNIT}`, and \
+             the package manager to install or remove it"
+            )
+        }
+        _ => anyhow::bail!(
+            "`daemun service` manages the Windows service. On Linux and macOS run `daemun run` \
+             under systemd or launchd (packaging/linux/daemun.service, \
+             packaging/macos/io.github.konnacoffe.daemun.plist), install the .deb or .rpm \
+             package, or use the Docker image"
+        ),
     }
 }
+
+/// The Windows service as `service install` registers it. The MSI (`crates/daemun/wix/main.wxs`)
+/// registers the same; a test compares them (docs/DESIGN.md §14.3).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const SERVICE_NAME: &str = "Daemun";
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const SERVICE_DISPLAY_NAME: &str = "Daemun SSH/SFTP Server";
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const SERVICE_DESCRIPTION: &str = "Self-hosted SSH/SFTP server with its own accounts.";
+/// Recovery: restart after these many seconds on the first, second and later failures; the
+/// count starts over after `SERVICE_FAILURE_RESET_SECS`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const SERVICE_RESTART_SECS: [u64; 3] = [5, 5, 60];
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const SERVICE_FAILURE_RESET_SECS: u64 = 24 * 3600;
+
+/// The systemd unit of the Linux packages, and where they install it (`/lib` is the same
+/// folder on merged-/usr systems, the other where it is not).
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) const LINUX_UNIT: &str = "daemun";
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) const PACKAGED_UNITS: [&str; 2] = [
+    "/usr/lib/systemd/system/daemun.service",
+    "/lib/systemd/system/daemun.service",
+];
 
 #[cfg(windows)]
 pub(crate) mod win {
@@ -80,9 +122,10 @@ pub(crate) mod win {
 
     use crate::run::{RunOptions, run_blocking};
 
-    const NAME: &str = "Daemun";
-    const DISPLAY_NAME: &str = "Daemun SSH/SFTP Server";
-    const DESCRIPTION: &str = "Self-hosted SSH/SFTP server with its own accounts.";
+    use super::{
+        SERVICE_DESCRIPTION as DESCRIPTION, SERVICE_DISPLAY_NAME as DISPLAY_NAME,
+        SERVICE_FAILURE_RESET_SECS, SERVICE_NAME as NAME, SERVICE_RESTART_SECS,
+    };
 
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
@@ -433,10 +476,12 @@ pub(crate) mod win {
             delay: Duration::from_secs(secs),
         };
         svc.update_failure_actions(ServiceFailureActions {
-            reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 3600)),
+            reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(
+                SERVICE_FAILURE_RESET_SECS,
+            )),
             reboot_msg: None,
             command: None,
-            actions: Some(vec![restart(5), restart(5), restart(60)]),
+            actions: Some(SERVICE_RESTART_SECS.map(restart).to_vec()),
         })?;
         svc.set_failure_actions_on_non_crash_failures(true)?;
         acl::restrict_data_dir(data)?;

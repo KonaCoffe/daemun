@@ -19,6 +19,14 @@ pub const USER_PREFIX: &str = "agent:";
 pub const SERVICE_IDENTITY: &str = "@daemun";
 /// The address an agent asks Daemun to forward (`tcpip-forward`).
 pub const FORWARD_ADDRESS: &str = "daemun-agent";
+/// A tunnel channel's connected port: what the channel carries (§18.1).
+pub mod carry {
+    /// A whole SSH session with the agent's server (the only kind older agents know).
+    pub const SSH: u32 = 0;
+    /// SFTP itself, no SSH inside: only Daemun's own channels for shares, which the
+    /// outer connection already encrypts and authenticates at both ends.
+    pub const SFTP: u32 = 1;
+}
 /// How long a token is good for unless said otherwise.
 pub const TOKEN_TTL_SECS: u64 = 24 * 3600;
 /// Where Daemun puts a new daemun-agent.exe on the agent, as the service identity only.
@@ -112,6 +120,9 @@ pub struct Hello {
     pub exports: Vec<Export>,
     #[serde(default)]
     pub shell: bool,
+    /// Serves SFTP directly on a channel (`carry::SFTP`); older agents do not.
+    #[serde(default)]
+    pub direct_sftp: bool,
 }
 
 /// What an agent sends once, logged in with the token (`exec enroll <json>`).
@@ -143,6 +154,9 @@ pub struct Agent {
     pub enroll: Option<Pending>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shell: bool,
+    /// As its last report said: Daemun may open SFTP channels without inner SSH.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_sftp: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "export")]
     pub exports: Vec<Export>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,6 +173,7 @@ impl Agent {
             host_key: None,
             enroll: None,
             shell: false,
+            direct_sftp: false,
             exports: Vec::new(),
             version: None,
             last_seen_unix: None,

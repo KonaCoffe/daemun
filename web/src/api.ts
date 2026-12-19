@@ -1,5 +1,8 @@
 // Mirrors crates/daemun-core/src/api.rs field for field; change both together.
 
+import { t } from "./i18n/index.svelte";
+import { reasonText } from "./lib/errors";
+
 export type RunMode = "foreground" | "service";
 
 export type FirewallState =
@@ -22,6 +25,47 @@ export interface Status {
   run_mode: RunMode;
   /** Outcome of the most recent self-update or rollback; null when none has run. */
   last_update?: LastUpdate | null;
+  /** What the server runs on; missing from servers that ran on Windows only. */
+  platform?: Platform;
+  /** Inside a Docker or Podman container. */
+  container?: boolean;
+  /** The server's data folder. */
+  data_dir?: string;
+}
+
+export type Platform = "windows" | "linux" | "macos" | "unix";
+
+/** `audit`: who did what. `server`: everything the server logged. */
+export type LogKind = "audit" | "server";
+
+export interface LogUsage {
+  files: number;
+  bytes: number;
+  /** Oldest day kept, YYYY-MM-DD (UTC). */
+  oldest: string | null;
+  /** Days the hourly cleanup keeps; 0 keeps everything. */
+  keep_days: number;
+  /** MB the hourly cleanup keeps in all, oldest days first; 0 for no limit. */
+  max_mb: number;
+}
+
+export interface LogStorage {
+  audit: LogUsage;
+  server: LogUsage;
+}
+
+/** `[retention]` in config.toml; 0 means no limit. */
+export interface Retention {
+  audit_days: number;
+  audit_max_mb: number;
+  log_days: number;
+  log_max_mb: number;
+  log_file_max_mb: number;
+}
+
+export interface PruneResult {
+  files: number;
+  bytes: number;
 }
 
 export type UpdatePhase = "prepared" | "stopped" | "swapped" | "started" | "verified" | "rolled-back" | "failed";
@@ -244,9 +288,55 @@ export interface LogLevelInfo {
 
 export type AdminErrorCode = "not_found" | "conflict" | "invalid" | "forbidden" | "not_implemented" | "internal";
 
+/** Why a request failed (crates/daemun-core/src/reason.rs); new codes may come from newer servers. */
+export type Reason =
+  | "api_not_found"
+  | "user_not_found"
+  | "share_not_found"
+  | "agent_not_found"
+  | "session_not_found"
+  | "terminal_target_not_found"
+  | "user_exists"
+  | "share_exists"
+  | "share_mounted"
+  | "import_stale"
+  | "not_listening"
+  | "port_in_use"
+  | "port_reserved"
+  | "agent_offline"
+  | "bad_request"
+  | "port_out_of_range"
+  | "invalid_session_id"
+  | "invalid_user_name"
+  | "invalid_share_name"
+  | "password_too_short"
+  | "folder_missing"
+  | "network_folder_missing"
+  | "invalid_mount_path"
+  | "mount_at_root"
+  | "invalid_sub_path"
+  | "duplicate_mount"
+  | "mount_share_missing"
+  | "share_kind_fixed"
+  | "share_self_relay"
+  | "share_not_remote"
+  | "keep_at_least_one_day"
+  | "log_file_over_total"
+  | "needs_terminal_right"
+  | "csrf_mismatch"
+  | "terminal_not_allowed"
+  | "terminal_cross_origin"
+  | "admin_name_is_account"
+  | "agent_no_shell";
+
+export type ErrorParams = Record<string, string | number>;
+
+/** `message` is English, for logs and the CLI; the console shows `reason` in its own language. */
 export interface AdminError {
   code: AdminErrorCode;
   message: string;
+  reason?: Reason;
+  params?: ErrorParams;
 }
 
 // ---- web-only (crates/daemun-web), not in api.rs ----
@@ -279,6 +369,8 @@ export class ApiError extends Error {
     readonly status: number,
     readonly code: AdminErrorCode | WebErrorCode | "network",
     message: string,
+    readonly reason?: string,
+    readonly params?: ErrorParams,
   ) {
     super(message);
   }
@@ -324,7 +416,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     const text = await res.text();
     return (text ? JSON.parse(text) : undefined) as T;
   }
-  let err: { code?: string; message?: string } = {};
+  let err: { code?: string; message?: string; reason?: string; params?: ErrorParams } = {};
   try {
     err = await res.json();
   } catch {
@@ -332,7 +424,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
   const code = (err.code ?? (res.status >= 500 ? "internal" : "invalid")) as ApiError["code"];
   if (res.status === 401 && path !== "/auth/login") onUnauthorized();
-  throw new ApiError(res.status, code, err.message ?? res.statusText);
+  throw new ApiError(res.status, code, err.message ?? res.statusText, err.reason, err.params);
 }
 
 export const api = {
@@ -366,6 +458,10 @@ export const api = {
     return "/api/v1/logs/stream" + (q.size ? "?" + q : "");
   },
   logLevel: () => request<LogLevelInfo>("GET", "/logs/level"),
+  logStorage: () => request<LogStorage>("GET", "/logs/storage"),
+  retention: () => request<Retention>("GET", "/logs/retention"),
+  setRetention: (r: Retention) => request<Retention>("PUT", "/logs/retention", r),
+  pruneLogs: (kind: LogKind, keep_days: number) => request<PruneResult>("POST", "/logs/prune", { kind, keep_days }),
   terminalTargets: () => request<TerminalTarget[]>("GET", "/terminal/targets"),
   /** The terminal's WebSocket address; the session cookie and Origin go with it. */
   terminalUrl: (target: string, cols: number, rows: number) => {
@@ -390,9 +486,11 @@ export const api = {
   },
 };
 
-/** Korean text for an error, keeping the server's message for detail. */
+/** What went wrong, in the console's language (DESIGN §26). */
 export function describeError(e: unknown): string {
-  if (!(e instanceof ApiError)) return "알 수 없는 오류가 났습니다: " + String(e);
+  if (!(e instanceof ApiError)) return t("알 수 없는 오류가 났습니다: {error}", { error: String(e) });
+  const known = e.reason ? reasonText(e.reason, e.params ?? {}) : null;
+  if (known) return known;
   const lead: Record<ApiError["code"], string> = {
     not_found: "찾을 수 없습니다.",
     conflict: "이미 있거나 다른 작업과 겹칩니다.",
@@ -404,5 +502,6 @@ export function describeError(e: unknown): string {
     too_many_attempts: "로그인 실패가 너무 많습니다. 10분 뒤에 다시 시도하세요.",
     network: "서버에 연결할 수 없습니다.",
   };
-  return `${lead[e.code] ?? "오류가 났습니다."} (${e.message})`;
+  // No reason this console knows: the kind in our language, the server's English as detail.
+  return `${t(lead[e.code] ?? "오류가 났습니다.")} (${e.message})`;
 }

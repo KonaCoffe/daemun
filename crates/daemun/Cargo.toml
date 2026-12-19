@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Lightweight self-hosted SSH/SFTP server for Windows Server"
+description = "Lightweight self-hosted SSH/SFTP server"
 
 [dependencies]
 daemun-core.workspace = true
@@ -18,7 +18,6 @@ rpassword.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tracing-appender.workspace = true
 tracing-log = "0.2"
 serde_json.workspace = true
 
@@ -32,3 +31,64 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 [dev-dependencies]
 log = "0.4"
 tempfile.workspace = true
+
+# Linux packages (docs/DESIGN.md §14.3). Build the web console and a release build first:
+#   cargo build --release --locked -p daemun -p daemun-agent
+#   cargo deb -p daemun --no-build              # target/debian/daemun_<version>-1_<arch>.deb
+#   cargo generate-rpm -p crates/daemun         # target/generate-rpm/daemun-<version>-1.<arch>.rpm
+# The units come from packaging/linux/package/, made from packaging/linux/*.service by
+# `DAEMUN_BLESS=1 cargo test -p daemun packaging`.
+[package.metadata.deb]
+name = "daemun"
+maintainer = "Daemun contributors"
+copyright = "Daemun contributors"
+section = "net"
+priority = "optional"
+depends = "$auto, passwd"
+extended-description = """\
+Self-hosted SSH/SFTP server with its own accounts, per-account home folders, shared \
+folders and a web console. Runs as the systemd service daemun under the daemun account; \
+data in /var/lib/daemun."""
+maintainer-scripts = "../../packaging/debian/"
+assets = [
+    ["target/release/daemun", "usr/bin/", "755"],
+    ["target/release/daemun-agent", "usr/bin/", "755"],
+    ["../../README.md", "usr/share/doc/daemun/README.md", "644"],
+    ["../../README.en.md", "usr/share/doc/daemun/README.en.md", "644"],
+]
+
+[[package.metadata.deb.systemd-units]]
+unit-scripts = "../../packaging/linux/package/"
+unit-name = "daemun"
+enable = true
+start = true
+restart-after-upgrade = true
+
+# Installed, not enabled: an agent first needs `daemun-agent enroll`.
+[[package.metadata.deb.systemd-units]]
+unit-scripts = "../../packaging/linux/package/"
+unit-name = "daemun-agent"
+enable = false
+start = false
+restart-after-upgrade = true
+
+[package.metadata.generate-rpm]
+name = "daemun"
+summary = "Self-hosted SSH/SFTP server with its own accounts"
+assets = [
+    { source = "target/release/daemun", dest = "/usr/bin/daemun", mode = "755" },
+    { source = "target/release/daemun-agent", dest = "/usr/bin/daemun-agent", mode = "755" },
+    { source = "../../packaging/linux/package/daemun.service", dest = "/usr/lib/systemd/system/daemun.service", mode = "644" },
+    { source = "../../packaging/linux/package/daemun-agent.service", dest = "/usr/lib/systemd/system/daemun-agent.service", mode = "644" },
+    { source = "../../README.md", dest = "/usr/share/doc/daemun/README.md", mode = "644", doc = true },
+    { source = "../../README.en.md", dest = "/usr/share/doc/daemun/README.en.md", mode = "644", doc = true },
+]
+post_install_script = "../../packaging/rpm/post-install.sh"
+pre_uninstall_script = "../../packaging/rpm/pre-uninstall.sh"
+post_uninstall_script = "../../packaging/rpm/post-uninstall.sh"
+
+[package.metadata.generate-rpm.requires]
+systemd = "*"
+"/usr/sbin/useradd" = "*"
+
+# Windows MSI: crates/daemun/wix/main.wxs (cargo wix -p daemun --no-build).

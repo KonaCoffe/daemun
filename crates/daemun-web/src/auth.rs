@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::api::{ApiError, JsonBody};
+use daemun_core::reason::Reason;
 
 pub const COOKIE: &str = "daemun_session";
 pub const CSRF_HEADER: &str = "x-daemun-csrf";
@@ -241,14 +242,14 @@ pub async fn login(
         .hasher
         .acquire()
         .await
-        .map_err(|e| AdminError::Internal(e.to_string()))?;
+        .map_err(|e| AdminError::Internal(e.to_string().into()))?;
     let found = tokio::task::spawn_blocking(move || {
         admins
             .verify(&body.name, &body.password)
             .map(|a| (a.name.clone(), a.terminal, a.hash.clone()))
     })
     .await
-    .map_err(|e| AdminError::Internal(e.to_string()))?;
+    .map_err(|e| AdminError::Internal(e.to_string().into()))?;
     // The hash is done: a failed login's delay below must not hold a slot others wait for.
     drop(permit);
 
@@ -304,9 +305,7 @@ pub async fn require_admin(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if !same(sent, &session.csrf) {
-            return Err(
-                AdminError::Forbidden("missing or wrong X-Daemun-CSRF header".into()).into(),
-            );
+            return Err(AdminError::from(Reason::CsrfMismatch).into());
         }
     }
     req.extensions_mut().insert(AdminName(session.admin));

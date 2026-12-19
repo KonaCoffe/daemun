@@ -1,8 +1,11 @@
 mod admin;
 mod agent;
 mod ctl;
+mod installer;
 mod log;
 mod logging;
+#[cfg(test)]
+mod packaging_tests;
 mod port;
 mod run;
 mod service;
@@ -22,10 +25,11 @@ use daemun_core::config::DataDir;
 #[command(
     name = "daemun",
     version,
-    about = "Lightweight self-hosted SSH/SFTP server for Windows"
+    about = "Lightweight self-hosted SSH/SFTP server"
 )]
 struct Cli {
-    /// Data directory (config, accounts, host keys). Default: %ProgramData%\Daemun
+    /// Data directory (config, accounts, host keys). Default: %ProgramData%\Daemun on
+    /// Windows, /var/lib/daemun on Linux, /Library/Application Support/Daemun on macOS
     #[arg(long, global = true, env = "DAEMUN_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
@@ -55,7 +59,7 @@ enum Command {
     /// Space limits
     #[command(subcommand)]
     Quota(share::QuotaCmd),
-    /// The running server's live log and log level
+    /// The running server's live log and log level; size and cleanup of the log files
     #[command(subcommand)]
     Log(log::Cmd),
     /// List or disconnect live sessions
@@ -80,6 +84,12 @@ enum Command {
     /// Agents on other servers: enroll, list, remove, update
     #[command(subcommand)]
     Agent(agent::Cmd),
+    /// Writes config.toml for the Windows installer (docs/DESIGN.md §14.3)
+    #[command(hide = true)]
+    InstallConfig {
+        /// `key=value`: port, web, cert, key, update
+        values: Vec<String>,
+    },
 }
 
 fn main() {
@@ -100,7 +110,8 @@ fn pause_if_own_window() {
         let mut ids = [0u32; 2];
         // SAFETY: the buffer holds two process ids; the call writes at most that many.
         let attached = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
-        if attached == 1 {
+        // An installer or a script that started us with pipes is not a person at a window.
+        if attached == 1 && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             eprintln!();
             eprint!("Press Enter to close this window.");
             let _ = std::io::stdin().read_line(&mut String::new());
@@ -114,6 +125,7 @@ fn real_main() -> anyhow::Result<()> {
         .data_dir
         .map(DataDir::new)
         .unwrap_or_else(DataDir::system_default);
+    ctl::set_data_dir(dir.path());
     // Before anything is written there: these may create the folder, keys, accounts or
     // settings, and `ProgramData` would let every local user read them. The service locks
     // it in `service install` and `service run`; the rest only talk to the pipe.
@@ -126,6 +138,7 @@ fn real_main() -> anyhow::Result<()> {
             | Command::Firewall(_)
             | Command::Admin(_)
             | Command::Hostkey
+            | Command::InstallConfig { .. }
     ) {
         daemun_core::acl::secure_data_dir(dir.path())?;
     }
@@ -144,9 +157,7 @@ fn real_main() -> anyhow::Result<()> {
                 run_mode: RunMode::Foreground,
             },
             || {},
-            async {
-                let _ = tokio::signal::ctrl_c().await;
-            },
+            daemun_server::shutdown_signal(),
         ),
         Command::Service(cmd) => service::run(&dir, cmd),
         Command::Status => ctl::status(),
@@ -154,12 +165,13 @@ fn real_main() -> anyhow::Result<()> {
         Command::Share(cmd) => share::run(&dir, cmd),
         Command::Quota(cmd) => share::run_quota(cmd),
         Command::Session(cmd) => session::run(cmd),
-        Command::Log(cmd) => log::run(cmd),
+        Command::Log(cmd) => log::run(&dir, cmd),
         Command::Port(cmd) => port::run_port(&dir, cmd),
         Command::Firewall(cmd) => port::run_firewall(&dir, cmd),
         Command::Gate { state } => port::run_gate(state == "open"),
         Command::Admin(cmd) => admin::run(&dir, cmd),
         Command::Agent(cmd) => agent::run(cmd),
+        Command::InstallConfig { values } => installer::run(&dir, &values),
         Command::Hostkey => {
             let key = daemun_server::load_or_create_host_key(&dir.host_key_file())?;
             println!("{}", daemun_server::fingerprint(&key));

@@ -25,6 +25,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::api::ApiError;
 use crate::auth::{AdminName, SessionToken};
+use daemun_core::reason::Reason;
 
 /// No keyboard input for this long closes the terminal.
 pub const IDLE: Duration = Duration::from_secs(15 * 60);
@@ -99,9 +100,7 @@ pub async fn targets(
 }
 
 fn no_right() -> AdminError {
-    AdminError::Forbidden(
-        "this admin may not open the terminal (daemun admin set <name> --terminal true)".into(),
-    )
+    Reason::TerminalNotAllowed.into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -117,17 +116,17 @@ pub async fn open(
 ) -> Result<Response, ApiError> {
     if !same_origin(&headers, &uri, s.secure) {
         tracing::warn!(target: "audit", op = "web-terminal-denied", user = %admin, peer = %peer.ip(), path = "foreign origin");
-        return Err(AdminError::Forbidden(
-            "terminal requests must come from the console itself".into(),
-        )
-        .into());
+        return Err(AdminError::from(Reason::TerminalCrossOrigin).into());
     }
     if !allowed(&s, &admin, Some(&token))? {
         tracing::warn!(target: "audit", op = "web-terminal-denied", user = %admin, peer = %peer.ip(), path = %q.target);
         return Err(no_right().into());
     }
-    let target = Target::parse(&q.target)
-        .ok_or_else(|| AdminError::NotFound(format!("no terminal target '{}'", q.target)))?;
+    let target = Target::parse(&q.target).ok_or_else(|| {
+        AdminError::from(Reason::TerminalTargetNotFound {
+            target: q.target.clone(),
+        })
+    })?;
     // An agent keeps one set of rights per name, shared by every session under it: a shell
     // opened under an admin's name would reach an account of that name logged in there too.
     if matches!(target, Target::Agent(_))
@@ -137,10 +136,9 @@ pub async fn open(
             .any(|u| u.name.eq_ignore_ascii_case(&admin))
     {
         tracing::warn!(target: "audit", op = "web-terminal-denied", user = %admin, peer = %peer.ip(), path = %format!("{} (an account has this name)", q.target));
-        return Err(AdminError::Forbidden(format!(
-            "an SFTP account is also named '{admin}'; open agent shells as an administrator \
-             whose name no account uses"
-        ))
+        return Err(AdminError::from(Reason::AdminNameIsAccount {
+            admin: admin.clone(),
+        })
         .into());
     }
     let ws = match ws {

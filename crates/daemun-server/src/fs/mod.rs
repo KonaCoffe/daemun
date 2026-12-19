@@ -462,6 +462,7 @@ impl UserFs {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let entry = real.clone();
         let (file, meta, final_path) = blocking(move || -> io::Result<_> {
             let file = win::open_for_delete(&real)?;
             let meta = file.metadata()?;
@@ -488,7 +489,7 @@ impl UserFs {
         } else {
             0
         };
-        blocking(move || win::delete_by_handle(&file)).await??;
+        blocking(move || win::delete_by_handle(&file, &entry)).await??;
         if let Some(u) = &placed.mount.usage {
             u.sub(size);
         }

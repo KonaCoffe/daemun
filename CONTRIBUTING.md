@@ -1,3 +1,5 @@
+**한국어** | [English](CONTRIBUTING.en.md)
+
 # Daemun에 기여하기
 
 버그 신고, 문서 수정, 아이디어 모두 반가워요. 이슈와 PR은 한국어로 써 주세요.
@@ -8,10 +10,11 @@
 - 지금 동작은 [docs/DESIGN.md](docs/DESIGN.md)에 적혀 있어요. 동작을 일부러 바꾸면 그 문서도 함께 고쳐 주세요.
 - 웹 콘솔의 색, 글꼴, 그림은 [design/README.md](design/README.md)를 따라요.
 - 보안 문제는 공개 이슈가 아니라 비공개로 알려 주세요([SECURITY.md](SECURITY.md)).
+- 코딩 에이전트에게 맡길 때 읽힐 지침은 [AGENTS.md](AGENTS.md)에 있어요. `CLAUDE.md`는 그 파일을 불러오기만 하니 지침은 AGENTS.md에서 고쳐 주세요.
 
 ## 개발 환경
 
-Windows, Rust 1.89 이상, Node.js가 필요해요. release 빌드가 웹 콘솔을 실행 파일 안에 넣기 때문에 웹 콘솔을 먼저 빌드해요.
+Rust 1.89 이상과 Node.js가 필요해요. Windows, Linux, macOS 어디서나 개발할 수 있어요. release 빌드가 웹 콘솔을 실행 파일 안에 넣기 때문에 웹 콘솔을 먼저 빌드해요.
 
 ```powershell
 cd web; npm ci; npm run build; cd ..
@@ -28,8 +31,10 @@ cargo test --workspace
 cargo deny check
 ```
 
-CI는 Windows에서 돌아요. 일부 테스트는 디렉터리 정션(`mklink /J`)과 `.lnk` 바로가기로 홈 감옥을 시험하기
-때문에 Windows에서만 돌고, 정션을 만드는 데 관리자 권한은 필요 없어요.
+CI는 Windows, Ubuntu, macOS에서 같은 검사를 돌리고 Docker 이미지도 빌드해요. 디렉터리 정션(`mklink /J`)과
+`.lnk` 바로가기로 홈 감옥을 시험하는 테스트는 Windows에서만, 심볼릭 링크 탈출 테스트는 Unix에서 돌아요.
+플랫폼마다 다른 부분은 [docs/DESIGN.md §25](docs/DESIGN.md)에 있어요. Windows 전용 코드를 고쳤다면
+Unix 쪽 짝(`#[cfg(unix)]` 모듈)도 함께 고쳐 주세요.
 
 ## 지켜 주세요
 

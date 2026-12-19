@@ -2,7 +2,8 @@
 //!
 //! Commands run as the service's own account, in the user's home folder, inside a job
 //! object that dies with the channel. With a pty they get a ConPTY console; without one,
-//! plain pipes (stderr apart).
+//! plain pipes (stderr apart). On Linux and macOS the shell is `$SHELL` (else `/bin/sh`)
+//! in a pty with its own session, or in its own process group without one.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -229,6 +230,7 @@ pub fn spawn_terminal(spec: Spec) -> std::io::Result<TermIo> {
     })
 }
 
+#[cfg(windows)]
 /// The command line for `cmd.exe`. The client's command goes in as typed: quoting it
 /// again would break pipes and redirections.
 fn command_line(spec: &Spec) -> String {
@@ -612,33 +614,210 @@ mod sys {
     }
 }
 
-#[cfg(not(windows))]
+/// Linux and macOS: the user's shell (`$SHELL`, else `/bin/sh`) in its own session (with a
+/// pty) or process group (without), so ending it ends everything it started, as the job
+/// object does on Windows.
+#[cfg(unix)]
 mod sys {
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::{PtySize, Spec};
 
     pub struct Child {
-        pub stdin: Option<std::fs::File>,
-        pub stdout: Option<std::fs::File>,
-        pub stderr: Option<std::fs::File>,
+        pub stdin: Option<File>,
+        pub stdout: Option<File>,
+        pub stderr: Option<File>,
+        pid: libc::pid_t,
+        master: Option<OwnedFd>,
+        console: bool,
+        reaped: Arc<AtomicBool>,
     }
-    pub struct Waiter;
+
+    pub struct Waiter {
+        pid: libc::pid_t,
+        reaped: Arc<AtomicBool>,
+    }
+
     impl Waiter {
+        /// Blocks until the shell exits: its exit code, or 128 + the signal that ended it.
         pub fn wait(&self) -> Option<u32> {
-            None
+            let mut status = 0;
+            loop {
+                // SAFETY: `status` is a local the call writes to.
+                let r = unsafe { libc::waitpid(self.pid, &mut status, 0) };
+                if r == self.pid {
+                    break;
+                }
+                if r == -1
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                }
+                return None;
+            }
+            self.reaped.store(true, Ordering::SeqCst);
+            if libc::WIFEXITED(status) {
+                Some(libc::WEXITSTATUS(status) as u32)
+            } else if libc::WIFSIGNALED(status) {
+                Some(128 + libc::WTERMSIG(status) as u32)
+            } else {
+                None
+            }
         }
     }
+
+    fn winsize(size: PtySize) -> libc::winsize {
+        libc::winsize {
+            ws_row: size.rows.clamp(1, u16::MAX as u32) as u16,
+            ws_col: size.cols.clamp(1, u16::MAX as u32) as u16,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }
+    }
+
+    fn cloexec(fd: &OwnedFd) -> std::io::Result<()> {
+        // SAFETY: the descriptor is open.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// A new pty, both ends closed on exec.
+    fn openpty(size: PtySize) -> std::io::Result<(OwnedFd, OwnedFd)> {
+        let (mut master, mut slave) = (0, 0);
+        let ws = winsize(size);
+        // macOS declares the size pointer mutable, Linux const; it is only read.
+        let ws_ptr = (&raw const ws).cast_mut();
+        // SAFETY: the out-pointers are locals; name and termios may be null.
+        let r = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                ws_ptr,
+            )
+        };
+        if r == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: openpty returned two open descriptors that nothing else owns.
+        let (master, slave) =
+            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+        cloexec(&master)?;
+        cloexec(&slave)?;
+        Ok((master, slave))
+    }
+
+    fn shell() -> String {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".into())
+    }
+
     impl Child {
-        pub fn spawn(_: &Spec) -> std::io::Result<Self> {
-            Err(std::io::Error::other("shells run on Windows only"))
+        pub fn spawn(spec: &Spec) -> std::io::Result<Self> {
+            let mut cmd = Command::new(shell());
+            match &spec.command {
+                Some(c) => cmd.arg("-c").arg(c),
+                None => cmd.arg("-l"),
+            };
+            // `DAEMUN_SSH_USER` tells `daemun` commands they run inside a session.
+            cmd.current_dir(&spec.home)
+                .env("DAEMUN_SSH_USER", &spec.user);
+            let (stdin, stdout, stderr, master);
+            let child = if let Some(size) = spec.pty {
+                let (m, slave) = openpty(size)?;
+                cmd.env("TERM", "xterm-256color")
+                    .stdin(Stdio::from(slave.try_clone()?))
+                    .stdout(Stdio::from(slave.try_clone()?))
+                    .stderr(Stdio::from(slave));
+                // SAFETY: only async-signal-safe calls between fork and exec.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setsid() == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let child = cmd.spawn()?;
+                stdin = Some(File::from(m.try_clone()?));
+                stdout = Some(File::from(m.try_clone()?));
+                stderr = None;
+                master = Some(m);
+                child
+            } else {
+                cmd.stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .process_group(0);
+                let mut child = cmd.spawn()?;
+                stdin = child.stdin.take().map(|p| File::from(OwnedFd::from(p)));
+                stdout = child.stdout.take().map(|p| File::from(OwnedFd::from(p)));
+                stderr = child.stderr.take().map(|p| File::from(OwnedFd::from(p)));
+                master = None;
+                child
+            };
+            // The parent's copies of the pty's child end go now, or reading would never
+            // reach its end. The child is reaped by `Waiter`, not by std.
+            drop(cmd);
+            let pid = child.id() as libc::pid_t;
+            drop(child);
+            Ok(Self {
+                stdin,
+                stdout,
+                stderr,
+                pid,
+                console: master.is_some(),
+                master,
+                reaped: Arc::new(AtomicBool::new(false)),
+            })
         }
+
         pub fn waiter(&self) -> Waiter {
-            Waiter
+            Waiter {
+                pid: self.pid,
+                reaped: self.reaped.clone(),
+            }
         }
+
         pub fn has_console(&self) -> bool {
-            false
+            self.console
         }
-        pub fn resize(&self, _: PtySize) {}
-        pub fn terminate(&self) {}
-        pub fn close_console(&mut self) {}
+
+        pub fn resize(&self, size: PtySize) {
+            if let Some(m) = &self.master {
+                let ws = winsize(size);
+                // SAFETY: the pty is open and `ws` outlives the call.
+                unsafe { libc::ioctl(m.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) };
+            }
+        }
+
+        /// Ends the shell and everything still in its session or process group.
+        pub fn terminate(&self) {
+            // SAFETY: plain signal sends; a group that is gone gives ESRCH.
+            unsafe {
+                libc::killpg(self.pid, libc::SIGKILL);
+                if !self.reaped.load(Ordering::SeqCst) {
+                    libc::kill(self.pid, libc::SIGKILL);
+                }
+            }
+        }
+
+        /// Closes our end of the pty; the output pump ends once the shell's side is gone.
+        pub fn close_console(&mut self) {
+            self.master.take();
+        }
     }
 }

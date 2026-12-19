@@ -1,5 +1,6 @@
 <script lang="ts">
   // A modal yes/no in the console's style; `ask` resolves true on confirm.
+  import { t } from "../i18n/index.svelte";
   let dialog: HTMLDialogElement;
   let title = $state("");
   let body = $state("");
@@ -25,7 +26,7 @@
     <h2>{title}</h2>
     <p>{body}</p>
     <div class="row mt-l">
-      <button type="button" class="btn btn-quiet" onclick={() => done(false)}>취소</button>
+      <button type="button" class="btn btn-quiet" onclick={() => done(false)}>{t("취소")}</button>
       <button class="btn btn-danger">{action}</button>
     </div>
   </form>

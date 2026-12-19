@@ -13,6 +13,7 @@ use tracing::Instrument;
 
 use crate::fs::{FsError, FsResult};
 
+mod batch;
 pub mod ftp;
 pub mod health;
 pub mod sftp;

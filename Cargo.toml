@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/daemun-core", "crates/daemun-server", "crates/daemun-web", "crates/daemun", "crates/daemun-agent"]
+members = ["crates/daemun-core", "crates/daemun-server", "crates/daemun-web", "crates/daemun", "crates/daemun-agent", "crates/daemun-setup"]
 
 [workspace.package]
 version = "0.1.0"
@@ -31,7 +31,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive", "env"] }
 rpassword = "7"
 tempfile = "3"
-tracing-appender = "0.2"
 windows = "0.62"
 windows-service = "0.8"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "tower-log", "tracing", "ws"] }
@@ -51,6 +50,7 @@ rustls-native-certs = "0.8"
 socket2 = "0.6"
 ring = "0.17"
 encoding_rs = "0.8"
+libc = "0.2"
 
 [profile.release]
 lto = "thin"

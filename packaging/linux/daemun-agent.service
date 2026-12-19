@@ -1,0 +1,26 @@
+# systemd unit for the Daemun agent on Linux.
+#   sudo install -m755 target/release/daemun-agent /usr/local/bin/daemun-agent
+#   sudo useradd --system --home-dir /var/lib/daemun-agent --shell /bin/sh daemun-agent
+#   sudo install -d -o daemun-agent -g daemun-agent -m 0700 /var/lib/daemun-agent
+#   sudo -u daemun-agent daemun-agent enroll ...      # see docs/DESIGN.md
+#   sudo install -m644 packaging/linux/daemun-agent.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now daemun-agent
+[Unit]
+Description=Daemun agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=daemun-agent
+Group=daemun-agent
+Environment=DAEMUN_AGENT_DATA_DIR=/var/lib/daemun-agent
+ExecStart=/usr/local/bin/daemun-agent run
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

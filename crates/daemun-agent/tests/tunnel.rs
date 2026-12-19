@@ -153,3 +153,33 @@ async fn reconnects_after_daemun_drops_it() {
     d.wait_online("srv03", false).await;
     d.wait_online("srv03", true).await;
 }
+
+/// SFTP straight on a channel is for Daemun's own share connections only: a channel of
+/// that kind for anyone else is refused, so a `-J` client or a terminal keeps its
+/// end-to-end SSH.
+#[tokio::test]
+async fn sftp_on_the_channel_is_for_daemun_only() {
+    use daemun_core::agents::carry;
+    let d = daemun(UserDb::default(), ShareDb::default()).await;
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(data.path().join("a.txt"), b"a").unwrap();
+    let _a = agent(&d, "srv01", &[export("data", data.path(), "r")], false).await;
+
+    let hub = &d.state.agents;
+    let (_, ch) = hub.open_sftp("srv01").await.unwrap();
+    let s = SftpSession::new(ch.into_stream()).await.unwrap();
+    assert_eq!(s.read("/data/a.txt").await.unwrap(), b"a");
+    assert!(s.create("/data/b.txt").await.is_err());
+
+    let refused = hub
+        .open_kind("srv01", carry::SFTP, "alice", Grant::default())
+        .await;
+    assert!(
+        refused.is_err(),
+        "a direct SFTP channel for an account must be refused"
+    );
+    let unknown = hub
+        .open_kind("srv01", 7, SERVICE_IDENTITY, Grant::service())
+        .await;
+    assert!(unknown.is_err(), "an unknown channel kind must be refused");
+}

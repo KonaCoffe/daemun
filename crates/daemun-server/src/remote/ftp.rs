@@ -24,7 +24,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ClientConfig;
+use tokio_rustls::rustls::client::Resumption;
 
+use super::batch::{Batch, Batches};
 use super::{RemoteEntry, WriteOpen, dir_attrs, file_attrs, parent};
 use crate::fs::{FsError, FsResult};
 
@@ -184,7 +186,16 @@ pub struct Pool {
     epsv: AtomicBool,
     listings: Mutex<HashMap<String, CachedListing>>,
     health: Arc<super::health::Health>,
+    /// Stats and log tails waiting for a connection, shared by identical requests.
+    stats: Batches<String, FileAttributes>,
+    tails: Batches<(String, u64), Arc<Vec<u8>>>,
 }
+
+/// A read this close to the end of a file is fetched whole and shared with readers
+/// asking for the same place at the same time (accounts following one log).
+const TAIL_SHARE: u64 = 256 * 1024;
+/// A shared tail stops here even if the file grew this much since its size was read.
+const TAIL_MAX: usize = 4 * 1024 * 1024;
 
 /// A borrowed connection, returned to the pool when dropped unless it broke.
 pub struct Lease {
@@ -298,6 +309,8 @@ impl Pool {
             encoding,
             idle: Mutex::new(Vec::new()),
             listings: Mutex::new(HashMap::new()),
+            stats: Batches::new(),
+            tails: Batches::new(),
             health,
             cfg,
         })
@@ -453,7 +466,15 @@ impl Pool {
         let limit: Duration = c.connect_timeout.into();
         let fail = |what: &str, e: FtpError| FsError::Failure(format!("{what}: {e}"));
         let timed_out = |what: &str| FsError::Failure(format!("{what}: timed out"));
-        let mut ftp = match (c.tls, &self.tls) {
+        // Each connection keeps its own TLS sessions: a data connection must resume the
+        // session of its own control connection, which servers such as vsftpd
+        // (`require_ssl_reuse`) check; a shared cache hands out whichever came last.
+        let tls = self.tls.as_ref().map(|cfg| {
+            let mut own = (**cfg).clone();
+            own.resumption = Resumption::in_memory_sessions(8);
+            Arc::new(own)
+        });
+        let mut ftp = match (c.tls, &tls) {
             (FtpTls::Implicit, Some(cfg)) => tokio::time::timeout(
                 limit,
                 Ftp::connect_secure_implicit(addr, connector(cfg), self.domain()),
@@ -465,7 +486,7 @@ impl Pool {
                 .await
                 .map_err(|e| fail("connection", e))?,
         };
-        if let (FtpTls::Explicit, Some(cfg)) = (c.tls, &self.tls) {
+        if let (FtpTls::Explicit, Some(cfg)) = (c.tls, &tls) {
             ftp = tokio::time::timeout(limit, ftp.into_secure(connector(cfg), self.domain()))
                 .await
                 .map_err(|_| timed_out("TLS"))?
@@ -639,7 +660,18 @@ impl Pool {
         if path == "/" || path == self.cfg.root.trim_end_matches('/') || path.is_empty() {
             return Ok(dir_attrs(None));
         }
+        self.stats
+            .run(path.to_string(), |batch| self.stat_now(path, batch))
+            .await
+    }
+
+    async fn stat_now(
+        self: &Arc<Self>,
+        path: &str,
+        batch: Arc<Batch<FileAttributes>>,
+    ) -> FsResult<FileAttributes> {
         let mut lease = self.lease().await?;
+        batch.send();
         if lease.has("MLST") {
             let p = path.to_string();
             let fact = run!(&mut lease, |f| f.mlst(Some(&p)));
@@ -659,15 +691,102 @@ impl Pool {
                 Err(_) => {}
             }
         }
+        // No MLST: SIZE answers for a file as it is now, where the folder listing may be
+        // `list_cache` old, which would hold back a growing log (docs/DESIGN.md §16.6).
+        // In ASCII mode SIZE may count converted bytes, so only in binary.
+        if lease.has("SIZE") && self.cfg.transfer_type == TransferType::Binary {
+            let p = path.to_string();
+            match run!(&mut lease, |f| f.size(&p)) {
+                Ok(size) => {
+                    let mtime = if lease.has("MDTM") {
+                        let cmd = format!("MDTM {path}");
+                        run!(&mut lease, |f| f.custom_command(cmd.as_str(), &positive()))
+                            .ok()
+                            .and_then(|r| parse_mdtm(&String::from_utf8_lossy(&r.body)))
+                    } else {
+                        None
+                    };
+                    drop(lease);
+                    let mtime = match mtime {
+                        Some(t) => Some(t),
+                        None => self.listed(path).await.and_then(|a| a.mtime),
+                    };
+                    return Ok(file_attrs(size as u64, mtime));
+                }
+                Err(_) if lease.broken => return Err(FsError::Failure("remote server".into())),
+                // A folder or a missing file: the listing tells which.
+                Err(_) => {}
+            }
+        }
         drop(lease);
-        // No MLST: find the entry in its folder's listing (cached for the next stat).
+        self.listed(path).await.ok_or(FsError::NotFound)
+    }
+
+    /// The entry for `path` in its folder's listing (cached for the next stat).
+    async fn listed(self: &Arc<Self>, path: &str) -> Option<FileAttributes> {
         let name = super::file_name(path);
         self.listing(&parent(path))
-            .await?
+            .await
+            .ok()?
             .iter()
             .find(|e| e.name == name)
             .map(|e| e.attrs.clone())
-            .ok_or(FsError::NotFound)
+    }
+
+    /// The file from `offset` to its end, read once for everyone asking for the same
+    /// place while it waits for a connection.
+    async fn tail(self: &Arc<Self>, path: &str, offset: u64) -> FsResult<Arc<Vec<u8>>> {
+        self.tails
+            .run((path.to_string(), offset), |batch| async move {
+                let mut lease = self.lease().await?;
+                batch.send();
+                // Without REST the server sends from the start: skip to `offset`.
+                let mut skip = 0;
+                if offset > 0 && run!(&mut lease, |f| f.resume_transfer(offset as usize)).is_err() {
+                    if lease.broken {
+                        return Err(FsError::Failure("remote server".into()));
+                    }
+                    skip = offset;
+                }
+                let p = path.to_string();
+                let mut stream = data!(self, &mut lease, |f| f.retr_as_stream(p.as_str()))?;
+                let limit: Duration = self.cfg.data_timeout.into();
+                let mut data = Vec::new();
+                let mut chunk = vec![0u8; 64 * 1024];
+                loop {
+                    let n = match tokio::time::timeout(limit, stream.read(&mut chunk)).await {
+                        Ok(Ok(n)) => n,
+                        Ok(Err(e)) => {
+                            lease.broken = true;
+                            return Err(FsError::Failure(format!("remote download: {e}")));
+                        }
+                        Err(_) => {
+                            lease.broken = true;
+                            return Err(FsError::Failure("the remote download timed out".into()));
+                        }
+                    };
+                    if n == 0 {
+                        if let Err(e) = stream.finish().await {
+                            return Err(map_err(e, &mut lease.broken));
+                        }
+                        break;
+                    }
+                    let drop_n = (skip.min(n as u64)) as usize;
+                    skip -= drop_n as u64;
+                    data.extend_from_slice(&chunk[drop_n..n]);
+                    if data.len() >= TAIL_MAX {
+                        data.truncate(TAIL_MAX);
+                        let limit: Duration = self.cfg.command_timeout.into();
+                        let ok = tokio::time::timeout(limit, lease.ftp().abort(stream))
+                            .await
+                            .is_ok_and(|r| r.is_ok());
+                        lease.broken |= !ok;
+                        break;
+                    }
+                }
+                Ok(Arc::new(data))
+            })
+            .await
     }
 
     pub async fn mkdir(self: &Arc<Self>, path: &str) -> FsResult<()> {
@@ -740,6 +859,7 @@ impl Pool {
                 pos: 0,
                 size: attrs.size,
                 eof: false,
+                tail: None,
             }));
         }
         let existing = match self.stat(path).await {
@@ -774,6 +894,25 @@ impl Pool {
 
 fn connector(cfg: &Arc<ClientConfig>) -> AsyncRustlsConnector {
     AsyncRustlsConnector::from(TlsConnector::from(cfg.clone()))
+}
+
+/// An `MDTM` reply, `213 YYYYMMDDHHMMSS[.sss]` in UTC (RFC 3659 §3), as Unix seconds.
+fn parse_mdtm(reply: &str) -> Option<u32> {
+    let reply = reply.trim();
+    let stamp = reply.strip_prefix("213").unwrap_or(reply).trim();
+    let digits = stamp.get(..14)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| digits[r].parse::<u32>().ok();
+    let (y, mo, d) = (n(0..4)?, n(4..6)?, n(6..8)?);
+    let (h, mi, sec) = (n(8..10)?, n(10..12)?, n(12..14)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let days = crate::audit::days_from_civil(i64::from(y), mo, d);
+    let secs = days * 86_400 + i64::from(h * 3600 + mi * 60 + sec);
+    u32::try_from(secs).ok()
 }
 
 fn mfmt_stamp(mtime: u32) -> String {
@@ -880,19 +1019,48 @@ pub struct Reader {
     pos: u64,
     size: Option<u64>,
     eof: bool,
+    /// The end of the file from `tail` on, fetched in one go and maybe shared.
+    tail: Option<(u64, Arc<Vec<u8>>)>,
 }
 
 impl Reader {
     async fn read(&mut self, offset: u64, len: u32) -> FsResult<Vec<u8>> {
+        if let Some((at, data)) = &self.tail
+            && offset >= *at
+            && offset < at + data.len() as u64
+        {
+            let from = (offset - at) as usize;
+            let to = (from + len as usize).min(data.len());
+            return Ok(data[from..to].to_vec());
+        }
         if self.stream.is_some() && offset != self.pos {
             self.stop().await;
         }
         if self.stream.is_none() {
-            if self.eof && offset >= self.pos {
-                return Ok(Vec::new());
+            let at_end = (self.eof && offset >= self.pos) || self.size.is_some_and(|s| offset >= s);
+            // Nothing is streaming: give the connection back before asking for another.
+            self.lease = None;
+            if at_end {
+                // A log keeps growing under a handle held open (`tail -f`): look again
+                // rather than answer end-of-file for good.
+                self.size = self.pool.stat(&self.path).await?.size;
+                if self.size.is_none_or(|s| offset >= s) {
+                    return Ok(Vec::new());
+                }
             }
-            if self.size.is_some_and(|s| offset >= s) {
-                return Ok(Vec::new());
+            if let Some(size) = self.size
+                && size - offset <= TAIL_SHARE
+                && self.pool.cfg.resume
+                && offset > 0
+            {
+                let data = self.pool.tail(&self.path, offset).await?;
+                let n = data.len().min(len as usize);
+                let out = data[..n].to_vec();
+                self.pos = offset + data.len() as u64;
+                self.eof = true;
+                self.size = Some(self.size.unwrap_or(0).max(self.pos));
+                self.tail = Some((offset, data));
+                return Ok(out);
             }
             self.start(offset).await?;
         }
@@ -919,6 +1087,9 @@ impl Reader {
                     return Err(map_err(e, &mut lease.broken));
                 }
                 self.eof = true;
+                // Back to the pool: a handle held open at the end (`tail -f`) must not
+                // keep a connection, and looking again needs one.
+                self.lease = None;
                 break;
             }
             got += n;
@@ -1174,6 +1345,17 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mdtm_replies() {
+        let t = parse_mdtm("213 20261219123456").unwrap();
+        assert_eq!(mfmt_stamp(t), "20261219123456");
+        assert_eq!(parse_mdtm("213 19700101000001.123"), Some(1));
+        assert_eq!(parse_mdtm("20261219123456"), Some(t));
+        assert_eq!(parse_mdtm("550 no such file"), None);
+        assert_eq!(parse_mdtm("213 2026121912"), None);
+        assert_eq!(parse_mdtm("213 20261319123456"), None);
+    }
 
     #[test]
     fn mfmt_stamps() {

@@ -221,3 +221,68 @@ async fn offline_agent_fails_fast_and_recovers() {
     std::mem::forget(a);
     assert!(ok, "the mount did not come back");
 }
+
+/// Shares reach the agent's SFTP straight on the tunnel channel (no SSH inside it); an
+/// agent that does not say it can is reached through its inner SSH server as before.
+#[tokio::test]
+async fn shares_use_sftp_on_the_channel_and_fall_back_for_older_agents() {
+    let (home, data, logs) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    std::fs::create_dir(data.path().join("sub")).unwrap();
+    std::fs::write(logs.path().join("app.log"), b"line 1\n").unwrap();
+    let (users, shares) = setup(home.path());
+    let d = daemun(users, shares).await;
+    let _agent = agent(
+        &d,
+        "srv01",
+        &[
+            export("data", data.path(), "rw"),
+            export("logs", logs.path(), "r"),
+        ],
+        false,
+    )
+    .await;
+    let hello = d.state.agents.db().get("srv01").unwrap().clone();
+    assert!(hello.direct_sftp, "this agent serves SFTP on the channel");
+
+    let s = alice(d.port).await;
+    assert_eq!(s.read("/logs/app.log").await.unwrap(), b"line 1\n");
+    // Read-only on the agent stays read-only on this path too.
+    assert!(s.create("/logs/new.txt").await.is_err());
+    // A log followed through a handle held open sees what is added.
+    let mut f = s.open("/logs/app.log").await.unwrap();
+    let mut got = Vec::new();
+    f.read_to_end(&mut got).await.unwrap();
+    std::fs::write(logs.path().join("app.log"), b"line 1\nline 2\n").unwrap();
+    use tokio::io::AsyncSeekExt;
+    f.seek(std::io::SeekFrom::Current(0)).await.unwrap();
+    let mut more = Vec::new();
+    f.read_to_end(&mut more).await.unwrap();
+    assert_eq!(more, b"line 2\n");
+
+    // As an older agent: Daemun goes through the inner SSH server, and it still works.
+    d.state
+        .agents
+        .hello(
+            "srv01",
+            &daemun_core::agents::Hello {
+                version: "0.1.0".into(),
+                exports: hello.exports.clone(),
+                shell: false,
+                direct_sftp: false,
+            },
+        )
+        .unwrap();
+    let shares = d.state.shares();
+    let kind = &shares.get("srv01-logs").unwrap().kind;
+    let health = d
+        .state
+        .remotes
+        .reconnect("srv01-logs", kind, &d.fingerprint)
+        .await;
+    assert_eq!(health.state, HealthState::Connected, "{health:?}");
+    assert_eq!(s.read("/logs/app.log").await.unwrap(), b"line 1\nline 2\n");
+}

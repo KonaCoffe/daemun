@@ -12,6 +12,9 @@ export default defineConfig({
   },
   server: {
     // `ws` carries the terminal; Host stays the dev server's so the Origin check passes.
-    proxy: { "/api": { target: "http://127.0.0.1:8022", changeOrigin: false, ws: true } },
+    proxy: {
+      "/api": { target: "http://127.0.0.1:8022", changeOrigin: false, ws: true },
+      "/i18n": { target: "http://127.0.0.1:8022", changeOrigin: false },
+    },
   },
 });

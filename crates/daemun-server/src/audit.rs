@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,8 +19,16 @@ use tracing_subscriber::layer::{Context, Layer};
 
 pub const TARGET: &str = "audit";
 const DEFAULT_LIMIT: usize = 500;
+/// The most entries one query returns, whatever it asks for.
+pub const MAX_LIMIT: usize = 5000;
+/// Longest `target` and `detail` kept in an entry; longer text is cut (§7.1).
+const MAX_FIELD: usize = 4096;
+/// Lines longer than this are not audit entries this server wrote: skipped unread.
+const MAX_LINE: usize = 64 * 1024;
+const BLOCK: usize = 64 * 1024;
 const DAY: u64 = 86_400;
 
+#[derive(Clone)]
 pub struct AuditLog {
     dir: PathBuf,
 }
@@ -33,12 +41,27 @@ impl AuditLog {
     }
 
     /// Newest first. Lines that do not parse (such as one being written) are skipped.
+    /// Each day's file is read backwards a block at a time and the walk stops at `limit`
+    /// or at `from_unix`, so a big file costs time only as far as needed and memory only
+    /// for what is returned.
     pub fn query(&self, q: &AuditQuery) -> AdminResult<Vec<AuditEntry>> {
-        let limit = if q.limit == 0 { DEFAULT_LIMIT } else { q.limit };
+        let limit = match q.limit {
+            0 => DEFAULT_LIMIT,
+            n => n.min(MAX_LIMIT),
+        };
         let mut days = self.days().map_err(internal)?;
         days.sort_unstable_by(|a, b| b.cmp(a));
         let from_day = q.from_unix.map(|t| t / DAY);
         let to_day = q.to_unix.map(|t| t / DAY);
+        // Bytes an entry passing the user/action filters must contain, as serde_json writes
+        // them; lines without them are skipped unparsed, which is most of a big scan.
+        let needles: Vec<Vec<u8>> = [("user", &q.user), ("action", &q.action)]
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let v = serde_json::to_string(v.as_ref()?).ok()?;
+                Some(format!("\"{k}\":{v}").into_bytes())
+            })
+            .collect();
         let mut out = Vec::new();
         for day in days {
             if from_day.is_some_and(|f| day < f) || to_day.is_some_and(|t| day > t) {
@@ -49,15 +72,24 @@ impl AuditLog {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(internal(e)),
             };
-            let mut entries: Vec<AuditEntry> = BufReader::new(file)
-                .lines()
-                .map_while(Result::ok)
-                .filter_map(|l| serde_json::from_str(&l).ok())
-                .filter(|e| matches(q, e))
-                .collect();
-            // Appended in time order, so the last line is the newest.
-            entries.reverse();
-            for e in entries {
+            let mut lines = BackLines::new(file).map_err(internal)?;
+            // Appended in time order, so walking back goes from the newest.
+            while let Some(line) = lines.next_line().map_err(internal)? {
+                if !needles
+                    .iter()
+                    .all(|n| line.windows(n.len()).any(|w| w == n.as_slice()))
+                {
+                    continue;
+                }
+                let Ok(e) = serde_json::from_slice::<AuditEntry>(&line) else {
+                    continue;
+                };
+                if q.from_unix.is_some_and(|f| e.time_unix < f) {
+                    return Ok(out);
+                }
+                if !matches(q, &e) {
+                    continue;
+                }
                 out.push(e);
                 if out.len() >= limit {
                     return Ok(out);
@@ -84,8 +116,90 @@ impl AuditLog {
     }
 }
 
+/// Lines of a file from the last to the first, read a block at a time. Memory stays
+/// within a block plus one line; a line over `MAX_LINE` is dropped as it is found.
+struct BackLines {
+    file: File,
+    /// Bytes before this offset are still unread.
+    pos: u64,
+    /// The unread tail of the part read so far: whole lines after an unknown start.
+    buf: Vec<u8>,
+    /// The line being collected is too long: skip to its start.
+    skipping: bool,
+}
+
+impl BackLines {
+    fn new(file: File) -> std::io::Result<Self> {
+        let pos = file.metadata()?.len();
+        Ok(Self {
+            file,
+            pos,
+            buf: Vec::new(),
+            skipping: false,
+        })
+    }
+
+    fn next_line(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        loop {
+            // The last newline in `buf` that is not the final byte ends the line before it.
+            let end = if self.buf.last() == Some(&b'\n') {
+                self.buf.len() - 1
+            } else {
+                self.buf.len()
+            };
+            if let Some(i) = self.buf[..end].iter().rposition(|&b| b == b'\n') {
+                let line = self.buf[i + 1..end].to_vec();
+                self.buf.truncate(i + 1);
+                if std::mem::take(&mut self.skipping) || line.is_empty() {
+                    continue;
+                }
+                return Ok(Some(line));
+            }
+            if self.pos == 0 {
+                // The first line of the file.
+                let line = self.buf[..end].to_vec();
+                self.buf.clear();
+                if std::mem::take(&mut self.skipping) || line.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(line));
+            }
+            if end > MAX_LINE {
+                // Keep the trailing newline marker only; the rest of the line is skipped.
+                self.skipping = true;
+                let nl = self.buf.last() == Some(&b'\n');
+                self.buf.clear();
+                if nl {
+                    self.buf.push(b'\n');
+                }
+            }
+            let n = BLOCK.min(self.pos as usize);
+            self.pos -= n as u64;
+            let mut block = vec![0; n];
+            self.file.seek(SeekFrom::Start(self.pos))?;
+            self.file.read_exact(&mut block)?;
+            block.extend_from_slice(&self.buf);
+            self.buf = block;
+        }
+    }
+}
+
+/// Cuts `s` to at most `max` bytes on a character boundary, marking the cut.
+pub(crate) fn clip(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut at = max;
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        let cut = s.len() - at;
+        s.truncate(at);
+        let _ = write!(s, "…(+{cut} bytes)");
+    }
+}
+
 fn internal(e: impl std::fmt::Display) -> AdminError {
-    AdminError::Internal(format!("reading the audit log: {e}"))
+    AdminError::Internal(format!("reading the audit log: {e}").into())
 }
 
 fn matches(q: &AuditQuery, e: &AuditEntry) -> bool {
@@ -179,12 +293,18 @@ fn entry_from(event: &Event<'_>, time_unix: u64) -> AuditEntry {
             None => v.extra,
         });
     }
+    let mut target = v.target.filter(|t| !t.is_empty());
+    for f in [&mut target, &mut detail].into_iter().flatten() {
+        clip(f, MAX_FIELD);
+    }
+    let mut action = action;
+    clip(&mut action, 128);
     AuditEntry {
         time_unix,
         action,
         user: v.user,
         peer: v.peer,
-        target: v.target.filter(|t| !t.is_empty()),
+        target,
         ok: v.ok.unwrap_or(level > Level::WARN && !failure),
         detail,
     }
@@ -257,7 +377,7 @@ fn parse_file_name(name: &str) -> Option<u64> {
 }
 
 // Howard Hinnant's civil date algorithms (proleptic Gregorian, UTC).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -270,7 +390,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - i64::from(m <= 2);
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
@@ -303,6 +423,121 @@ mod tests {
             ok: true,
             detail: None,
         }
+    }
+
+    fn back_lines(content: &[u8]) -> Vec<Vec<u8>> {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), content).unwrap();
+        let mut r = BackLines::new(File::open(tmp.path()).unwrap()).unwrap();
+        let mut out = Vec::new();
+        while let Some(l) = r.next_line().unwrap() {
+            out.push(l);
+        }
+        out
+    }
+
+    #[test]
+    fn lines_come_back_last_first_across_blocks() {
+        assert!(back_lines(b"").is_empty());
+        assert_eq!(back_lines(b"a"), [b"a".to_vec()]);
+        assert_eq!(back_lines(b"a\nb\n"), [b"b".to_vec(), b"a".to_vec()]);
+        assert_eq!(back_lines(b"a\n\nb"), [b"b".to_vec(), b"a".to_vec()]);
+        // Many lines over many blocks, in order and whole.
+        let lines: Vec<String> = (0..50_000)
+            .map(|i| format!("line {i:06} {}", "x".repeat(i % 97)))
+            .collect();
+        let got = back_lines(format!("{}\n", lines.join("\n")).as_bytes());
+        assert_eq!(got.len(), lines.len());
+        for (g, l) in got.iter().zip(lines.iter().rev()) {
+            assert_eq!(g, l.as_bytes());
+        }
+    }
+
+    #[test]
+    fn overlong_lines_are_skipped_whole() {
+        let huge = "y".repeat(MAX_LINE * 3 + 17);
+        for content in [
+            format!("first\n{huge}\nlast\n"),
+            format!("{huge}\nlast"),
+            format!("first\n{huge}"),
+        ] {
+            let got = back_lines(content.as_bytes());
+            assert!(got.iter().all(|l| l.len() <= MAX_LINE), "{}", got.len());
+            assert!(got.len() <= 2);
+        }
+        assert_eq!(
+            back_lines(format!("first\n{huge}\nlast\n").as_bytes()),
+            [b"last".to_vec(), b"first".to_vec()]
+        );
+    }
+
+    #[test]
+    fn long_fields_are_clipped() {
+        let mut s = "가".repeat(3000);
+        clip(&mut s, 4096);
+        assert!(s.len() < 4096 + 20 && s.ends_with("bytes)"), "{}", s.len());
+        let mut short = "ok".to_string();
+        clip(&mut short, 4096);
+        assert_eq!(short, "ok");
+    }
+
+    #[test]
+    fn a_big_day_is_read_only_as_far_as_needed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = DataDir::new(tmp.path());
+        let layer = AuditLayer::new(&dir).unwrap();
+        let d0 = 20_000 * DAY;
+        // About 40 MB in one day.
+        let many: Vec<AuditEntry> = (0..300_000)
+            .map(|i| AuditEntry {
+                detail: Some("d".repeat(100)),
+                ..entry(
+                    d0 + i / 4,
+                    "write",
+                    if i % 1000 == 0 { "alice" } else { "bob" },
+                )
+            })
+            .collect();
+        write(&layer, &many);
+        let log = AuditLog::open(&dir).unwrap();
+        let started = std::time::Instant::now();
+        let r = log
+            .query(&AuditQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r.len(), 10);
+        assert_eq!(r[0].time_unix, d0 + 299_999 / 4);
+        // Asking for more than the cap gets the cap.
+        let r = log
+            .query(&AuditQuery {
+                limit: 1_000_000,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r.len(), MAX_LIMIT);
+        // `from` stops the walk early.
+        let r = log
+            .query(&AuditQuery {
+                from_unix: Some(d0 + 74_990),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r.len(), 40);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        // A rare user over the whole file.
+        let r = log
+            .query(&AuditQuery {
+                user: Some("alice".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r.len(), 300);
     }
 
     #[test]

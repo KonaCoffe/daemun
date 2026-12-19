@@ -55,9 +55,30 @@ pub enum Connector {
 }
 
 struct Conn {
-    ssh: client::Handle<Checker>,
+    link: Link,
     sftp: RawSftpSession,
     posix_rename: bool,
+}
+
+/// What carries a connection's SFTP.
+enum Link {
+    Ssh(client::Handle<Checker>),
+    /// An agent's tunnel channel with SFTP straight on it (§18.1), alive as long as the
+    /// tunnel connection it was opened on.
+    AgentSftp {
+        hub: Arc<crate::agents::Hub>,
+        agent: String,
+        conn: u64,
+    },
+}
+
+impl Conn {
+    fn is_closed(&self) -> bool {
+        match &self.link {
+            Link::Ssh(h) => h.is_closed(),
+            Link::AgentSftp { hub, agent, conn } => hub.live_conn(agent) != Some(*conn),
+        }
+    }
 }
 
 pub struct Pool {
@@ -139,7 +160,7 @@ impl Pool {
         let limit: Duration = self.cfg.connect_timeout.into();
         let mut answered = false;
         for (i, c) in open {
-            let alive = !c.ssh.is_closed()
+            let alive = !c.is_closed()
                 && matches!(
                     tokio::time::timeout(limit, c.sftp.stat(".")).await,
                     Ok(Ok(_)) | Ok(Err(SftpError::Status(_)))
@@ -263,10 +284,24 @@ impl Pool {
     /// Through the agent's tunnel: pinned host key, `none` login as Daemun.
     async fn open_agent_conn(
         cfg: &SftpShare,
-        hub: &crate::agents::Hub,
+        hub: &Arc<crate::agents::Hub>,
         agent: &str,
     ) -> FsResult<Conn> {
         use daemun_core::agents::{Grant, SERVICE_IDENTITY};
+        // An agent that serves SFTP on the channel itself: no second SSH inside the tunnel,
+        // which already encrypts and authenticates both ends (§18.1).
+        if hub.db().get(agent).is_some_and(|a| a.direct_sftp) {
+            let (conn, channel) = hub
+                .open_sftp(agent)
+                .await
+                .map_err(|e| FsError::Failure(format!("{e:#}")))?;
+            let link = Link::AgentSftp {
+                hub: hub.clone(),
+                agent: agent.to_string(),
+                conn,
+            };
+            return Self::sftp_on(cfg, channel, link).await;
+        }
         let expected = hub
             .db()
             .get(agent)
@@ -319,6 +354,14 @@ impl Pool {
             .request_subsystem(true, "sftp")
             .await
             .map_err(|e| FsError::Failure(format!("starting SFTP: {e}")))?;
+        Self::sftp_on(cfg, channel, Link::Ssh(ssh)).await
+    }
+
+    /// Starts SFTP on `channel`.
+    async fn sftp_on<C>(cfg: &SftpShare, channel: russh::Channel<C>, link: Link) -> FsResult<Conn>
+    where
+        C: From<(russh::ChannelId, russh::ChannelMsg)> + Send + Sync + 'static,
+    {
         let sftp = RawSftpSession::new(channel.into_stream());
         sftp.set_timeout(REQUEST_TIMEOUT_SECS);
         let version = sftp
@@ -331,7 +374,7 @@ impl Pool {
             RenameMode::Auto => version.extensions.contains_key("posix-rename@openssh.com"),
         };
         Ok(Conn {
-            ssh,
+            link,
             sftp,
             posix_rename,
         })
@@ -370,7 +413,7 @@ impl Pool {
         let mut slots = self.slots.lock().await;
         let i = self.next.fetch_add(1, Ordering::Relaxed) % slots.len();
         if let Some(c) = &slots[i]
-            && !c.ssh.is_closed()
+            && !c.is_closed()
         {
             ticket.ok();
             return Ok((i, c.clone()));

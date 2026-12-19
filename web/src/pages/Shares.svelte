@@ -6,6 +6,8 @@
   import ErrorBox from "../lib/ErrorBox.svelte";
   import Confirm from "../lib/Confirm.svelte";
   import Meter from "../lib/Meter.svelte";
+  import { examplePath, inContainer, isWindows } from "../lib/platform";
+  import { t, parts } from "../i18n/index.svelte";
 
   let shares = $state<ShareInfo[] | null>(null);
   let error: unknown = $state(null);
@@ -31,8 +33,8 @@
   /** Seconds, ticking while the page is open, for "next try in 12s". */
   let now = $state(Date.now() / 1000);
   $effect(() => {
-    const t = setInterval(() => (now = Date.now() / 1000), 1000);
-    return () => clearInterval(t);
+    const timer = setInterval(() => (now = Date.now() / 1000), 1000);
+    return () => clearInterval(timer);
   });
 
   /** The latest state: from the live feed when it has spoken, else from the listing. */
@@ -49,30 +51,30 @@
     disabled: { text: "멈춤", cls: "bad" },
   };
 
-  function ago(t: number | null): string {
-    if (t === null) return "";
-    const d = Math.max(0, Math.round(now - t));
-    if (d < 60) return `${d}초`;
-    if (d < 3600) return `${Math.floor(d / 60)}분`;
-    return `${Math.floor(d / 3600)}시간`;
+  function ago(at: number | null): string {
+    if (at === null) return "";
+    const d = Math.max(0, Math.round(now - at));
+    if (d < 60) return t("{n}초", { n: d });
+    if (d < 3600) return t("{n}분", { n: Math.floor(d / 60) });
+    return t("{n}시간", { n: Math.floor(d / 3600) });
   }
 
   function detail(h: ShareHealth): string {
     switch (h.state) {
       case "idle":
-        return "아직 쓰이지 않았습니다";
+        return t("아직 쓰이지 않았습니다");
       case "connected":
-        return h.checked_unix ? `${ago(h.checked_unix)} 전 응답` : "";
+        return h.checked_unix ? t("{ago} 전 응답", { ago: ago(h.checked_unix) }) : "";
       case "connecting":
-        return "다시 연결하는 중입니다";
+        return t("다시 연결하는 중입니다");
       case "failed":
         return h.next_try_unix && h.next_try_unix > now
-          ? `${ago(h.since_unix)} 전부터 · ${Math.ceil(h.next_try_unix - now)}초 뒤 다시 시도`
-          : `${ago(h.since_unix)} 전부터 · 곧 다시 시도`;
+          ? t("{ago} 전부터 · {n}초 뒤 다시 시도", { ago: ago(h.since_unix), n: Math.ceil(h.next_try_unix - now) })
+          : t("{ago} 전부터 · 곧 다시 시도", { ago: ago(h.since_unix) });
       case "needs_trust":
-        return "점검에서 호스트 키를 확인하고 신뢰하세요";
+        return t("점검에서 호스트 키를 확인하고 신뢰하세요");
       case "disabled":
-        return "자동 재연결이 꺼져 있습니다. 다시 연결을 누르세요";
+        return t("자동 재연결이 꺼져 있습니다. 다시 연결을 누르세요");
     }
   }
 
@@ -83,8 +85,8 @@
     try {
       const h = await api.reconnectShare(s.name);
       app.shareHealth[s.name.toLowerCase()] = h;
-      if (h.state === "connected") say(`${s.name}: 다시 연결했습니다`);
-      else say(`${s.name}: 연결하지 못했습니다`);
+      if (h.state === "connected") say(t("{name}: 다시 연결했습니다", { name: s.name }));
+      else say(t("{name}: 연결하지 못했습니다", { name: s.name }));
     } catch (e) {
       error = e;
     } finally {
@@ -151,15 +153,15 @@
       const line = raw.trim();
       if (!line || line.startsWith("#")) continue;
       const eq = line.indexOf("=");
-      if (eq < 1) throw new Error(`"${line}" 줄은 key = value 모양이 아닙니다`);
+      if (eq < 1) throw new Error(t("\"{line}\" 줄은 key = value 모양이 아닙니다", { line }));
       const k = line.slice(0, eq).trim();
-      const t = line.slice(eq + 1).trim();
-      let v: OptValue = t;
-      if (t === "true" || t === "false") v = t === "true";
-      else if (/^-?\d+$/.test(t)) v = Number(t);
-      else if (t.startsWith("[")) {
-        try { v = JSON.parse(t); } catch { throw new Error(`${k}: 목록은 ["…", "…"] 모양으로 씁니다`); }
-      } else if (/^".*"$/.test(t)) v = t.slice(1, -1);
+      const text = line.slice(eq + 1).trim();
+      let v: OptValue = text;
+      if (text === "true" || text === "false") v = text === "true";
+      else if (/^-?\d+$/.test(text)) v = Number(text);
+      else if (text.startsWith("[")) {
+        try { v = JSON.parse(text); } catch { throw new Error(t("{key}: 목록은 [\"…\", \"…\"] 모양으로 씁니다", { key: k })); }
+      } else if (/^".*"$/.test(text)) v = text.slice(1, -1);
       out[k] = v;
     }
     return out;
@@ -224,7 +226,9 @@
       if (v.trim() !== "" && v.trim() !== dflt) o[k] = v.trim();
     };
     set("host", host);
-    if (port.trim() !== "") o.port = Number(port);
+    // `bind:value` on a number input hands back a number (or null when empty), not a string.
+    const p = String(port ?? "").trim();
+    if (p !== "") o.port = Number(p);
     set("user", user);
     set("root", root, "/");
     if (kind === "ftp") {
@@ -267,14 +271,14 @@
           if (Object.keys(sec).length) patch.secrets = sec;
         }
         await api.updateShare(editing.name, patch);
-        saved(`${editing.name} 공유 폴더를 바꿨습니다`);
+        saved(t("{name} 공유 폴더를 바꿨습니다", { name: editing.name }));
       } else if (kind === "local") {
         await api.addShare({ kind: "local", name: name.trim(), path: path.trim(), quota: q || null, allow_symlink_create: allowLinks });
-        saved(`${name.trim()} 공유 폴더를 추가했습니다`);
+        saved(t("{name} 공유 폴더를 추가했습니다", { name: name.trim() }));
       } else {
         const body = { kind, name: name.trim(), ...wanted(), secrets: secrets() } as ShareKind & { name: string; secrets: ShareSecrets };
         await api.addShare(body);
-        saved(kind === "sftp" ? `${name.trim()}을(를) 추가했습니다. 점검에서 서버의 호스트 키를 확인하세요` : `${name.trim()} 공유 폴더를 추가했습니다`);
+        saved(kind === "sftp" ? t("{name}을(를) 추가했습니다. 점검에서 서버의 호스트 키를 확인하세요", { name: name.trim() }) : t("{name} 공유 폴더를 추가했습니다", { name: name.trim() }));
       }
       dialog.close();
     } catch (err) {
@@ -332,7 +336,7 @@
     trusting = true;
     try {
       await api.trustShare(testing, offered);
-      say(`${testing}: 호스트 키를 신뢰합니다`);
+      say(t("{name}: 호스트 키를 신뢰합니다", { name: testing }));
       void load();
       await test(testing);
     } catch (e) {
@@ -347,12 +351,12 @@
   async function remove(s: ShareInfo) {
     const users = s.mounted_by;
     const body = users.length
-      ? `${users.join(", ")} 계정이 이 폴더를 연결해 두었습니다. 삭제하면 그 연결도 함께 사라집니다. 폴더 안의 파일은 지워지지 않습니다.`
-      : "폴더 안의 파일은 지워지지 않습니다.";
-    if (!(await confirm.ask(`${s.name} 공유 폴더를 삭제할까요?`, body, "삭제"))) return;
+      ? t("{users} 계정이 이 폴더를 연결해 두었습니다. 삭제하면 그 연결도 함께 사라집니다. 폴더 안의 파일은 지워지지 않습니다.", { users: users.join(", ") })
+      : t("폴더 안의 파일은 지워지지 않습니다.");
+    if (!(await confirm.ask(t("{name} 공유 폴더를 삭제할까요?", { name: s.name }), body, t("삭제")))) return;
     try {
       await api.removeShare(s.name, users.length > 0);
-      saved(`${s.name} 공유 폴더를 삭제했습니다`);
+      saved(t("{name} 공유 폴더를 삭제했습니다", { name: s.name }));
     } catch (e) {
       error = e;
     }
@@ -361,7 +365,7 @@
   async function rescan() {
     try {
       await api.quotaRescan();
-      say("사용량을 다시 세고 있습니다");
+      say(t("사용량을 다시 세고 있습니다"));
     } catch (e) {
       error = e;
     }
@@ -370,33 +374,33 @@
 
 <div class="page-head">
   <div>
-    <h1>공유 폴더</h1>
-    <p>여러 계정이 함께 쓰는 폴더입니다. 이 서버나 다른 FTP·SFTP 서버의 폴더를 계정 화면에서 원하는 경로에 연결합니다.</p>
+    <h1>{t("공유 폴더")}</h1>
+    <p>{t("여러 계정이 함께 쓰는 폴더입니다. 이 서버나 다른 FTP·SFTP 서버의 폴더를 계정 화면에서 원하는 경로에 연결합니다.")}</p>
   </div>
   <div class="head-actions">
-    <button type="button" class="btn btn-quiet" onclick={rescan}>사용량 다시 세기</button>
-    <button type="button" class="btn btn-primary" onclick={openAdd}>공유 폴더 추가</button>
+    <button type="button" class="btn btn-quiet" onclick={rescan}>{t("사용량 다시 세기")}</button>
+    <button type="button" class="btn btn-primary" onclick={openAdd}>{t("공유 폴더 추가")}</button>
   </div>
 </div>
 <ErrorBox {error} />
 {#if shares === null}
-  {#if !error}<p class="loading">불러오는 중…</p>{/if}
+  {#if !error}<p class="loading">{t("불러오는 중…")}</p>{/if}
 {:else if shares.length === 0}
   <div class="empty">
-    <h3>공유 폴더가 없습니다</h3>
-    <button type="button" class="btn btn-primary" onclick={openAdd}>공유 폴더 추가</button>
+    <h3>{t("공유 폴더가 없습니다")}</h3>
+    <button type="button" class="btn btn-primary" onclick={openAdd}>{t("공유 폴더 추가")}</button>
   </div>
 {:else}
   <div class="tbl-wrap">
     <table>
-      <thead><tr><th>이름</th><th>위치</th><th>사용량·상태</th><th>연결한 계정</th><th><span class="sr-only">동작</span></th></tr></thead>
+      <thead><tr><th>{t("이름")}</th><th>{t("위치")}</th><th>{t("사용량·상태")}</th><th>{t("연결한 계정")}</th><th><span class="sr-only">{t("동작")}</span></th></tr></thead>
       <tbody>
         {#each shares as s (s.name)}
           <tr>
             <td>
               {s.name}
-              {#if s.allow_symlink_create}<span class="tag on" title="사용자가 이 폴더 안에 링크를 만들 수 있습니다">링크 생성</span>{/if}
-              {#if s.kind === "sftp" && !s.host_key}<span class="tag warn" title="점검에서 서버의 호스트 키를 확인하고 신뢰해야 연결됩니다">키 확인 필요</span>{/if}
+              {#if s.allow_symlink_create}<span class="tag on" title={t("사용자가 이 폴더 안에 링크를 만들 수 있습니다")}>{t("링크 생성")}</span>{/if}
+              {#if s.kind === "sftp" && !s.host_key}<span class="tag warn" title={t("점검에서 서버의 호스트 키를 확인하고 신뢰해야 연결됩니다")}>{t("키 확인 필요")}</span>{/if}
             </td>
             <td class="mono wrap">{where(s)}</td>
             <td>
@@ -406,7 +410,7 @@
                 {@const h = health(s)}
                 {#if h}
                   <div class="health">
-                    <span class="state {STATE[h.state].cls}">{STATE[h.state].text}</span>
+                    <span class="state {STATE[h.state].cls}">{t(STATE[h.state].text)}</span>
                     <small>{detail(h)}</small>
                     {#if h.error && h.state !== "connected"}<small class="health-error" title={h.error}>{h.error}</small>{/if}
                   </div>
@@ -417,12 +421,12 @@
             <td class="act">
               {#if s.kind !== "local"}
                 <button type="button" class="btn btn-quiet btn-sm" disabled={reconnecting === s.name} onclick={() => reconnect(s)}>
-                  {reconnecting === s.name ? "연결 중…" : "다시 연결"}
+                  {reconnecting === s.name ? t("연결 중…") : t("다시 연결")}
                 </button>
               {/if}
-              <button type="button" class="btn btn-quiet btn-sm" onclick={() => test(s)}>점검</button>
-              <button type="button" class="btn btn-quiet btn-sm" onclick={() => openEdit(s)}>바꾸기</button>
-              <button type="button" class="btn btn-danger btn-sm" onclick={() => remove(s)}>삭제</button>
+              <button type="button" class="btn btn-quiet btn-sm" onclick={() => test(s)}>{t("점검")}</button>
+              <button type="button" class="btn btn-quiet btn-sm" onclick={() => openEdit(s)}>{t("바꾸기")}</button>
+              <button type="button" class="btn btn-danger btn-sm" onclick={() => remove(s)}>{t("삭제")}</button>
             </td>
           </tr>
         {/each}
@@ -433,103 +437,107 @@
 
 <dialog bind:this={dialog}>
   <form onsubmit={submit}>
-    <h2>{editing ? `${editing.name} 공유 폴더 바꾸기` : "공유 폴더 추가"}</h2>
+    <h2>{editing ? t("{name} 공유 폴더 바꾸기", { name: editing.name }) : t("공유 폴더 추가")}</h2>
     {#if !editing}
       <div class="field">
-        <label for="sn">이름</label>
-        <input id="sn" type="text" placeholder="예: public" autocomplete="off" required maxlength="32" pattern="[A-Za-z0-9_.\-]+" bind:value={name} />
-        <p class="hint">영문, 숫자, - _ . 만 쓸 수 있습니다. 계정에서 보이는 경로는 연결할 때 한글로 정할 수 있습니다.</p>
+        <label for="sn">{t("이름")}</label>
+        <input id="sn" type="text" placeholder={t("예: public")} autocomplete="off" required maxlength="32" pattern="[A-Za-z0-9_.\-]+" bind:value={name} />
+        <p class="hint">{t("영문, 숫자, - _ . 만 쓸 수 있습니다. 계정에서 보이는 경로는 연결할 때 한글로 정할 수 있습니다.")}</p>
       </div>
       <fieldset class="field kinds">
-        <legend>어디에 있는 폴더인가요</legend>
+        <legend>{t("어디에 있는 폴더인가요")}</legend>
         <div class="checks">
-          <label><input type="radio" name="kind" value="local" bind:group={kind} />이 서버</label>
-          <label><input type="radio" name="kind" value="ftp" bind:group={kind} />FTP 서버</label>
-          <label><input type="radio" name="kind" value="sftp" bind:group={kind} />SFTP 서버</label>
+          <label><input type="radio" name="kind" value="local" bind:group={kind} />{t("이 서버")}</label>
+          <label><input type="radio" name="kind" value="ftp" bind:group={kind} />{t("FTP 서버")}</label>
+          <label><input type="radio" name="kind" value="sftp" bind:group={kind} />{t("SFTP 서버")}</label>
         </div>
       </fieldset>
     {/if}
     {#if !remote}
       <div class="field">
-        <label for="sp">폴더</label>
-        <input id="sp" type="text" class="mono" placeholder="D:\공용 또는 \\nas\share\dept" required bind:value={path} />
-        <p class="hint">서버에 이미 있는 폴더여야 합니다. 네트워크 공유는 서비스가 이 컴퓨터 계정(도메인\컴퓨터$)으로 접근합니다.</p>
+        <label for="sp">{t("폴더")}</label>
+        <input id="sp" type="text" class="mono" placeholder={examplePath("share")} required bind:value={path} />
+        <p class="hint">
+          {#if isWindows()}{t("서버에 이미 있는 폴더여야 합니다. 네트워크 공유는 서비스가 이 컴퓨터 계정(도메인\\컴퓨터$)으로 접근합니다.")}
+          {:else if inContainer()}{t("컨테이너 안의 폴더여야 합니다. 호스트 폴더는 볼륨(-v)으로 넣어 두세요.")}
+          {:else}{t("서버에 이미 있는 폴더여야 합니다. 네트워크 공유(NFS, SMB)는 운영체제에서 먼저 마운트해 두세요.")}{/if}
+        </p>
       </div>
       <div class="field">
-        <label for="sq">용량 제한</label>
-        <input id="sq" type="text" placeholder="예: 50GB" pattern="\s*\d+(\.\d+)?\s*([KMGTkmgt]i?[Bb]?|[Bb])?\s*" bind:value={quota} />
-        <p class="hint">이 폴더를 연결한 모든 계정이 함께 씁니다. 비워 두면 제한하지 않습니다.</p>
+        <label for="sq">{t("용량 제한")}</label>
+        <input id="sq" type="text" placeholder={t("예: 50GB")} pattern="\s*\d+(\.\d+)?\s*([KMGTkmgt]i?[Bb]?|[Bb])?\s*" bind:value={quota} />
+        <p class="hint">{t("이 폴더를 연결한 모든 계정이 함께 씁니다. 비워 두면 제한하지 않습니다.")}</p>
       </div>
       <div class="field">
-        <label class="row-check"><input type="checkbox" bind:checked={allowLinks} />사용자가 이 폴더 안에 심볼릭 링크를 만들 수 있음</label>
-        <p class="hint">기존 링크와 바로가기는 이 설정과 상관없이 따라갑니다.</p>
+        <label class="row-check"><input type="checkbox" bind:checked={allowLinks} />{t("사용자가 이 폴더 안에 심볼릭 링크를 만들 수 있음")}</label>
+        <p class="hint">{isWindows() ? t("기존 링크와 바로가기는 이 설정과 상관없이 따라갑니다.") : t("기존 심볼릭 링크는 이 설정과 상관없이 따라갑니다.")}</p>
       </div>
     {:else}
       <div class="pair">
         <div class="field">
-          <label for="rh">서버 주소</label>
+          <label for="rh">{t("서버 주소")}</label>
           <input id="rh" type="text" class="mono" placeholder="files.example.com" autocomplete="off" required bind:value={host} />
         </div>
         <div class="field port">
-          <label for="rp">포트</label>
+          <label for="rp">{t("포트")}</label>
           <input id="rp" type="number" min="1" max="65535" placeholder={kind === "sftp" ? "22" : tls === "implicit" ? "990" : "21"} bind:value={port} />
         </div>
       </div>
       {#if kind === "ftp"}
         <div class="field">
-          <label for="rt">암호화</label>
+          <label for="rt">{t("암호화")}</label>
           <select id="rt" bind:value={tls}>
-            <option value="explicit">FTPS, 접속 후 TLS 시작 (FTPES)</option>
-            <option value="implicit">FTPS, 처음부터 TLS (990번 포트)</option>
-            <option value="none">암호화하지 않음</option>
+            <option value="explicit">{t("FTPS, 접속 후 TLS 시작 (FTPES)")}</option>
+            <option value="implicit">{t("FTPS, 처음부터 TLS (990번 포트)")}</option>
+            <option value="none">{t("암호화하지 않음")}</option>
           </select>
-          <p class="hint">인증서는 항상 확인합니다. 자체 서명 인증서는 고급 설정의 pin_sha256이나 ca로 신뢰합니다.</p>
+          <p class="hint">{t("인증서는 항상 확인합니다. 자체 서명 인증서는 고급 설정의 pin_sha256이나 ca로 신뢰합니다.")}</p>
         </div>
       {/if}
       <div class="pair">
         <div class="field">
-          <label for="ru">원격 계정</label>
+          <label for="ru">{t("원격 계정")}</label>
           <input id="ru" type="text" autocomplete="off" placeholder={kind === "ftp" ? "anonymous" : ""} required={kind === "sftp"} bind:value={user} />
         </div>
         {#if kind === "sftp"}
           <div class="field">
-            <label for="ra">로그인 방식</label>
+            <label for="ra">{t("로그인 방식")}</label>
             <select id="ra" bind:value={auth}>
-              <option value="password">비밀번호</option>
-              <option value="key">개인 키</option>
-              <option value="key+password">개인 키와 비밀번호</option>
+              <option value="password">{t("비밀번호")}</option>
+              <option value="key">{t("개인 키")}</option>
+              <option value="key+password">{t("개인 키와 비밀번호")}</option>
             </select>
           </div>
         {/if}
       </div>
       {#if kind === "ftp" || auth !== "key"}
         <div class="field">
-          <label for="rw">비밀번호</label>
-          <input id="rw" type="password" autocomplete="new-password" placeholder={editing?.has_password ? "저장되어 있음 · 바꿀 때만 입력" : ""} bind:value={password} />
+          <label for="rw">{t("비밀번호")}</label>
+          <input id="rw" type="password" autocomplete="new-password" placeholder={editing?.has_password ? t("저장되어 있음 · 바꿀 때만 입력") : ""} bind:value={password} />
         </div>
       {/if}
       {#if kind === "sftp" && auth !== "password"}
         <div class="pair">
           <div class="field">
-            <label for="rk">개인 키 파일</label>
+            <label for="rk">{t("개인 키 파일")}</label>
             <input id="rk" type="file" onchange={pickKey} />
-            <p class="hint">{keyName ? `${keyName}을(를) 저장합니다` : editing?.has_key ? "저장되어 있음 · 바꿀 때만 고르세요" : "OpenSSH 형식 개인 키"}</p>
+            <p class="hint">{keyName ? t("{file}을(를) 저장합니다", { file: keyName }) : editing?.has_key ? t("저장되어 있음 · 바꿀 때만 고르세요") : t("OpenSSH 형식 개인 키")}</p>
           </div>
           <div class="field">
-            <label for="rkp">키 암호</label>
+            <label for="rkp">{t("키 암호")}</label>
             <input id="rkp" type="password" autocomplete="off" bind:value={keyPassphrase} />
           </div>
         </div>
       {/if}
-      <p class="hint secret-note">비밀번호와 키는 이 컴퓨터에서만 풀 수 있게 암호화해 저장하며, 이 화면에도 다시 보여 주지 않습니다.</p>
+      <p class="hint secret-note">{isWindows() ? t("비밀번호와 키는 이 컴퓨터에서만 풀 수 있게 암호화해 저장하며, 이 화면에도 다시 보여 주지 않습니다.") : t("비밀번호와 키는 데이터 폴더의 secret.key로 암호화해 저장하며, 이 화면에도 다시 보여 주지 않습니다.")}</p>
       <div class="pair">
         <div class="field">
-          <label for="rr">원격 폴더</label>
+          <label for="rr">{t("원격 폴더")}</label>
           <input id="rr" type="text" class="mono" placeholder="/" bind:value={root} />
         </div>
         {#if kind === "ftp"}
           <div class="field">
-            <label for="re">파일 이름 인코딩</label>
+            <label for="re">{t("파일 이름 인코딩")}</label>
             <select id="re" bind:value={encoding}>
               {#each ENCODINGS as e (e)}<option value={e}>{e}</option>{/each}
             </select>
@@ -538,59 +546,59 @@
       </div>
       {#if editing?.kind === "sftp"}
         <div class="field">
-          <span class="label">호스트 키</span>
-          <p class="mono">{editing.host_key ?? "아직 신뢰하지 않음: 점검에서 서버의 키를 확인하세요"}</p>
+          <span class="label">{t("호스트 키")}</span>
+          <p class="mono">{editing.host_key ?? t("아직 신뢰하지 않음: 점검에서 서버의 키를 확인하세요")}</p>
         </div>
       {/if}
       <details class="field" open={advanced !== ""}>
-        <summary>고급 설정</summary>
+        <summary>{t("고급 설정")}</summary>
         <textarea id="radv" class="mono" rows="6" spellcheck="false" placeholder={kind === "ftp" ? "passive_host = reply\nserver_timezone = +09:00\nmax_connections = 2" : "max_connections = 2\nrename = plain"} bind:value={advanced}></textarea>
         <p class="hint">
-          한 줄에 하나씩 <code>이름 = 값</code>. 지운 줄은 기본값으로 돌아갑니다.
+          {#each parts("한 줄에 하나씩 {pair}. 지운 줄은 기본값으로 돌아갑니다.") as p, i (i)}{#if p.slot === "pair"}<code>{t("이름 = 값")}</code>{:else}{p.text}{/if}{/each}
           {#if kind === "ftp"}
-            예: passive_host, passive_cmd, list_cmd, list_format, server_timezone, pin_sha256, ca, server_name, tls_min, connect_timeout, data_timeout, retries, max_connections, init_commands.
+            {t("예: {names}.", { names: "passive_host, passive_cmd, list_cmd, list_format, server_timezone, pin_sha256, ca, server_name, tls_min, connect_timeout, data_timeout, retries, max_connections, init_commands" })}
           {:else}
-            예: max_connections, connect_timeout, retries, keepalive, rename, preserve_mtime.
+            {t("예: {names}.", { names: "max_connections, connect_timeout, retries, keepalive, rename, preserve_mtime" })}
           {/if}
         </p>
       </details>
     {/if}
     <ErrorBox error={formError} />
     <div class="row">
-      <button type="button" class="btn btn-quiet" onclick={() => dialog.close()}>취소</button>
-      <button class="btn btn-primary" disabled={busy}>{editing ? "저장" : "공유 폴더 추가"}</button>
+      <button type="button" class="btn btn-quiet" onclick={() => dialog.close()}>{t("취소")}</button>
+      <button class="btn btn-primary" disabled={busy}>{editing ? t("저장") : t("공유 폴더 추가")}</button>
     </div>
   </form>
 </dialog>
 
 <dialog bind:this={testDialog}>
   <form method="dialog">
-    <h2>{testing} 점검</h2>
+    <h2>{t("{name} 점검", { name: testing ?? "" })}</h2>
     {#if report === null}
-      <p class="loading">점검하는 중…</p>
+      <p class="loading">{t("점검하는 중…")}</p>
     {:else}
       <ul class="steps">
         {#each report.steps as st (st.step)}
           <li>
-            <span class="state" class:bad={!st.ok}>{STEP[st.step] ?? st.step}</span>
+            <span class="state" class:bad={!st.ok}>{STEP[st.step] ? t(STEP[st.step]) : st.step}</span>
             {#if st.message && !(offered && st.step === "host key")}<p class="hint">{st.message}</p>{/if}
           </li>
         {/each}
       </ul>
       {#if offered}
         <div class="trust">
-          <p>서버가 보낸 호스트 키</p>
+          <p>{t("서버가 보낸 호스트 키")}</p>
           <p class="mono">{offered}</p>
-          <p class="hint">원격 서버 관리자에게 받은 지문과 같은지 확인한 뒤 신뢰하세요. 같지 않으면 신뢰하지 마세요.</p>
+          <p class="hint">{t("원격 서버 관리자에게 받은 지문과 같은지 확인한 뒤 신뢰하세요. 같지 않으면 신뢰하지 마세요.")}</p>
         </div>
       {/if}
-      <p>{report.ok ? "이 폴더를 쓸 수 있습니다." : "이 폴더를 쓸 수 없습니다. 위 내용을 확인하세요."}</p>
+      <p>{report.ok ? t("이 폴더를 쓸 수 있습니다.") : t("이 폴더를 쓸 수 없습니다. 위 내용을 확인하세요.")}</p>
     {/if}
     <div class="row">
       {#if offered}
-        <button type="button" class="btn btn-quiet" disabled={trusting} onclick={trust}>이 키를 신뢰</button>
+        <button type="button" class="btn btn-quiet" disabled={trusting} onclick={trust}>{t("이 키를 신뢰")}</button>
       {/if}
-      <button class="btn btn-primary">닫기</button>
+      <button class="btn btn-primary">{t("닫기")}</button>
     </div>
   </form>
 </dialog>

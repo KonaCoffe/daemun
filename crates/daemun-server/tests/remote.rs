@@ -1,6 +1,5 @@
 //! M9: remote shares. An FTP server (libunftp, in process) and another Daemun server (as the
 //! SFTP remote) are mounted into an account and used through a real SFTP client.
-#![cfg(windows)]
 
 use std::sync::Arc;
 
@@ -234,6 +233,56 @@ async fn ftp_share_relays_files() {
     let mut rest = Vec::new();
     f.read_to_end(&mut rest).await.unwrap();
     assert_eq!(first.len() + rest.len(), 200_000);
+
+    follow_a_growing_log(&client, ftp_root.path()).await;
+}
+
+/// People following one log at once: a handle held open sees what is added (as
+/// `tail -f` does), and everyone reads the same lines, whether or not their reads
+/// were shared.
+async fn follow_a_growing_log(client: &SftpSession, remote_root: &std::path::Path) {
+    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let log = remote_root.join("equip.log");
+    std::fs::write(&log, b"line 0\n").unwrap();
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let mut f = client.open("/r/equip.log").await.unwrap();
+        let mut got = Vec::new();
+        f.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"line 0\n");
+        handles.push(f);
+    }
+    let mut expect = b"line 0\n".to_vec();
+    for n in 1..=3 {
+        let line = format!("line {n}\n");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(line.as_bytes())
+            .unwrap();
+        expect.extend_from_slice(line.as_bytes());
+        for f in &mut handles {
+            // The client remembers end-of-file until a seek; on the wire every read
+            // names its offset, as `tail -f` over SFTP sends it.
+            f.seek(std::io::SeekFrom::Current(0)).await.unwrap();
+            let mut more = Vec::new();
+            f.read_to_end(&mut more).await.unwrap();
+            assert_eq!(more, line.as_bytes());
+        }
+    }
+    // Reading again from the start, and stat through the open handle, see it all.
+    let f = &mut handles[0];
+    f.seek(std::io::SeekFrom::Start(0)).await.unwrap();
+    let mut all = Vec::new();
+    f.read_to_end(&mut all).await.unwrap();
+    assert_eq!(all, expect);
+    assert_eq!(
+        client.metadata("/r/equip.log").await.unwrap().size,
+        Some(expect.len() as u64)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -359,6 +408,27 @@ async fn ftps_share_needs_a_trusted_certificate() {
     add_user(&s, "bob", home.path(), vec![mount("/r", "pinned")]).await;
     let (_ssh, client) = sftp(s.port, "bob").await;
     exercise(&client, ftp_root.path()).await;
+
+    // Several downloads at once take several connections; each data connection must
+    // resume its own control connection's TLS session, which libunftp checks.
+    for i in 0..6 {
+        std::fs::write(
+            ftp_root.path().join(format!("p{i}.bin")),
+            vec![i as u8; 100_000],
+        )
+        .unwrap();
+    }
+    let client = std::sync::Arc::new(client);
+    let reads: Vec<_> = (0..6)
+        .map(|i| {
+            let c = client.clone();
+            tokio::spawn(async move { c.read(format!("/r/p{i}.bin")).await })
+        })
+        .collect();
+    for (i, r) in reads.into_iter().enumerate() {
+        assert_eq!(r.await.unwrap().unwrap(), vec![i as u8; 100_000]);
+    }
+    assert_eq!(client.read_dir("/r").await.unwrap().count(), 6);
 }
 
 /// An in-process FTP server on `port` (0 picks one), serving `root`.

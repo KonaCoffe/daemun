@@ -117,6 +117,7 @@ fn hello() -> Hello {
             perm: "rw".parse().unwrap(),
         }],
         shell: false,
+        direct_sftp: false,
     }
 }
 

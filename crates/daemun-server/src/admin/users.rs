@@ -3,6 +3,7 @@
 use daemun_core::api::{AdminError, AdminResult, Event, MountImport, NewUser, UserInfo, UserPatch};
 use daemun_core::config::Config;
 use daemun_core::mountcsv::{self, ImportReport};
+use daemun_core::reason::Reason;
 use daemun_core::shares::ShareDb;
 use daemun_core::size::ByteSize;
 use daemun_core::users::{self, Mount, UserDb};
@@ -39,10 +40,10 @@ impl AdminService {
         let name = user.name.clone();
         self.edit_users(move |db| {
             if db.get(&user.name).is_some() {
-                return Err(AdminError::Conflict(format!(
-                    "user '{}' already exists",
-                    user.name
-                )));
+                return Err(Reason::UserExists {
+                    name: user.name.clone(),
+                }
+                .into());
             }
             db.add(&user.name, &user.password, home, user.perm)?;
             db.set_shell(&user.name, user.shell)?;
@@ -74,7 +75,10 @@ impl AdminService {
         let target = name.to_string();
         self.edit_users(move |db| {
             if db.get(&target).is_none() {
-                return Err(AdminError::NotFound(format!("user '{target}'")));
+                return Err(Reason::UserNotFound {
+                    name: target.to_string(),
+                }
+                .into());
             }
             if let Some(pw) = &patch.password {
                 db.set_password(&target, pw)?;
@@ -133,10 +137,7 @@ impl AdminService {
         self.edit_users(move |db| {
             let plan = mountcsv::plan(&req.csv, &req.encoding, req.mode, db, &share);
             if !plan.report.errors.is_empty() {
-                return Err(AdminError::Conflict(
-                    "accounts or shared folders changed during the import; check the file again"
-                        .into(),
-                ));
+                return Err(Reason::ImportStale.into());
             }
             for (user, mounts) in &plan.mounts {
                 db.set_mounts(user, mounts)?;
@@ -165,7 +166,10 @@ impl AdminService {
         if let Some(u) = user
             && db.get(u).is_none()
         {
-            return Err(AdminError::NotFound(format!("user '{u}'")));
+            return Err(Reason::UserNotFound {
+                name: u.to_string(),
+            }
+            .into());
         }
         Ok(mountcsv::export(&db, user))
     }
@@ -181,7 +185,10 @@ impl AdminService {
             .join(",");
         self.edit_users(move |db| {
             if db.get(&target).is_none() {
-                return Err(AdminError::NotFound(format!("user '{target}'")));
+                return Err(Reason::UserNotFound {
+                    name: target.to_string(),
+                }
+                .into());
             }
             db.set_mounts(&target, &mounts)?;
             Ok(())
@@ -196,7 +203,10 @@ impl AdminService {
         let target = name.to_string();
         self.edit_users(move |db| {
             if db.get(&target).is_none() {
-                return Err(AdminError::NotFound(format!("user '{target}'")));
+                return Err(Reason::UserNotFound {
+                    name: target.to_string(),
+                }
+                .into());
             }
             db.remove(&target)?;
             Ok(())
@@ -220,7 +230,7 @@ impl AdminService {
             ))
         })
         .await
-        .map_err(|e| AdminError::Internal(e.to_string()))??;
+        .map_err(|e| AdminError::Internal(e.to_string().into()))??;
         {
             let mut live = self.config.write().expect("config lock poisoned");
             cfg.server = live.server.clone();
@@ -264,7 +274,7 @@ impl AdminService {
             Ok::<_, AdminError>(db)
         })
         .await
-        .map_err(|e| AdminError::Internal(e.to_string()))??;
+        .map_err(|e| AdminError::Internal(e.to_string().into()))??;
         self.state.replace_users(db);
         self.state.emit(Event::UsersChanged);
         Ok(())
@@ -284,10 +294,10 @@ pub(super) fn check_mounts(shares: &ShareDb, mounts: &[Mount]) -> AdminResult<Ve
     let mounts = users::normalize_mounts(mounts).map_err(invalid)?;
     for m in &mounts {
         if shares.get(&m.share).is_none() {
-            return Err(AdminError::Invalid(format!(
-                "share '{}' does not exist",
-                m.share
-            )));
+            return Err(Reason::MountShareMissing {
+                share: m.share.clone(),
+            }
+            .into());
         }
     }
     Ok(mounts)
@@ -299,7 +309,7 @@ pub(super) fn quota_setting(q: Option<ByteSize>) -> Option<ByteSize> {
 }
 
 pub(super) fn invalid(e: anyhow::Error) -> AdminError {
-    AdminError::Invalid(e.to_string())
+    AdminError::invalid(e)
 }
 
 fn audit(op: &str, user: &str) {

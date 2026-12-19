@@ -134,16 +134,11 @@ async fn jump_to_agents_only() {
         std::fs::read(data.path().join("a.txt")).unwrap(),
         b"changed"
     );
-    // A command reaches the agent: shells run on Windows only, so here it gets as far as
-    // starting it (127); a refusal would be a channel failure instead.
+    // A command reaches the agent and runs there; a refusal would be a channel failure.
     let (code, err) = exec(&inner, "hostname")
         .await
         .expect("the agent refused the shell");
-    if cfg!(windows) {
-        assert_eq!(code, 0, "{err}");
-    } else {
-        assert_eq!(code, 127, "{err}");
-    }
+    assert_eq!(code, 0, "{err}");
 
     // The agent did not allow shells (no --shell): refused there, whatever ops may do.
     let inner2 = second_hop(&d, &ops, "srv02", "ops").await.unwrap();

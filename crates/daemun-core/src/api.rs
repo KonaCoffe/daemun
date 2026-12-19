@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::perm::Perm;
+use crate::reason::{Kind, Reason};
 use crate::shares::ShareKind;
 use crate::size::ByteSize;
 use crate::users::Mount;
@@ -25,6 +26,85 @@ pub struct Status {
     /// The last self-update (§22), if there was one.
     #[serde(default)]
     pub last_update: Option<crate::update::UpdateSummary>,
+    /// What the server runs on, so the console can word its hints (§25). Servers before
+    /// this field ran on Windows only.
+    #[serde(default)]
+    pub platform: Platform,
+    /// Running inside a container (Docker, Podman), where the image is updated instead.
+    #[serde(default)]
+    pub container: bool,
+    /// The data folder this server uses (config, accounts, keys).
+    #[serde(default)]
+    pub data_dir: String,
+}
+
+/// The two kinds of files kept by day in the data folder (§7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogKind {
+    /// `audit/`: who did what. Its own pruning is audited.
+    Audit,
+    /// `logs/`: everything the server said.
+    Server,
+}
+
+/// Files of one kind on disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogUsage {
+    pub files: usize,
+    pub bytes: u64,
+    /// The oldest day kept, `YYYY-MM-DD` (UTC).
+    pub oldest: Option<String>,
+    /// Days kept by the cleanup, 0 for ever.
+    pub keep_days: u32,
+    /// MB kept in all by the cleanup, 0 for no limit.
+    #[serde(default)]
+    pub max_mb: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogStorage {
+    pub audit: LogUsage,
+    pub server: LogUsage,
+}
+
+/// What a cleanup removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneResult {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    #[default]
+    Windows,
+    Linux,
+    Macos,
+    /// Another Unix system.
+    Unix,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        if cfg!(windows) {
+            Platform::Windows
+        } else if cfg!(target_os = "linux") {
+            Platform::Linux
+        } else if cfg!(target_os = "macos") {
+            Platform::Macos
+        } else {
+            Platform::Unix
+        }
+    }
+}
+
+/// True inside a Docker or Podman container (they leave these marker files).
+pub fn in_container() -> bool {
+    !cfg!(windows)
+        && (std::path::Path::new("/.dockerenv").exists()
+            || std::path::Path::new("/run/.containerenv").exists())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,26 +458,185 @@ pub struct AgentInfo {
     pub enroll_expires_unix: Option<u64>,
 }
 
+/// A failed admin request. On the wire (control pipe and web API) it is
+/// `{"code", "message", "reason"?, "params"?}`: `code` is the kind below, `message` is English
+/// for the CLI and logs, and `reason`/`params` are the stable code the web console translates
+/// (`crate::reason`, docs/DESIGN.md §26). Readers that know only `code` and `message` still work.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
-#[serde(tag = "code", content = "message", rename_all = "snake_case")]
+#[serde(into = "WireError", from = "WireError")]
 pub enum AdminError {
     #[error("not found: {0}")]
-    NotFound(String),
+    NotFound(Detail),
     #[error("conflict: {0}")]
-    Conflict(String),
+    Conflict(Detail),
     #[error("invalid: {0}")]
-    Invalid(String),
+    Invalid(Detail),
     #[error("forbidden: {0}")]
-    Forbidden(String),
+    Forbidden(Detail),
     #[error("not implemented yet: {0}")]
-    NotImplemented(String),
+    NotImplemented(Detail),
     #[error("{0}")]
-    Internal(String),
+    Internal(Detail),
+}
+
+/// The English message of an `AdminError`, and its reason when it has one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Detail {
+    pub message: String,
+    pub reason: Option<Reason>,
+}
+
+impl std::fmt::Display for Detail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for Detail {
+    fn from(message: String) -> Self {
+        Detail {
+            message,
+            reason: None,
+        }
+    }
+}
+
+impl From<&str> for Detail {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl AdminError {
+    /// The English message without the kind in front.
+    pub fn message(&self) -> &str {
+        &self.detail().message
+    }
+
+    pub fn reason(&self) -> Option<&Reason> {
+        self.detail().reason.as_ref()
+    }
+
+    fn detail(&self) -> &Detail {
+        match self {
+            AdminError::NotFound(d)
+            | AdminError::Conflict(d)
+            | AdminError::Invalid(d)
+            | AdminError::Forbidden(d)
+            | AdminError::NotImplemented(d)
+            | AdminError::Internal(d) => d,
+        }
+    }
+
+    /// `e` as a bad request, unless a reason inside it says what kind it is.
+    pub fn invalid(e: anyhow::Error) -> Self {
+        match e.downcast_ref::<Reason>() {
+            Some(r) => AdminError::with_message(r.clone(), format!("{e:#}")),
+            None => AdminError::Invalid(e.to_string().into()),
+        }
+    }
+
+    /// The error for `reason` with another English message (one with more context).
+    pub fn with_message(reason: Reason, message: String) -> Self {
+        let kind = reason.kind();
+        let d = Detail {
+            message,
+            reason: Some(reason),
+        };
+        match kind {
+            Kind::NotFound => AdminError::NotFound(d),
+            Kind::Conflict => AdminError::Conflict(d),
+            Kind::Invalid => AdminError::Invalid(d),
+            Kind::Forbidden => AdminError::Forbidden(d),
+        }
+    }
+}
+
+impl From<Reason> for AdminError {
+    fn from(r: Reason) -> Self {
+        let message = r.to_string();
+        AdminError::with_message(r, message)
+    }
 }
 
 impl From<anyhow::Error> for AdminError {
     fn from(e: anyhow::Error) -> Self {
-        AdminError::Internal(format!("{e:#}"))
+        match e.downcast_ref::<Reason>() {
+            Some(r) => AdminError::with_message(r.clone(), format!("{e:#}")),
+            None => AdminError::Internal(format!("{e:#}").into()),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ErrorCode {
+    NotFound,
+    Conflict,
+    Invalid,
+    Forbidden,
+    NotImplemented,
+    Internal,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireError {
+    code: ErrorCode,
+    message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    params: Option<serde_json::Value>,
+}
+
+impl From<AdminError> for WireError {
+    fn from(e: AdminError) -> Self {
+        let (code, d) = match e {
+            AdminError::NotFound(d) => (ErrorCode::NotFound, d),
+            AdminError::Conflict(d) => (ErrorCode::Conflict, d),
+            AdminError::Invalid(d) => (ErrorCode::Invalid, d),
+            AdminError::Forbidden(d) => (ErrorCode::Forbidden, d),
+            AdminError::NotImplemented(d) => (ErrorCode::NotImplemented, d),
+            AdminError::Internal(d) => (ErrorCode::Internal, d),
+        };
+        let mut tagged = d
+            .reason
+            .and_then(|r| serde_json::to_value(r).ok())
+            .unwrap_or_default();
+        WireError {
+            code,
+            message: d.message,
+            reason: tagged
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            params: tagged.get_mut("params").map(std::mem::take),
+        }
+    }
+}
+
+impl From<WireError> for AdminError {
+    fn from(w: WireError) -> Self {
+        // A reason this build does not know (a newer server) is dropped; the message stays.
+        let reason = w.reason.and_then(|reason| {
+            let mut tagged = serde_json::json!({ "reason": reason });
+            if let Some(p) = w.params {
+                tagged["params"] = p;
+            }
+            serde_json::from_value::<Reason>(tagged).ok()
+        });
+        let d = Detail {
+            message: w.message,
+            reason,
+        };
+        match w.code {
+            ErrorCode::NotFound => AdminError::NotFound(d),
+            ErrorCode::Conflict => AdminError::Conflict(d),
+            ErrorCode::Invalid => AdminError::Invalid(d),
+            ErrorCode::Forbidden => AdminError::Forbidden(d),
+            ErrorCode::NotImplemented => AdminError::NotImplemented(d),
+            ErrorCode::Internal => AdminError::Internal(d),
+        }
     }
 }
 
@@ -461,4 +700,40 @@ pub struct LogLevelInfo {
     pub until_unix: Option<u64>,
     /// False when the server's logging cannot be changed (tests, embedded use).
     pub changeable: bool,
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn errors_carry_their_reason_over_the_wire_and_back() {
+        let e = AdminError::from(Reason::UserNotFound { name: "bob".into() });
+        let json = serde_json::to_value(&e).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "code": "not_found",
+                "message": "no such user 'bob'",
+                "reason": "user_not_found",
+                "params": {"name": "bob"},
+            })
+        );
+        assert_eq!(serde_json::from_value::<AdminError>(json).unwrap(), e);
+        // A reason from a newer server is dropped, the rest stays.
+        let newer = serde_json::json!({"code": "conflict", "message": "m", "reason": "brand_new"});
+        let e = serde_json::from_value::<AdminError>(newer).unwrap();
+        assert_eq!(e, AdminError::Conflict("m".into()));
+    }
+
+    #[test]
+    fn reasons_inside_anyhow_errors_keep_their_kind() {
+        let e: anyhow::Error = Reason::ShareExists { name: "pub".into() }.into();
+        let e = AdminError::invalid(e.context("adding a share"));
+        assert!(matches!(e, AdminError::Conflict(_)), "{e:?}");
+        assert_eq!(
+            e.reason(),
+            Some(&Reason::ShareExists { name: "pub".into() })
+        );
+    }
 }
