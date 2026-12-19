@@ -94,7 +94,7 @@ CC_x86_64_pc_windows_gnu=clang CFLAGS_x86_64_pc_windows_gnu="--target=x86_64-w64
 ## 다국어 (DESIGN §26)
 
 - CLI 출력, 서버 로그, API 오류의 `message`는 영어. 웹 콘솔만 다국어다(한국어 기본, 영어 내장, `<데이터 폴더>/i18n/*.json` 추가 팩).
-- 웹 콘솔 문구는 한국어 원문을 키로 `t("…")`/`parts("…")`에 넣는다(`web/src/i18n/index.svelte.ts`). 마크업 글자·속성값·템플릿 문자열에 한국어를 직접 쓰지 않는다. 새 문구는 `crates/daemun-web/i18n/en.<묶음>.json`에 영어를 더한다. `npm run check`(`scripts/check-i18n.mjs`)가 빠짐과 안 쓰는 문구를 잡는다.
+- 웹 콘솔 문구는 한국어 원문을 키로 `t("…")`/`parts("…")`에 넣는다(`web/src/i18n/index.svelte.ts`). 마크업 글자·속성값·템플릿 문자열에 한국어를 직접 쓰지 않는다. 같은 한국어가 자리마다 다른 영어가 돼야 하면 `tx("문맥", "…")`(팩 키 `"문맥|…"`). 새 문구는 `crates/daemun-web/i18n/en.<묶음>.json`에 영어를 더한다. `npm run check`(`scripts/check-i18n.mjs`)가 빠짐과 안 쓰는 문구를 잡는다.
 - 관리 작업 오류는 문자열 대신 `daemun_core::reason::Reason`으로 만든다(`Err(Reason::X { .. }.into())`). 새 사유를 더하면 `web/src/api.ts`의 `Reason`과 `web/src/lib/errors.ts`의 문구도 더한다(`the_console_knows_every_reason` 테스트, TS 타입 검사). 코드 이름은 API라 바꾸거나 다시 쓰지 않는다.
 - 커밋 메시지는 접두어 없이 바뀐 동작을 문장으로 쓴다(예: "The control pipe must be ours on both ends").
 - `unsafe` 블록에는 `// SAFETY:` 주석을 단다.

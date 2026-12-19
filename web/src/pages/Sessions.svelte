@@ -5,7 +5,7 @@
   import { say } from "../lib/toast.svelte";
   import ErrorBox from "../lib/ErrorBox.svelte";
   import Confirm from "../lib/Confirm.svelte";
-  import { t } from "../i18n/index.svelte";
+  import { t, tx } from "../i18n/index.svelte";
   import emptyImg from "../assets/empty-sessions.webp";
 
   let error: unknown = $state(null);
@@ -48,7 +48,7 @@
   <div class="tbl-wrap">
     <table>
       <thead>
-        <tr><th>{t("계정")}</th><th>{t("주소")}</th><th>{t("접속 시각")}</th><th class="num">{t("받음")}</th><th class="num">{t("보냄")}</th><th><span class="sr-only">{t("동작")}</span></th></tr>
+        <tr><th>{tx("field", "계정")}</th><th>{t("주소")}</th><th>{t("접속 시각")}</th><th class="num">{t("받음")}</th><th class="num">{t("보냄")}</th><th><span class="sr-only">{t("동작")}</span></th></tr>
       </thead>
       <tbody>
         {#each app.sessions as x (x.id)}

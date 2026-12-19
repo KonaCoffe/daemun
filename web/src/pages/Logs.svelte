@@ -5,7 +5,7 @@
   import { say } from "../lib/toast.svelte";
   import ErrorBox from "../lib/ErrorBox.svelte";
   import LogKeeping from "../lib/LogKeeping.svelte";
-  import { t, parts } from "../i18n/index.svelte";
+  import { t, tx, parts } from "../i18n/index.svelte";
 
   const KEEP = 5000;
 
@@ -201,7 +201,7 @@
     </select>
   </div>
   <div class="field">
-    <label for="lgUser">{t("계정")}</label>
+    <label for="lgUser">{tx("field", "계정")}</label>
     <select id="lgUser" bind:value={user}>
       <option value="">{t("모두")}</option>
       {#each users as u (u.name)}<option value={u.name}>{u.name}</option>{/each}

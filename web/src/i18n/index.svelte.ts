@@ -5,6 +5,8 @@
 //                                    chosen by n (Intl.PluralRules)
 //   parts("…{cmd}…")                 splits around placeholders that are not in params, so a
 //                                    template can put markup (<code>, a link) there without {@html}
+//   tx("column", "계정")             the same Korean where another language needs other words:
+//                                    the pack key is "column|계정"; without it, as t("계정")
 // The server sends the packs: GET /i18n/langs.json and /i18n/<lang>.json, built in or from
 // <data folder>/i18n/*.json. Korean needs no pack. A message missing from a pack shows in
 // English, and failing that in the Korean source.
@@ -91,10 +93,15 @@ function pick(m: Message | undefined, params: Params | undefined, lang: string):
   return m[form] ?? m.other;
 }
 
-function raw(source: string, params?: Params): string {
+function raw(source: string, params?: Params, context?: string): string {
   const lang = i18n.lang; // read first: makes every caller reactive to the language
   if (lang === SOURCE) return source;
-  return pick(dict[source], params, lang) ?? pick(fallback[source], params, FALLBACK) ?? source;
+  const keys = context ? [`${context}|${source}`, source] : [source];
+  for (const k of keys) {
+    const hit = pick(dict[k], params, lang) ?? pick(fallback[k], params, FALLBACK);
+    if (hit !== undefined) return hit;
+  }
+  return source;
 }
 
 function fill(s: string, params?: Params): string {
@@ -105,6 +112,11 @@ function fill(s: string, params?: Params): string {
 /** `source` (the Korean text) in the current language, placeholders filled. */
 export function t(source: string, params?: Params): string {
   return fill(raw(source, params), params);
+}
+
+/** `source` as used in `context` (a short ASCII word such as "column"), placeholders filled. */
+export function tx(context: string, source: string, params?: Params): string {
+  return fill(raw(source, params, context), params);
 }
 
 export type Part = { text: string; slot?: undefined } | { slot: string; text?: undefined };

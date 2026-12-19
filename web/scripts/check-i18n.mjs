@@ -4,6 +4,7 @@
 // - the English pack (crates/daemun-web/i18n/en.*.json) has every such key, with the same
 //   {placeholders} in each form;
 // - the English pack has no key the console no longer uses.
+// tx("context", "…") keys are "context|…" in the pack.
 // A line that holds `i18n-ignore` is skipped (e.g. a language's own name). Exits with 1 on a miss.
 
 import { readFileSync, readdirSync, statSync } from "node:fs";
@@ -78,9 +79,15 @@ for (const file of walk(src)) {
     if (svelte && /<\/script>/.test(line)) inScript = false;
     if (original[n].includes("i18n-ignore") || !HANGUL.test(line)) return;
     let rest = line;
-    for (const m of line.matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
+    for (const m of line.matchAll(/\btx\(\s*"([\w-]+)",\s*"((?:[^"\\]|\\.)*)"/g)) {
+      const key = `${m[1]}|${JSON.parse(`"${m[2]}"`)}`;
+      if (!used.has(key)) used.set(key, at);
+      rest = rest.replace(m[0], "");
+    }
+    const scan = rest;
+    for (const m of scan.matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
       if (!HANGUL.test(m[1])) continue;
-      if (markup && /=\s*$/.test(line.slice(0, m.index))) {
+      if (markup && /=\s*$/.test(scan.slice(0, m.index))) {
         problems.push(`${at}: Korean attribute value; use attr={t("…")}: "${m[1]}"`);
       } else {
         const key = JSON.parse(`"${m[1]}"`);
@@ -99,7 +106,7 @@ for (const f of readdirSync(packDir).filter((f) => /^en\..*json$/.test(f)).sort(
 for (const [key, at] of used) {
   const v = pack[key];
   if (v === undefined) problems.push(`${at}: the English pack has no message for "${key}"`);
-  else if (forms(v).some((f) => holes(f) !== holes(key)))
+  else if (forms(v).some((f) => holes(f) !== holes(key.replace(/^[\w-]+\|/, ""))))
     problems.push(`${at}: English message for "${key}" has other {placeholders}`);
 }
 for (const key of Object.keys(pack)) {

@@ -1286,6 +1286,7 @@ The admin console can switch between Korean (the default) and English, and langu
 
 - The console is written in Korean and looks up other languages by that Korean text (gettext style). Korean needs no pack.
   - `t("계정")`, `t("{name} 계정을 지웠습니다", { name })`. Counts use the `n` parameter and plural forms (`{"one": "...", "other": "..."}`, `Intl.PluralRules` categories).
+  - When the same Korean needs different English in different places, use `tx("context", "계정")`. The pack key is `"context|계정"`; without it, the `t("계정")` message is used (gettext's msgctxt). The menu's "계정" is Accounts, `field|계정` in table headers and filters is Account, and audit log action names are `event|…` (what happened, such as Signed in or Folder created).
   - When a `<code>` or link sits inside a sentence, `parts("… {cmd} …")` splits it so the element goes in that slot. `{@html}` is not used.
   - The runtime is `web/src/i18n/index.svelte.ts`. Every `t()` reads the current language state, so changing the language redraws in place without reloading.
 - A language pack is one JSON file per language.
