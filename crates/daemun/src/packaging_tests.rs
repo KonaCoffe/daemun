@@ -99,6 +99,21 @@ fn packages_install_the_unit_where_service_looks_for_it() {
     }
 }
 
+/// WiX reads `wix/main.wxs` as strict XML in its declared windows-1252: an XML comment
+/// cannot hold `--`, and a byte outside ASCII would be read as another character.
+#[test]
+fn msi_source_is_plain_xml() {
+    let wxs = read("crates/daemun/wix/main.wxs");
+    assert!(wxs.is_ascii(), "wix/main.wxs has characters outside ASCII");
+    for comment in wxs.split("<!--").skip(1) {
+        let (body, _) = comment.split_once("-->").expect("an XML comment is closed");
+        assert!(
+            !body.contains("--") && !body.ends_with('-'),
+            "an XML comment in wix/main.wxs holds `--`: {body}"
+        );
+    }
+}
+
 /// `wix/main.wxs` repeats what `service install` sets through the SCM API.
 #[test]
 fn msi_service_matches_service_install() {
