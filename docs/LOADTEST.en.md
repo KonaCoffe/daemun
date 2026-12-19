@@ -303,5 +303,5 @@ the CPU on Windows. Past 120 users the two latencies come close, because the FTP
 
 - When the analyst emulator disconnects at the end of a stage, a `russh_sftp::server: I/O: broken pipe` warning is left per user. These are not errors during the test.
 - From 480 users on, `russh_cryptovec ... VirtualLock: locked page limit reached (256 pages)` appeared. The limit for locking SSH key
-  buffers in memory was exceeded; nothing stops working, but those buffers can reach the page file.
+  buffers in memory (`russh-cryptovec`'s 256 pages) was exceeded; nothing stops working, but those buffers can reach the page file. What to do is in PERFORMANCE §7.
 - On the equipment side every TLS session after the first was resumed (§4.2).

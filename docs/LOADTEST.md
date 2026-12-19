@@ -302,5 +302,5 @@ Mac(§4.3, §7)과 비교하면 기준 조건에서 한 번 확인(poll99)이 Wi
 
 - 단계가 끝날 때 사용자 흉내가 연결을 끊으면 `russh_sftp::server: I/O: broken pipe` 경고가 사용자 수만큼 남는다. 시험 중 오류가 아니다.
 - 사용자 480명 이상에서 `russh_cryptovec ... VirtualLock: locked page limit reached (256 pages)` 경고가 났다. SSH 키 버퍼를
-  메모리에 잠그는 한도를 넘은 것으로, 동작에는 지장이 없지만 그 버퍼는 페이지 파일에 쓰일 수 있다.
+  메모리에 잠그는 `russh-cryptovec`의 한도(256페이지)를 넘은 것으로, 동작에는 지장이 없지만 그 버퍼는 페이지 파일에 쓰일 수 있다. 대처는 PERFORMANCE §7.
 - 설비 쪽 TLS는 첫 연결 뒤 모두 세션 재개였다(§4.2).
