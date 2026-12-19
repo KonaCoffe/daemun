@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "daemun"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -859,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "daemun-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -881,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "daemun-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "daemun-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "daemun-core",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "daemun-setup"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "daemun-core",
  "egui",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "daemun-web"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
