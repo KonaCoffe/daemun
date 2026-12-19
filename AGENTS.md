@@ -13,7 +13,7 @@ cd web && npm ci && npm run build && cd ..   # release 빌드 전에 필수 (web
 cargo build --release                        # target/release/daemun, daemun-agent
 cargo run -p daemun -- --data-dir /tmp/daemun-dev run --port 2299
 
-# CI와 같은 검사 (.github/workflows/ci.yml, Windows·Ubuntu·macOS 매트릭스 + docker 작업)
+# CI와 같은 검사 (.github/workflows/ci.yml: develop PR은 Ubuntu만, release PR은 Windows·Ubuntu·macOS + docker, 태그는 패키징만. DESIGN §14)
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked --no-fail-fast
