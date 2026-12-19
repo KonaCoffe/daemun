@@ -1,6 +1,7 @@
 # docs/DESIGN.md §14: checks every push and pull request that touches more than docs (Markdown,
-# docs/, design/, LICENSE); a v* tag always runs, builds the release
-# zip and attaches it to a draft GitHub release, which a maintainer reviews and publishes.
+# docs/, design/, LICENSE); a v* tag always runs, builds the release zip, MSI, setup.exe,
+# .deb and .rpm and attaches them to a draft GitHub release, which a maintainer reviews and
+# publishes.
 name: ci
 
 on:
@@ -97,6 +98,19 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: packaging/scripts/package.sh --tag "$TAG"
+      # The MSI and setup.exe (§14.3) from the exes package.sh staged. WiX v3 is the binaries
+      # zip from the WiX project's own release, unpacked here; no installer, no admin rights.
+      - name: installers
+        shell: pwsh
+        run: |
+          cargo install cargo-wix --version 0.3.9 --locked
+          $dir = "$env:RUNNER_TEMP\wix314"
+          Invoke-WebRequest https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip -OutFile "$env:RUNNER_TEMP\wix.zip"
+          Expand-Archive "$env:RUNNER_TEMP\wix.zip" -DestinationPath "$dir\bin"
+          "WIX=$dir\" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: msi and setup.exe
+        shell: bash
+        run: packaging/scripts/installer.sh
       - name: draft release
         shell: bash
         env:
@@ -107,4 +121,37 @@ jobs:
           if [ -f "$notes" ]; then body=(--notes-file "$notes"); else body=(--generate-notes); fi
           gh release create "$TAG" --draft --verify-tag \
             --title "Daemun $TAG" "${body[@]}" \
-            dist/*.zip dist/*.sha256
+            dist/*.zip dist/*.sha256 dist/*.msi dist/*-setup.exe
+
+  # .deb and .rpm (§14.3), added to the draft the release job made. Built on the runner's
+  # Ubuntu, so they need its glibc or newer; build on the oldest distribution to support.
+  linux-packages:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+      - name: build
+        run: |
+          (cd web && npm ci --no-audit --no-fund && npm run build)
+          cargo build --release --locked -p daemun -p daemun-agent
+          cargo deb -p daemun --no-build
+          cargo generate-rpm -p crates/daemun
+          dpkg-deb --info target/debian/*.deb
+      - name: add to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" target/debian/*.deb target/generate-rpm/*.rpm

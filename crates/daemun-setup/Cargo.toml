@@ -1,0 +1,25 @@
+[package]
+name = "daemun-setup"
+description = "Windows setup program: asks for the settings and runs the MSI it carries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[build-dependencies]
+embed-manifest = "1.5"
+
+# Everything is Windows-only: elsewhere the crate builds a stub, so the workspace builds on
+# every OS. egui draws on the CPU (softbuffer), since servers and VMs often have no GPU.
+# No `default_fonts`: the text uses Windows' own fonts (Segoe UI, Malgun Gothic).
+[target.'cfg(windows)'.dependencies]
+daemun-core.workspace = true
+egui = { version = "0.38.0", default-features = false }
+egui-winit = { version = "0.38.0", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+rfd = "0.18.0"
+softbuffer = { version = "0.4.8", default-features = false }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+windows-sys = { workspace = true, features = ["Win32_System_ApplicationInstallationAndServicing", "Win32_UI_WindowsAndMessaging"] }

@@ -42,7 +42,8 @@ esac
 meta="$(cargo metadata --no-deps --format-version 1 --manifest-path "$root/Cargo.toml")"
 read_meta() { node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const m=JSON.parse(s);$1})" <<<"$meta"; }
 version="$(read_meta 'console.log(m.packages.find(p=>p.name==="daemun").version)')"
-bins="$(read_meta 'const w=new Set(m.workspace_members);for(const p of m.packages)if(w.has(p.id))for(const t of p.targets)if(t.kind.includes("bin"))console.log(t.name)')"
+# daemun-setup is not one of them: it carries the MSI and is built by installer.sh.
+bins="$(read_meta 'const w=new Set(m.workspace_members);for(const p of m.packages)if(w.has(p.id)&&p.name!=="daemun-setup")for(const t of p.targets)if(t.kind.includes("bin"))console.log(t.name)')"
 
 # Version rule (§14.1).
 if [ -n "$tag" ]; then
@@ -71,7 +72,7 @@ echo "== web console"
 (cd "$root/web" && npm ci --no-audit --no-fund && npm run build)
 
 echo "== cargo build --release --target $target"
-(cd "$root" && cargo build --release --locked --workspace --bins --target "$target")
+(cd "$root" && cargo build --release --locked --workspace --exclude daemun-setup --bins --target "$target")
 
 for bin in $bins; do
   cp "$root/target/$target/release/$bin.exe" "$stage/"

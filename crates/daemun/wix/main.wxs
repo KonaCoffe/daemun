@@ -1,0 +1,142 @@
+<?xml version='1.0' encoding='windows-1252'?>
+<!--
+  Daemun MSI (WiX Toolset v3, built with cargo-wix): docs/DESIGN.md §14.3.
+
+      cargo wix -p daemun --no-build
+
+  Registers the Daemun service the way `daemun service install` does
+  (crates/daemun/src/service.rs); a test (crates/daemun/src/packaging_tests.rs) checks
+  that the service settings below still match that code.
+
+  - Program Files\Daemun\daemun.exe and daemun-agent.exe; the folder is added to the
+    system PATH, so `daemun ...` works in a new elevated terminal.
+  - Service Daemun ("Daemun SSH/SFTP Server"), automatic start, LocalSystem, restart after
+    5 s, 5 s, then 60 s on failure (count reset after a day, also for a non-crash exit);
+    `service run` without data-dir, so it uses the default %ProgramData%\Daemun, the same
+    folder the CLI finds without flags. Started after install and upgrade.
+  - `daemun install-config` locks %ProgramData%\Daemun to SYSTEM and Administrators
+    (acl::secure_data_dir; it refuses a folder a standard user planted files in, which
+    fails the install) and writes config.toml when it is missing, from the public
+    properties DAEMUN_PORT, DAEMUN_WEB (address:port or off), DAEMUN_WEB_CERT and
+    DAEMUN_WEB_KEY. An existing file changes only with DAEMUN_UPDATE=1, so repairs and
+    upgrades keep it. setup.exe passes these properties.
+  - Uninstall removes the program, the service and Daemun's firewall rules (group
+    Daemun, which the server keeps in step with its port), and keeps the data folder:
+    config, accounts, host keys, logs. An upgrade keeps the rules too.
+-->
+
+<?if $(sys.BUILDARCH) = x64 or $(sys.BUILDARCH) = arm64 ?>
+    <?define PlatformProgramFilesFolder = 'ProgramFiles64Folder' ?>
+<?else ?>
+    <?define PlatformProgramFilesFolder = 'ProgramFilesFolder' ?>
+<?endif ?>
+
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+
+    <Product
+        Id='*'
+        Name='Daemun'
+        UpgradeCode='57EC2426-46C9-4D42-A968-4A04BB7C64B7'
+        Manufacturer='Daemun'
+        Language='1033'
+        Codepage='1252'
+        Version='$(var.Version)'>
+
+        <!-- 500: MsiServiceConfig needs Windows Installer 5. -->
+        <Package Id='*'
+            Keywords='Installer'
+            Description='Daemun SSH/SFTP server'
+            Manufacturer='Daemun'
+            InstallerVersion='500'
+            Languages='1033'
+            Compressed='yes'
+            InstallScope='perMachine'
+            SummaryCodepage='1252' />
+
+        <MajorUpgrade
+            Schedule='afterInstallInitialize'
+            AllowSameVersionUpgrades='yes'
+            DowngradeErrorMessage='A newer version of [ProductName] is already installed. Setup will now exit.' />
+
+        <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' />
+
+        <Property Id='ARPNOMODIFY' Value='1' />
+        <Property Id='DAEMUN_PORT' Secure='yes' />
+        <Property Id='DAEMUN_WEB' Secure='yes' />
+        <Property Id='DAEMUN_WEB_CERT' Secure='yes' />
+        <Property Id='DAEMUN_WEB_KEY' Secure='yes' />
+        <Property Id='DAEMUN_UPDATE' Secure='yes' />
+
+        <Directory Id='TARGETDIR' Name='SourceDir'>
+            <Directory Id='$(var.PlatformProgramFilesFolder)' Name='PFiles'>
+                <Directory Id='APPLICATIONFOLDER' Name='Daemun'>
+                    <Component Id='Binary' Guid='6C5109CB-F438-45FB-9BD3-110FD80F751E'>
+                        <File Id='DaemunExe' Name='daemun.exe' DiskId='1'
+                            Source='$(var.CargoTargetBinDir)\daemun.exe' KeyPath='yes' />
+
+                        <ServiceInstall Id='DaemunService'
+                            Name='Daemun'
+                            DisplayName='Daemun SSH/SFTP Server'
+                            Description='Self-hosted SSH/SFTP server with its own accounts.'
+                            Type='ownProcess'
+                            Start='auto'
+                            ErrorControl='normal'
+                            Account='LocalSystem'
+                            Arguments='service run'
+                            Vital='yes'>
+                            <!-- Recovery also for an exit with an error code, as
+                                 set_failure_actions_on_non_crash_failures(true). -->
+                            <ServiceConfig
+                                FailureActionsWhen='failedToStopOrReturnedError'
+                                OnInstall='yes'
+                                OnReinstall='yes' />
+                        </ServiceInstall>
+
+                        <!-- Stop before files are replaced or removed; unregister on uninstall
+                             (a major upgrade removes the old version first, then registers again). -->
+                        <ServiceControl Id='DaemunStop' Name='Daemun' Stop='both' Remove='uninstall' Wait='yes' />
+                        <!-- Start after install and upgrade without failing the install if the
+                             service cannot start (a port in use, say); setup.exe checks it. -->
+                        <ServiceControl Id='DaemunStart' Name='Daemun' Start='install' Wait='no' />
+
+                        <Environment Id='Path' Name='PATH' Value='[APPLICATIONFOLDER]' Action='set'
+                            Part='last' Permanent='no' System='yes' />
+                    </Component>
+                    <Component Id='AgentBinary' Guid='46FB86CA-648D-4C43-8CDE-AB4F7D613476'>
+                        <!-- Not run here: `daemun agent update` sends it to the agents. -->
+                        <File Id='AgentExe' Name='daemun-agent.exe' DiskId='1'
+                            Source='$(var.CargoTargetBinDir)\daemun-agent.exe' KeyPath='yes' />
+                    </Component>
+                </Directory>
+            </Directory>
+        </Directory>
+
+        <!-- Every command runs through WixQuietExec64, which opens no console window. -->
+        <!-- Recovery actions. WiX 3's ServiceConfigFailureActions writes the action names as
+             text, which ICE102 rejects, so sc.exe sets them after the service is registered. -->
+        <SetProperty Id='DaemunRecovery' Sequence='execute' Before='DaemunRecovery'
+            Value='"[SystemFolder]sc.exe" failure Daemun reset= 86400 actions= restart/5000/restart/5000/restart/60000' />
+        <CustomAction Id='DaemunRecovery' BinaryKey='WixCA' DllEntry='WixQuietExec64' Execute='deferred' Impersonate='no' Return='check' />
+        <!-- crates/daemun/src/installer.rs. A trailing | keeps a path's last backslash from
+             escaping the quote. Runs before StartServices, as SYSTEM. -->
+        <SetProperty Id='DaemunConfig' Sequence='execute' Before='DaemunConfig'
+            Value='"[#DaemunExe]" install-config "port=[DAEMUN_PORT]" "web=[DAEMUN_WEB]" "cert=[DAEMUN_WEB_CERT]|" "key=[DAEMUN_WEB_KEY]|" "update=[DAEMUN_UPDATE]"' />
+        <CustomAction Id='DaemunConfig' BinaryKey='WixCA' DllEntry='WixQuietExec64' Execute='deferred' Impersonate='no' Return='check' />
+        <!-- The rules the server made (daemun-core firewall.rs: group Daemun). None is fine. -->
+        <SetProperty Id='DaemunFirewallRemove' Sequence='execute' Before='DaemunFirewallRemove'
+            Value='"[System64Folder]WindowsPowerShell\v1.0\powershell.exe" -NoP -NonI -C "Remove-NetFirewallRule -Group Daemun -ErrorAction SilentlyContinue"' />
+        <CustomAction Id='DaemunFirewallRemove' BinaryKey='WixCA' DllEntry='WixQuietExec64' Execute='deferred' Impersonate='no' Return='ignore' />
+        <InstallExecuteSequence>
+            <Custom Action='DaemunConfig' After='InstallFiles'>NOT REMOVE~="ALL"</Custom>
+            <Custom Action='DaemunRecovery' After='InstallServices'>NOT REMOVE~="ALL"</Custom>
+            <Custom Action='DaemunFirewallRemove' Before='RemoveFiles'>REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+        </InstallExecuteSequence>
+
+        <Feature Id='Complete' Title='Daemun' Level='1' Absent='disallow'>
+            <ComponentRef Id='Binary' />
+            <ComponentRef Id='AgentBinary' />
+        </Feature>
+
+    </Product>
+
+</Wix>

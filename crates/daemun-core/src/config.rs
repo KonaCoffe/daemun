@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::fsutil::write_atomic;
@@ -248,5 +248,162 @@ impl Config {
         let text = toml::to_string_pretty(self)?;
         write_atomic(&dir.config_file(), text.as_bytes())?;
         Ok(())
+    }
+
+    /// Puts what an installer asked for into this config and checks the result.
+    pub fn apply_install(&mut self, s: &InstallSettings) -> anyhow::Result<()> {
+        if let Some(port) = s.port {
+            self.server.port = port;
+        }
+        match s.web.as_deref() {
+            None => {}
+            Some(WEB_OFF) => self.web.enabled = false,
+            Some(listen) => {
+                self.web.enabled = true;
+                self.web.listen = check_web_listen(listen)?.to_string();
+            }
+        }
+        if let Some(cert) = &s.tls_cert {
+            self.web.tls_cert = Some(cert.clone());
+        }
+        if let Some(key) = &s.tls_key {
+            self.web.tls_key = Some(key.clone());
+        }
+        self.check_install()
+    }
+
+    /// What the installers check before they write a config: the web console can start
+    /// with it and does not take the SFTP port.
+    pub fn check_install(&self) -> anyhow::Result<()> {
+        if self.server.port == 0 {
+            bail!("the SFTP port must be 1-65535");
+        }
+        if !self.web.enabled {
+            return Ok(());
+        }
+        let web = check_web_listen(&self.web.listen)?;
+        if web.port() == self.server.port {
+            bail!(
+                "the web console and SFTP cannot share port {}",
+                self.server.port
+            );
+        }
+        match (&self.web.tls_cert, &self.web.tls_key) {
+            (Some(_), Some(_)) | (None, None) => {}
+            _ => bail!("the web console needs both a TLS certificate and its key, or neither"),
+        }
+        if !web.ip().is_loopback() && self.web.tls_cert.is_none() {
+            bail!(
+                "the web console on {web} is reachable from other computers and needs TLS: \
+                 give a certificate and key (PEM), or listen on 127.0.0.1"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// `web` value that turns the web console off.
+pub const WEB_OFF: &str = "off";
+
+/// What the installers (setup.exe, the MSI, docs/DESIGN.md §14.3) set in config.toml.
+/// `None` leaves the value as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallSettings {
+    /// SFTP port.
+    pub port: Option<u16>,
+    /// The web console's `address:port`, or [`WEB_OFF`].
+    pub web: Option<String>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+}
+
+/// A port typed into an installer: 1-65535.
+pub fn check_port(text: &str) -> anyhow::Result<u16> {
+    match text.trim().parse::<u16>() {
+        Ok(port) if port > 0 => Ok(port),
+        _ => bail!(
+            "{:?} is not a port: give a number from 1 to 65535",
+            text.trim()
+        ),
+    }
+}
+
+/// The web console's listen address: an IP address and a port (`127.0.0.1:8022`,
+/// `[::1]:8022`). Host names are not accepted, since the server binds to it.
+pub fn check_web_listen(text: &str) -> anyhow::Result<std::net::SocketAddr> {
+    let addr: std::net::SocketAddr = text.trim().parse().map_err(|_| {
+        anyhow::anyhow!(
+            "{:?} is not an address and port such as 127.0.0.1:8022",
+            text.trim()
+        )
+    })?;
+    if addr.port() == 0 {
+        bail!("the web console port must be 1-65535");
+    }
+    Ok(addr)
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+
+    #[test]
+    fn ports_are_one_to_65535() {
+        assert_eq!(check_port(" 2222 ").unwrap(), 2222);
+        assert!(check_port("0").is_err());
+        assert!(check_port("65536").is_err());
+        assert!(check_port("ssh").is_err());
+    }
+
+    #[test]
+    fn installer_settings_change_only_what_they_name() {
+        let mut cfg = Config::default();
+        cfg.apply_install(&InstallSettings::default()).unwrap();
+        assert_eq!(cfg.server.port, 2222);
+        assert_eq!(cfg.web.listen, "127.0.0.1:8022");
+
+        let s = InstallSettings {
+            port: Some(22),
+            web: Some("127.0.0.1:9000".into()),
+            ..Default::default()
+        };
+        cfg.apply_install(&s).unwrap();
+        assert_eq!(
+            (cfg.server.port, cfg.web.listen.as_str()),
+            (22, "127.0.0.1:9000")
+        );
+
+        let off = InstallSettings {
+            web: Some(WEB_OFF.into()),
+            ..Default::default()
+        };
+        cfg.apply_install(&off).unwrap();
+        assert!(!cfg.web.enabled);
+    }
+
+    #[test]
+    fn a_console_beyond_loopback_needs_tls() {
+        let mut cfg = Config::default();
+        let open = InstallSettings {
+            web: Some("0.0.0.0:8022".into()),
+            ..Default::default()
+        };
+        assert!(cfg.clone().apply_install(&open).is_err());
+        let tls = InstallSettings {
+            tls_cert: Some("web.crt".into()),
+            tls_key: Some("web.key".into()),
+            ..open
+        };
+        cfg.apply_install(&tls).unwrap();
+        assert_eq!(cfg.web.listen, "0.0.0.0:8022");
+    }
+
+    #[test]
+    fn sftp_and_console_do_not_share_a_port() {
+        let s = InstallSettings {
+            port: Some(8022),
+            ..Default::default()
+        };
+        assert!(Config::default().apply_install(&s).is_err());
     }
 }

@@ -1,0 +1,12 @@
+#!/bin/sh
+# daemun postrm. The data folders and the service accounts are kept even on purge: they
+# hold the settings, accounts, host keys and logs, and files in users' folders may belong
+# to the accounts.
+set -e
+
+#DEBHELPER#
+
+if [ "$1" = "purge" ] && [ -d /var/lib/daemun ]; then
+    echo "daemun: /var/lib/daemun and the daemun account were kept; remove them yourself if no longer needed"
+fi
+exit 0

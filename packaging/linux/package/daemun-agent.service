@@ -1,0 +1,22 @@
+# daemun-agent.service as the .deb and .rpm install it (docs/DESIGN.md §14.3). Made from
+# packaging/linux/daemun-agent.service by `DAEMUN_BLESS=1 cargo test -p daemun packaging`;
+# change that file, not this one. Local changes: `systemctl edit daemun-agent`.
+[Unit]
+Description=Daemun agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=daemun-agent
+Group=daemun-agent
+Environment=DAEMUN_AGENT_DATA_DIR=/var/lib/daemun-agent
+ExecStart=/usr/bin/daemun-agent run
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

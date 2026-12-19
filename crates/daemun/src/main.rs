@@ -1,8 +1,11 @@
 mod admin;
 mod agent;
 mod ctl;
+mod installer;
 mod log;
 mod logging;
+#[cfg(test)]
+mod packaging_tests;
 mod port;
 mod run;
 mod service;
@@ -81,6 +84,12 @@ enum Command {
     /// Agents on other servers: enroll, list, remove, update
     #[command(subcommand)]
     Agent(agent::Cmd),
+    /// Writes config.toml for the Windows installer (docs/DESIGN.md §14.3)
+    #[command(hide = true)]
+    InstallConfig {
+        /// `key=value`: port, web, cert, key, update
+        values: Vec<String>,
+    },
 }
 
 fn main() {
@@ -101,7 +110,8 @@ fn pause_if_own_window() {
         let mut ids = [0u32; 2];
         // SAFETY: the buffer holds two process ids; the call writes at most that many.
         let attached = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
-        if attached == 1 {
+        // An installer or a script that started us with pipes is not a person at a window.
+        if attached == 1 && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             eprintln!();
             eprint!("Press Enter to close this window.");
             let _ = std::io::stdin().read_line(&mut String::new());
@@ -128,6 +138,7 @@ fn real_main() -> anyhow::Result<()> {
             | Command::Firewall(_)
             | Command::Admin(_)
             | Command::Hostkey
+            | Command::InstallConfig { .. }
     ) {
         daemun_core::acl::secure_data_dir(dir.path())?;
     }
@@ -160,6 +171,7 @@ fn real_main() -> anyhow::Result<()> {
         Command::Gate { state } => port::run_gate(state == "open"),
         Command::Admin(cmd) => admin::run(&dir, cmd),
         Command::Agent(cmd) => agent::run(cmd),
+        Command::InstallConfig { values } => installer::run(&dir, &values),
         Command::Hostkey => {
             let key = daemun_server::load_or_create_host_key(&dir.host_key_file())?;
             println!("{}", daemun_server::fingerprint(&key));
