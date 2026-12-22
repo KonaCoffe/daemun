@@ -217,3 +217,65 @@ async fn read_only_account_cannot_write() {
     assert!(sftp.remove_file("/r.txt").await.is_err());
     assert!(sftp.rename("/r.txt", "/s.txt").await.is_err());
 }
+
+/// OpenSSH's `scp` takes a missing exit status for a failed copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn sftp_channel_ends_with_exit_status_zero() {
+    let home = tempfile::tempdir().unwrap();
+    let server = start(home.path(), Perm::ALL).await;
+    let session = login(server.port, "correct-horse").await.unwrap();
+    let mut channel = session.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    channel.eof().await.unwrap();
+
+    let mut status = None;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(msg) = channel.wait().await {
+            if let russh::ChannelMsg::ExitStatus { exit_status } = msg {
+                status = Some(exit_status);
+            }
+        }
+    });
+    ended.await.expect("the channel closes after EOF");
+    assert_eq!(status, Some(0));
+}
+
+/// Replies larger than the client's window (2 MiB) wait for it to grow, and the server has
+/// to keep taking requests meanwhile (`sftp -B 65536`, `sftp -R 128`).
+#[tokio::test(flavor = "multi_thread")]
+async fn many_reads_in_flight_do_not_stall() {
+    use russh_sftp::client::RawSftpSession;
+    use russh_sftp::protocol::{FileAttributes, OpenFlags};
+    const CHUNK: usize = 32 * 1024;
+    const READS: usize = 1024;
+
+    let home = tempfile::tempdir().unwrap();
+    let payload: Vec<u8> = (0..CHUNK * READS).map(|i| (i / 7 % 251) as u8).collect();
+    std::fs::write(home.path().join("big.bin"), &payload).unwrap();
+    let server = start(home.path(), Perm::ALL).await;
+    let session = login(server.port, "correct-horse").await.unwrap();
+    let channel = session.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let sftp = RawSftpSession::new(channel.into_stream());
+    sftp.init().await.unwrap();
+    let handle = sftp
+        .open("/big.bin", OpenFlags::READ, FileAttributes::default())
+        .await
+        .unwrap()
+        .handle;
+
+    let sftp = Arc::new(sftp);
+    let mut reads = tokio::task::JoinSet::new();
+    for i in 0..READS {
+        let (sftp, handle) = (sftp.clone(), handle.clone());
+        reads.spawn(async move {
+            let reply = sftp.read(handle, (i * CHUNK) as u64, CHUNK as u32).await;
+            (i, reply)
+        });
+    }
+    // The client gives up on a reply after 10 seconds.
+    for (i, reply) in reads.join_all().await {
+        let data = reply.expect("the download stalled").data;
+        assert!(data[..] == payload[i * CHUNK..][..CHUNK], "chunk {i}");
+    }
+}
