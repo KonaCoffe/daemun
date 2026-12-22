@@ -151,9 +151,24 @@ not enabled.
 ### Release zip
 
 `packaging/scripts/package.sh` (Git Bash) builds `daemun-<version>-x86_64-windows.zip`. It contains `daemun.exe`,
-`daemun-agent.exe`, `LICENSE` and `THIRDPARTY.md` (licenses for everything in the exe). Next to it,
+`daemun-agent.exe`, the standalone clients `daemun-ssh.exe` and `daemun-sftp.exe`, `LICENSE` and `THIRDPARTY.md` (licenses for everything in the exe). Next to it,
 `daemun-<version>-x86_64-windows.sha256` holds the SHA-256 of the zip and of each exe. The exes are not code-signed, so SmartScreen may warn on first run.
 Compare `Get-FileHash daemun.exe` against the `.sha256` file. Version numbers and the release process are in [docs/DESIGN.en.md §14.1](docs/DESIGN.en.md).
+
+### Standalone clients
+
+On a PC without OpenSSH, use `daemun-ssh.exe` and `daemun-sftp.exe` from the zip. There is nothing to install, just one file to
+copy, and they connect to ordinary SSH servers as well as to Daemun.
+
+```powershell
+.\daemun-ssh.exe -p 2222 admin@server                  # a shell (for an account with the shell right)
+.\daemun-ssh.exe -p 2222 admin@server daemun status    # runs one command and ends with its exit code
+.\daemun-sftp.exe -p 2222 alice@server                 # ls, cd, get, put … at sftp> (help)
+.\daemun-sftp.exe -p 2222 -b jobs.txt alice@server     # the commands in a file, one by one, until one fails
+```
+
+On first connect they show the server's fingerprint and ask. If it matches the output of `daemun hostkey`, type `yes`. If the key
+is a different one later, they refuse to connect. Options and commands are in [docs/DESIGN.en.md §27](docs/DESIGN.en.md).
 
 ## Accounts
 

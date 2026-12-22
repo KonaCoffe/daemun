@@ -14,7 +14,7 @@
 |---|---|
 | 제품명 | **Daemun** — '대문'(집과 곳간으로 들어가는 정문)이면서 영어로는 *daemon*으로 읽힘. 인증을 거쳐야 들어오는 SSH 서버이자 백그라운드 서비스라는 두 뜻을 함께 담음 |
 | 곳간 | `goatgan` — 파일이 쌓이는 창고, Daemun은 그 창고의 정문 |
-| 실행 파일 | `daemun.exe` 하나 (서버 + CLI + 서비스 + 내장 웹 UI). 다른 서버에 두는 `daemun-agent.exe`(§18) |
+| 실행 파일 | `daemun.exe` 하나 (서버 + CLI + 서비스 + 내장 웹 UI). 다른 서버에 두는 `daemun-agent.exe`(§18), 단독 클라이언트 `daemun-ssh.exe`·`daemun-sftp.exe`(§27) |
 | 웹 관리 UI | `http://127.0.0.1:8022/` (SPA, 실행 파일에 내장) |
 | Windows 서비스 이름 | `Daemun` (표시 이름: `Daemun SSH/SFTP Server`) |
 | 서비스 계정 | `LocalSystem` 하나 (선택지 없음, §3) |
@@ -98,7 +98,8 @@ daemun/                       # 저장소 루트
 │  ├─ daemun-server/         # russh / russh-sftp 핸들러, ListenerManager, AdminService, ControlServer, fs, remote, shell, terminal
 │  ├─ daemun-web/            # axum 웹 서버: /api/v1, SSE, WebSocket 터미널, 관리자 로그인, 내장 SPA 제공
 │  ├─ daemun/                # bin: daemun.exe (CLI + run + service + update)
-│  └─ daemun-agent/          # bin: daemun-agent.exe (§18)
+│  ├─ daemun-agent/          # bin: daemun-agent.exe (§18)
+│  └─ daemun-client/         # bin: daemun-ssh.exe, daemun-sftp.exe (§27)
 ├─ web/                      # SPA 소스 (Svelte + Vite) → web/dist 를 daemun-web이 내장
 └─ packaging/
    ├─ about.toml, about.hbs  # cargo-about 고지 템플릿
@@ -506,7 +507,7 @@ pub trait Firewall {
 - 대상: `x86_64-pc-windows-msvc`, `.cargo/config.toml`에 `rustflags = ["-C", "target-feature=+crt-static"]`(arm64 msvc도 같음) → VC++ 재배포 패키지 불필요. gnu 교차 빌드(`x86_64-pc-windows-gnu`)는 시험용이고 UCRT `api-ms-win-crt-*`와 시스템 DLL만 가져온다.
 - 릴리스 프로필: `lto = "thin"`, `codegen-units = 1`, `strip = true`. `panic`은 기본값(`unwind`)이라 세션 하나의 패닉이 전체를 죽이지 않는다.
 - 빌드 순서: `npm ci && npm run build` (web/) → `cargo build --release`. `web/dist`가 없으면 `daemun-web`의 `build.rs`가 안내 메시지와 함께 실패한다.
-- 배포 형태: zip(포터블: `daemun.exe`, `daemun-agent.exe`, LICENSE, THIRDPARTY.md)과 해시 파일, Windows MSI와 그것을 담은 setup.exe, Linux deb·rpm(§14.3).
+- 배포 형태: zip(포터블: `daemun.exe`, `daemun-agent.exe`, `daemun-ssh.exe`, `daemun-sftp.exe`, LICENSE, THIRDPARTY.md)과 해시 파일, Windows MSI와 그것을 담은 setup.exe, Linux deb·rpm(§14.3).
 - CI: GitHub Actions `ci.yml` 하나(`windows-latest`). 외부 액션은 커밋 SHA로 고정하고 주석에 태그를 적는다. 태그 이름 같은 `github.*` 값은 `run:` 스크립트에 직접 넣지 않고 `env:`로 넘긴다. 검사(`cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo deny check`, `svelte-check`, npm 라이선스 검사)는 PR에서만 돌고, 가능한 한 적게 돈다. `develop`으로 가는 PR은 Ubuntu에서만, `release`로 가는 PR은 Windows·Ubuntu·macOS와 Docker 이미지 빌드까지. `main`으로 가는 PR과 `main`에서 되돌리는 병합은 `release`에서 검사한 것이라 다시 돌지 않고, 브랜치 push에는 아무것도 돌지 않는다. 문서만 바꾼 PR(`*.md`, `docs/`, `design/`, `LICENSE`)도 돌지 않고, 같은 PR에 새로 푸시하면 앞의 실행은 취소된다. `v*` 태그는 검사 없이 패키징만 하고 GitHub 릴리스 **초안**을 만든다. 손으로 돌리면(`workflow_dispatch`) 전체 검사를 한다.
 - 통합 테스트: 테스트에서 서버를 임의 포트로 띄우고 russh 클라이언트 + russh-sftp 클라이언트로 업로드/다운로드/경로 탈출 시도(`..`, `\`, `:`, `CON`, 정션)를 검증.
 
@@ -549,7 +550,7 @@ pub trait Firewall {
 | Windows | `.msi` | `cargo-wix` (WiX v3), `crates/daemun/wix/main.wxs` | Program Files 설치, 서비스 등록·시작. 제거 때 서비스와 Daemun 방화벽 규칙을 지우고 데이터 폴더는 남긴다 |
 | Debian/Ubuntu | `.deb` | `cargo-deb` | `daemun`·`daemun-agent` 계정과 데이터 폴더, 설치 때 `daemun` 활성화·시작, 업그레이드 때 재시작 |
 | RHEL/Rocky/Fedora | `.rpm` | `cargo-generate-rpm` | 위와 같음 |
-| 공통 | zip | `package.sh` | 지금처럼 포터블. `daemun service install`로 직접 등록 |
+| 공통 | zip | `package.sh` | 지금처럼 포터블. `daemun service install`로 직접 등록. 단독 클라이언트(§27)는 여기에만 있다 |
 
 ```
 crates/daemun/wix/main.wxs          MSI 정의
@@ -1336,3 +1337,57 @@ API 오류는 `{code, message, reason?, params?}`다. `code`는 종류(`not_foun
 ### 26.5 문서
 
 사용자 문서는 한국어가 원본이고, 같은 이름에 `.en.md`를 붙인 영어판을 함께 둔다(`README`, `CONTRIBUTING`, `docs/DESIGN`, `docs/LOADTEST`, `docs/PERFORMANCE`, `packaging/docker/README`, `design/README`). 각 문서 맨 위에 언어 전환 줄이 있다. 한국어판을 고치면 영어판도 같은 커밋에서 고친다. 절 번호(§N)는 두 판이 같다.
+
+## 27. 단독 클라이언트
+
+`daemun-ssh`와 `daemun-sftp`는 설치 없이 파일 하나로 도는 SSH, SFTP 클라이언트다. OpenSSH 클라이언트가 없는 Windows PC가 아직 많아서 릴리스 zip에 `.exe`로 함께 넣는다. Daemun뿐 아니라 일반 SSH 서버에도 붙는다. 서버 쪽은 `daemun.exe`가 이미 파일 하나라 따로 만들지 않는다.
+
+코드는 `crates/daemun-client`다. 두 실행 파일은 라이브러리의 `connect(&Options) -> Session` 하나로 접속·호스트 키 확인·로그인을 하고, 그 위에서 프로그램(`Session::run`)이나 SFTP(`Session::sftp`)를 연다. `daemun-server`와 `daemun-web`에는 의존하지 않는다. zip에만 들어가고 MSI, deb·rpm, Docker 이미지에는 넣지 않는다. Linux와 macOS에서는 소스에서 빌드해 쓸 수 있다.
+
+### 27.1 명령
+
+```
+daemun-ssh  [옵션] [user@]host [명령...]
+daemun-sftp [옵션] [user@]host[:폴더]
+```
+
+| 옵션 | 뜻 |
+|---|---|
+| `-p`, `--port` (`-P`도 됨) | 포트. 기본 22이므로 Daemun에는 보통 `-p 2222` |
+| `-i`, `--identity <파일>` | 로그인할 개인 키. 여러 번 쓸 수 있다. 없으면 `~/.ssh/id_ed25519`, `id_rsa` 가운데 있는 것 |
+| `--password-stdin` | 비밀번호를 표준 입력의 첫 줄에서 읽는다. 그다음 줄부터는 원격 명령이나 배치의 입력이다 |
+| `--host-key ask\|accept-new\|strict` | 모르는 서버를 만났을 때(§27.2). 기본 `ask` |
+| `daemun-ssh -t`, `-T` | 원격 프로그램에 터미널을 항상 준다 / 주지 않는다. 기본은 명령 없이 터미널에서 실행했을 때만 준다 |
+| `daemun-sftp -b <파일>` | 명령을 파일에서 한 줄씩 읽는다. `-`는 표준 입력 |
+
+- **`daemun-ssh`**: 명령이 있으면 실행하고, 없으면 셸을 연다. 표준 입출력을 그대로 잇고 원격 종료 코드로 끝난다. 셸에서는 터미널을 raw 모드로 바꾸고(끝나면 되돌림) 창 크기 변경을 전한다. Windows에서는 콘솔 모드와 UTF-8 출력 코드 페이지를 같은 방식으로 바꿨다가 되돌린다.
+- **`daemun-sftp`**: `ls`, `cd`, `pwd`, `get [-r]`, `put [-r]`, `mkdir`, `rmdir`, `rm`, `rename`, `lls`, `lcd`, `lpwd`, `help`, `exit`. 빈칸이 있는 이름은 따옴표로 감싼다. `\`는 Windows 경로에 쓰므로 보통 글자다. `*` 같은 와일드카드는 없다.
+- `-b`를 주거나 표준 입력이 터미널이 아니면 배치다. 처음 실패한 줄에서 멈추고 줄 번호와 이유를 알린 뒤 1로 끝난다. `#`으로 시작하는 줄은 건너뛴다. 파일은 UTF-8이어야 한다.
+- 종료 코드 255는 접속, 호스트 키, 로그인 실패처럼 이 프로그램이 할 일을 시작하지 못했거나 연결이 끊겼다는 뜻이다.
+- `get`과 `put`은 있는 파일을 덮어쓰고, 끊긴 전송은 받은 데까지 남는다. 시각과 권한은 옮기지 않는다.
+
+### 27.2 호스트 키와 로그인
+
+- 서버 키는 `~/.ssh/known_hosts`에 OpenSSH와 같은 형식으로 적는다. 해시된 줄도 읽는다. 와일드카드 호스트와 `@revoked`, `@cert-authority` 줄은 해석하지 않는다.
+- 모르는 서버: `ask`는 SHA-256 지문을 보여 주고 `yes`를 받아야 적는다. 표준 입력이 터미널이 아니면 거부한다. `accept-new`는 묻지 않고 적고, `strict`는 거부한다.
+- **적힌 키와 다르면 어떤 정책에서도 거부한다.** 종류가 다른 키도 다른 키로 본다. 검증을 끄는 옵션은 없다. 서버 키를 정말로 바꿨다면 `known_hosts`에서 그 줄을 직접 지운다.
+- 로그인 순서는 공개키, 비밀번호, 서버가 묻는 질문(keyboard-interactive)이다. 암호가 걸린 OpenSSH 형식 키는 서버가 그 키를 받겠다고 한 다음에만 암호를 묻는다.
+- 비밀번호는 명령 인자로 받지 않는다. 프롬프트나 `--password-stdin`으로만 받는다.
+- 서버가 보낸 이름과 문구는 제어 문자를 `?`로 바꿔 보여 준다. 원격 셸과 명령의 출력은 그대로 내보낸다.
+- **`get -r`은 서버가 준 이름을 믿지 않는다.** `/`, `\`, `..`, 제어 문자가 있는 이름은 거부하고, Windows에서는 드라이브 문자, `:` 스트림, `CON` 같은 장치 이름도 거부한다. 폴더를 가리키는 링크와 일반 파일이 아닌 것도 건너뛴다. 나머지는 계속 받되, 하나라도 빠졌으면 이유를 알리고 실패로 끝난다.
+
+### 27.3 알고리즘
+
+옛 Linux와 장비에도 붙도록 Daemun 서버보다 넓게 제안하지만 SHA-1과 CBC는 넣지 않는다. 그것만 받는 서버에는 접속하지 못한다.
+
+| | 제안 |
+|---|---|
+| 키 교환 | `curve25519-sha256`, `ecdh-sha2-nistp256/384/521`, `diffie-hellman-group-exchange-sha256`(2048비트 이상), `group16`·`group18-sha512`, `group14-sha256` |
+| 호스트 키, 로그인 키 | Ed25519, ECDSA(nistp256/384/521), RSA(SHA-2 서명만) |
+| 암호, MAC | `chacha20-poly1305`, `aes256`·`aes128-gcm`, `aes256/192/128-ctr`, HMAC-SHA2 |
+
+이 때문에 russh의 feature `kex-dh`, `key-ecdsa`, `key-encryption`, `hash-sha1`(해시된 `known_hosts` 줄을 읽는 데만 씀)을 켠다. Cargo는 함께 빌드하는 크레이트의 feature를 합치므로 `cargo build --workspace`로 만든 서버에도 켜진다. 서버가 제안하는 목록은 §5처럼 고정돼 있어 달라지지 않는다.
+
+### 27.4 넣지 않은 것
+
+포트 포워딩, SSH agent와 agent forwarding, `~/.ssh/config`, 접속 공유, 와일드카드, 이어받기. 필요하면 OpenSSH나 WinSCP를 쓴다. 이 프로그램은 그것이 없는 PC에서 접속하고 파일을 옮기는 데까지만 맡는다.

@@ -14,7 +14,7 @@
 |---|---|
 | Product name | **Daemun** — '대문' (daemun, the front gate into a house and its storehouse), which also reads as *daemon* in English. It carries both meanings: an SSH server you enter only after authentication, and a background service |
 | Storehouse | `goatgan` (곳간, storehouse) — the store where files pile up; Daemun is the front gate to that store |
-| Executable | A single `daemun.exe` (server + CLI + service + embedded web UI). `daemun-agent.exe` placed on other servers (§18) |
+| Executable | A single `daemun.exe` (server + CLI + service + embedded web UI). `daemun-agent.exe` placed on other servers (§18), standalone clients `daemun-ssh.exe` and `daemun-sftp.exe` (§27) |
 | Web admin UI | `http://127.0.0.1:8022/` (SPA, embedded in the executable) |
 | Windows service name | `Daemun` (display name: `Daemun SSH/SFTP Server`) |
 | Service account | `LocalSystem` only (no choice, §3) |
@@ -98,7 +98,8 @@ daemun/                       # repository root
 │  ├─ daemun-server/         # russh / russh-sftp handlers, ListenerManager, AdminService, ControlServer, fs, remote, shell, terminal
 │  ├─ daemun-web/            # axum web server: /api/v1, SSE, WebSocket terminal, admin login, serves the embedded SPA
 │  ├─ daemun/                # bin: daemun.exe (CLI + run + service + update)
-│  └─ daemun-agent/          # bin: daemun-agent.exe (§18)
+│  ├─ daemun-agent/          # bin: daemun-agent.exe (§18)
+│  └─ daemun-client/         # bin: daemun-ssh.exe, daemun-sftp.exe (§27)
 ├─ web/                      # SPA source (Svelte + Vite) → daemun-web embeds web/dist
 └─ packaging/
    ├─ about.toml, about.hbs  # cargo-about notice templates
@@ -506,7 +507,7 @@ Passwords travel in plaintext only inside the pipe (local only, administrators o
 - Target: `x86_64-pc-windows-msvc`, `rustflags = ["-C", "target-feature=+crt-static"]` in `.cargo/config.toml` (the same for arm64 msvc) → no VC++ redistributable needed. The gnu cross build (`x86_64-pc-windows-gnu`) is for testing and imports only UCRT `api-ms-win-crt-*` and system DLLs.
 - Release profile: `lto = "thin"`, `codegen-units = 1`, `strip = true`. `panic` is the default (`unwind`), so a panic in one session does not kill the whole server.
 - Build order: `npm ci && npm run build` (web/) → `cargo build --release`. If `web/dist` is missing, `daemun-web`'s `build.rs` fails with an explanatory message.
-- Distribution format: zip (portable: `daemun.exe`, `daemun-agent.exe`, LICENSE, THIRDPARTY.md) and a hash file, a Windows MSI and a setup.exe that carries it, Linux deb and rpm (§14.3).
+- Distribution format: zip (portable: `daemun.exe`, `daemun-agent.exe`, `daemun-ssh.exe`, `daemun-sftp.exe`, LICENSE, THIRDPARTY.md) and a hash file, a Windows MSI and a setup.exe that carries it, Linux deb and rpm (§14.3).
 - CI: a single GitHub Actions `ci.yml` (`windows-latest`). External actions are pinned by commit SHA with the tag written in a comment. `github.*` values such as tag names are not put directly into `run:` scripts but passed through `env:`. The checks (`cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo deny check`, `svelte-check` and the npm license check) run only on PRs, and as little as they can. A PR into `develop` is checked on Ubuntu only; a PR into `release` on Windows, Ubuntu and macOS, plus the Docker image build. A PR into `main` and a back-merge from `main` were already checked on `release` and do not run again, and branch pushes run nothing. A PR that changes only docs (`*.md`, `docs/`, `design/`, `LICENSE`) runs nothing either, and a new push to the same PR cancels the older run. A `v*` tag only packages, with no checks, and creates a GitHub release **draft**. A manual run (`workflow_dispatch`) runs every check.
 - Integration tests: the tests start the server on a random port and verify upload/download and path escape attempts (`..`, `\`, `:`, `CON`, junctions) with a russh client + russh-sftp client.
 
@@ -549,7 +550,7 @@ Self-update (§22) only accepts versions higher than the current one. So version
 | Windows | `.msi` | `cargo-wix` (WiX v3), `crates/daemun/wix/main.wxs` | Installs to Program Files, registers and starts the service. Uninstall removes the service and Daemun's firewall rules and keeps the data folder |
 | Debian/Ubuntu | `.deb` | `cargo-deb` | `daemun` and `daemun-agent` accounts and data folders; enables and starts `daemun` on install, restarts it on upgrade |
 | RHEL/Rocky/Fedora | `.rpm` | `cargo-generate-rpm` | The same |
-| All | zip | `package.sh` | Portable as before. Register with `daemun service install` yourself |
+| All | zip | `package.sh` | Portable as before. Register with `daemun service install` yourself. The standalone clients (§27) are only here |
 
 ```
 crates/daemun/wix/main.wxs          the MSI
@@ -1336,3 +1337,57 @@ API errors are `{code, message, reason?, params?}`. `code` is the kind (`not_fou
 ### 26.5 Documents
 
 User documents are written in Korean, with an English version next to each under the same name plus `.en.md` (`README`, `CONTRIBUTING`, `docs/DESIGN`, `docs/LOADTEST`, `docs/PERFORMANCE`, `packaging/docker/README`, `design/README`). Each starts with a language switch line. A change to the Korean version updates the English one in the same commit. Section numbers (§N) are the same in both.
+
+## 27. Standalone clients
+
+`daemun-ssh` and `daemun-sftp` are an SSH and an SFTP client that run from one file each, with nothing to install. Many Windows PCs still have no OpenSSH client, so the release zip carries both as `.exe` files. They connect to ordinary SSH servers as well as to Daemun. The server needs nothing new, since `daemun.exe` is one file already.
+
+The code is `crates/daemun-client`. Both programs connect, check the host key and log in through one library call, `connect(&Options) -> Session`, and then open a program (`Session::run`) or SFTP (`Session::sftp`) on it. The crate does not depend on `daemun-server` or `daemun-web`. The programs are only in the zip, not in the MSI, the deb and rpm, or the Docker image. On Linux and macOS they can be built from source.
+
+### 27.1 Commands
+
+```
+daemun-ssh  [options] [user@]host [command...]
+daemun-sftp [options] [user@]host[:folder]
+```
+
+| Option | Meaning |
+|---|---|
+| `-p`, `--port` (also `-P`) | The port. The default is 22, so Daemun usually needs `-p 2222` |
+| `-i`, `--identity <file>` | Private key to log in with. May be repeated. Without it, whichever of `~/.ssh/id_ed25519` and `id_rsa` exist |
+| `--password-stdin` | Reads the password from the first line of stdin. The lines after it are input for the remote command or the batch |
+| `--host-key ask\|accept-new\|strict` | What to do with an unknown server (§27.2). Default `ask` |
+| `daemun-ssh -t`, `-T` | Always / never give the remote program a terminal. By default it gets one only when there is no command and this side is a terminal |
+| `daemun-sftp -b <file>` | Reads commands from a file, one a line. `-` is stdin |
+
+- **`daemun-ssh`**: runs the command if there is one, otherwise opens a shell. It connects stdin, stdout and stderr as they are and ends with the remote exit code. For a shell it puts the terminal in raw mode (and back at the end) and passes on window size changes. On Windows the console modes and the UTF-8 output code page are changed and restored in the same way.
+- **`daemun-sftp`**: `ls`, `cd`, `pwd`, `get [-r]`, `put [-r]`, `mkdir`, `rmdir`, `rm`, `rename`, `lls`, `lcd`, `lpwd`, `help`, `exit`. Names with spaces go in quotes. `\` is an ordinary character, because Windows paths use it. There are no wildcards such as `*`.
+- With `-b`, or when stdin is not a terminal, it is a batch. It stops at the first line that fails, says the line number and the reason, and ends with 1. Lines that begin with `#` are skipped. The file must be UTF-8.
+- Exit code 255 means that the program could not start its work, because connecting, the host key or the login failed, or that the connection was lost.
+- `get` and `put` overwrite existing files, and an interrupted transfer leaves what it had copied. Times and permissions are not carried over.
+
+### 27.2 Host keys and login
+
+- Server keys are kept in `~/.ssh/known_hosts`, in OpenSSH's format. Hashed lines are read too. Wildcard hosts and `@revoked` and `@cert-authority` lines are not interpreted.
+- An unknown server: `ask` shows the SHA-256 fingerprint and records the key only after `yes`. It refuses when stdin is not a terminal. `accept-new` records it without asking, and `strict` refuses.
+- **A key other than the recorded one is refused under every policy.** A key of another type counts as another key. There is no option that turns the check off. If the server's key was really replaced, delete its line from `known_hosts` by hand.
+- Login tries public keys, then the password, then the questions the server asks (keyboard-interactive). The passphrase of a locked key in OpenSSH's format is asked for only after the server has said that it takes that key.
+- Passwords are never taken as command arguments, only at the prompt or with `--password-stdin`.
+- Names and messages from the server are shown with control characters replaced by `?`. The output of a remote shell or command is passed through as it is.
+- **`get -r` does not trust the names the server gives.** Names with `/`, `\`, `..` or control characters are refused, and on Windows also drive letters, `:` streams and device names such as `CON`. Links to folders and anything that is not a regular file are left out as well. The rest is still downloaded, but if anything was left out, the reason is shown and the command fails at the end.
+
+### 27.3 Algorithms
+
+To reach older Linux systems and devices, the clients offer more than the Daemun server does, but nothing with SHA-1 or CBC. A server that takes only those cannot be reached.
+
+| | Offered |
+|---|---|
+| Key exchange | `curve25519-sha256`, `ecdh-sha2-nistp256/384/521`, `diffie-hellman-group-exchange-sha256` (2048 bits and up), `group16` and `group18-sha512`, `group14-sha256` |
+| Host keys, login keys | Ed25519, ECDSA (nistp256/384/521), RSA (SHA-2 signatures only) |
+| Ciphers, MACs | `chacha20-poly1305`, `aes256` and `aes128-gcm`, `aes256/192/128-ctr`, HMAC-SHA2 |
+
+For this the crate turns on russh's features `kex-dh`, `key-ecdsa`, `key-encryption` and `hash-sha1` (used only to read hashed `known_hosts` lines). Cargo merges the features of crates that are built together, so a server built with `cargo build --workspace` has them too. What the server offers is a fixed list (§5) and does not change.
+
+### 27.4 Left out
+
+Port forwarding, the SSH agent and agent forwarding, `~/.ssh/config`, connection sharing, wildcards and resuming transfers. Use OpenSSH or WinSCP for those. These programs only cover connecting and moving files on a PC that has neither.
