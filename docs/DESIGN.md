@@ -135,8 +135,9 @@ daemun/                       # 저장소 루트
 
 | 영역 | 결정 |
 |---|---|
-| 암호 | russh 기본 우선순위: `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes*-ctr`. MAC은 HMAC-SHA2. 모두 CPU 연산 |
-| 키 교환 | `curve25519-sha256` 우선, ECDH(nistp) 호환용 |
+| 암호 | 우선순위: `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes*-ctr`. MAC은 HMAC-SHA2. 모두 CPU 연산 |
+| 키 교환 | `curve25519-sha256`만 |
+| 제안 목록 | 서버, SFTP 중계, 에이전트가 모두 `daemun_server::ALGORITHMS`를 쓴다. russh의 기본 목록은 함께 빌드한 크레이트가 켠 feature(단독 클라이언트, §27.3)에 따라 달라지므로 쓰지 않는다. `daemun-client/tests/server_offers.rs`가 목록을 지킨다 |
 | 호스트 키 | Ed25519 하나 |
 | 비밀번호 해시 | Argon2id `m=19 MiB, t=2, p=1` (OWASP 권장선). **동시 해시 연산 수를 세마포어로 제한**(기본 `코어 수 / 2`) — 로그인 폭주가 CPU를 다 먹지 않게 |
 | 파일 I/O | `tokio::fs` (내부적으로 blocking pool). 요청당 읽기 최대 256 KiB, SFTP 패킷 최대 크기는 russh-sftp 기본값 사용 |
@@ -490,7 +491,7 @@ pub trait Firewall {
 | 웹 공격 (CSRF, XSS, 클릭재킹) | SameSite=Strict + CSRF 헤더, 엄격한 CSP, `X-Frame-Options: DENY`, WebSocket은 `Origin` 검사 |
 | 설정 파일 탈취 | 모든 실행 방식에서 쓰기 전에 데이터 폴더 ACL 잠금 (§7.1), 해시만 저장, 원격 비밀은 DPAPI (§16.9) |
 | 업데이트 파일 바꿔치기 | `service update`는 릴리스의 SHA-256(`--sha256`)이 필수, 설치 폴더 사본을 검사 (§22) |
-| 약한 알고리즘 | SHA-1 키 교환, CBC, SHA-1 MAC 없음 (russh 기본 목록, §5) |
+| 약한 알고리즘 | SHA-1 키 교환, CBC, SHA-1 MAC 없음 (고정 목록, §5) |
 | 호스트 키 위조 | 첫 실행 시 생성, 지문을 CLI/웹 UI에서 확인 가능 |
 
 **관리자와 같은 권한**: 다음은 모두 사실상 서버 관리자(LocalSystem) 권한이다. 서버를 관리해도 되는 사람에게만 준다.

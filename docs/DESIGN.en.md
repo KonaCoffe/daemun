@@ -135,8 +135,9 @@ daemun/                       # repository root
 
 | Area | Decision |
 |---|---|
-| Ciphers | russh default priority: `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes*-ctr`. MAC is HMAC-SHA2. All computed on the CPU |
-| Key exchange | `curve25519-sha256` preferred, ECDH (nistp) for compatibility |
+| Ciphers | Priority: `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes*-ctr`. MAC is HMAC-SHA2. All computed on the CPU |
+| Key exchange | `curve25519-sha256` only |
+| Offered lists | The server, the SFTP relay and the agent all use `daemun_server::ALGORITHMS`. russh's default lists are not used, because they follow the features that crates in the same build turn on (the standalone clients, §27.3). `daemun-client/tests/server_offers.rs` guards the lists |
 | Host key | A single Ed25519 key |
 | Password hash | Argon2id `m=19 MiB, t=2, p=1` (OWASP recommended baseline). **The number of concurrent hash operations is limited by a semaphore** (default `core count / 2`) — so that a login flood does not eat all the CPU |
 | File I/O | `tokio::fs` (blocking pool internally). Up to 256 KiB read per request; the maximum SFTP packet size is the russh-sftp default |
@@ -490,7 +491,7 @@ Passwords travel in plaintext only inside the pipe (local only, administrators o
 | Web attacks (CSRF, XSS, clickjacking) | SameSite=Strict + CSRF header, strict CSP, `X-Frame-Options: DENY`, `Origin` check for WebSocket |
 | Theft of configuration files | Data folder ACL locked before writing in every run mode (§7.1), only hashes stored, remote secrets with DPAPI (§16.9) |
 | Swapped update file | `service update` requires the release's SHA-256 (`--sha256`) and checks the copy in the install folder (§22) |
-| Weak algorithms | No SHA-1 key exchange, CBC, or SHA-1 MAC (russh default list, §5) |
+| Weak algorithms | No SHA-1 key exchange, CBC, or SHA-1 MAC (fixed list, §5) |
 | Forged host key | Generated on first run; the fingerprint can be checked in the CLI/web UI |
 
 **Same rights as an administrator**: all of the following are effectively server administrator (LocalSystem) rights. Give them only to people who may administer the server.

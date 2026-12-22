@@ -14,6 +14,7 @@ mod shell;
 mod ssh;
 pub mod terminal;
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -26,9 +27,9 @@ use daemun_core::api::Event;
 use daemun_core::config::Config;
 use daemun_core::shares::ShareDb;
 use daemun_core::users::UserDb;
-use russh::MethodKind;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
+use russh::{MethodKind, Preferred, cipher, compression, kex, mac};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast};
 
@@ -200,6 +201,46 @@ pub fn fingerprint(key: &PrivateKey) -> String {
 /// Silence on a connection before the OS starts probing whether the client is still there.
 const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 
+/// What Daemun and its agents offer in every key exchange, as server and as client (§5).
+/// Written out because russh's own default list follows its cargo features, and a workspace
+/// build shares those between all programs: what `daemun-client` turns on for other servers
+/// must not change what this one offers, or which host key a trusted SFTP share shows.
+pub const ALGORITHMS: Preferred = Preferred {
+    kex: Cow::Borrowed(&[
+        kex::CURVE25519,
+        kex::CURVE25519_PRE_RFC_8731,
+        kex::EXTENSION_SUPPORT_AS_CLIENT,
+        kex::EXTENSION_SUPPORT_AS_SERVER,
+        kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+        kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+    ]),
+    key: Cow::Borrowed(&[
+        Algorithm::Ed25519,
+        Algorithm::Rsa {
+            hash: Some(HashAlg::Sha512),
+        },
+        Algorithm::Rsa {
+            hash: Some(HashAlg::Sha256),
+        },
+        Algorithm::Rsa { hash: None },
+    ]),
+    host_key_certificates: Cow::Borrowed(&[]),
+    cipher: Cow::Borrowed(&[
+        cipher::CHACHA20_POLY1305,
+        cipher::AES_256_GCM,
+        cipher::AES_256_CTR,
+        cipher::AES_192_CTR,
+        cipher::AES_128_CTR,
+    ]),
+    mac: Cow::Borrowed(&[
+        mac::HMAC_SHA512_ETM,
+        mac::HMAC_SHA256_ETM,
+        mac::HMAC_SHA512,
+        mac::HMAC_SHA256,
+    ]),
+    compression: Cow::Borrowed(&[compression::NONE]),
+};
+
 pub fn ssh_config(cfg: &Config, host_key: PrivateKey) -> russh::server::Config {
     let idle = cfg.server.idle_timeout_secs;
     russh::server::Config {
@@ -217,6 +258,7 @@ pub fn ssh_config(cfg: &Config, host_key: PrivateKey) -> russh::server::Config {
         // ("bad message during authentication: type 80"). TCP keepalives find dead
         // peers instead (`run_connection`).
         keepalive_interval: None,
+        preferred: ALGORITHMS,
         keys: vec![host_key],
         nodelay: true,
         ..Default::default()
