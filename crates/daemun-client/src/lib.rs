@@ -2,6 +2,7 @@
 //! server, checks its host key and logs in; [`Session`] then runs a program or SFTP on it.
 
 mod auth;
+pub mod cli;
 mod hostkey;
 mod session;
 mod target;

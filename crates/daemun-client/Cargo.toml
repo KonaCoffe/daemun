@@ -9,6 +9,10 @@ description = "daemun-ssh and daemun-sftp: SSH and SFTP clients in one file each
 [lib]
 path = "src/lib.rs"
 
+[[bin]]
+name = "daemun-ssh"
+path = "src/bin/daemun-ssh.rs"
+
 [dependencies]
 daemun-core.workspace = true
 # For servers and keys other than Daemun's. hash-sha1 is only for hashed known_hosts lines.
