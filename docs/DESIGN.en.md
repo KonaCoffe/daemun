@@ -292,6 +292,7 @@ TCP accept ─▶ gate check (§15.1) ─▶ russh::server::run_stream
 - `auth_password`: acquires the hash semaphore, then verifies with `spawn_blocking`. Nonexistent users are also verified against a dummy hash so that response times are equal (to avoid revealing whether an account exists). russh waits 1 second on every rejection (`auth_rejection_time`).
 - `auth_publickey`: accepted only for `agent:<name>` accounts (agent tunnel, §18). Regular accounts use only passwords.
 - `subsystem_request("sftp")`: starts the SFTP handler with the authenticated account's mount table (`fs::UserFs`).
+- Up to 4 MiB of requests on an SFTP channel are read ahead (`read_ahead.rs`). russh reads a connection in one loop, so if the request queue fills up while a reply waits for the client's window, the message that opens the window is never read and the transfer stalls. When the client sends EOF, the channel gets `exit-status` 0 and closes; without it OpenSSH's `scp` ends as failed.
 - `shell_request` / `exec_request`: only accounts with the `shell` right (§17).
 - No SSH keepalive is sent. If russh sent one even before authentication, an OpenSSH client waiting for a password would drop the connection. Dead connections are found with TCP keepalive (60 seconds).
 

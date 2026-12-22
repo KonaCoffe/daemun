@@ -6,6 +6,7 @@ pub mod fs;
 pub mod limits;
 pub mod listener;
 pub mod livelog;
+mod read_ahead;
 pub mod remote;
 pub mod retention;
 pub mod sessions;
@@ -50,6 +51,7 @@ where
     let fs = fs::UserFs::new(state, user.to_string())
         .await
         .map_err(|e| anyhow::anyhow!("cannot open the folders of '{user}': {e}"))?;
+    let stream = read_ahead::ReadAhead::new(stream);
     russh_sftp::server::run(stream, sftp::SftpHandler::new(fs, peer, None)).await;
     Ok(())
 }
