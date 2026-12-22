@@ -243,9 +243,10 @@ remote    = "any"               # 예: "10.0.0.0/8,192.168.0.0/16"
 
 [web]
 enabled  = true
-listen   = "127.0.0.1:8022"     # 기본은 로컬만. 외부에 열려면 tls_cert, tls_key 필수
+listen   = "127.0.0.1:8022"     # 기본은 로컬만. 외부에 열려면 tls_cert, tls_key 또는 allow_http 필요
 # tls_cert = 'C:\certs\web.pem'
 # tls_key  = 'C:\certs\web.key'
+allow_http = false              # true면 인증서 없이 HTTP로 외부에 여는 것을 허용 (§12.4)
 session_ttl_secs = 28800
 
 [retention]                     # §7.1 보관. 0이면 제한 없음
@@ -440,7 +441,7 @@ pub trait Firewall {
 | PUT | `/users/{name}/mounts` | 계정의 마운트 전체 교체 (§16.11) |
 | POST / GET | `/mounts/import`, `/mounts/export` | CSV 가져오기·내보내기 (§23) |
 | GET/POST, PATCH/DELETE | `/shares`, `/shares/{name}` | 공유 폴더 (§16.11) |
-| POST | `/shares/{name}/test`, `/trust`, `/reconnect` | 접속 확인, 호스트 키 신뢰, 다시 연결 |
+| POST | `/shares/{name}/test`, `/trust`, `/reconnect` | 접속 확인, 호스트 키·FTPS 인증서 신뢰(둘 다 `host_key` 필드에 지문), 다시 연결 |
 | POST | `/quota/rescan` | 용량 다시 세기 |
 | GET/POST, DELETE, POST | `/agents`, `/agents/{name}`, `/agents/{name}/rekey` | 에이전트 (§18) |
 | GET | `/sessions` | 접속 중 세션 |
@@ -462,12 +463,14 @@ pub trait Firewall {
 | 감사 로그 | 기간·사용자·동작 필터 |
 | 로그 | 실시간 로그 (§21) |
 | 터미널 | 웹 터미널 (§24, `terminal` 권한이 있을 때만) |
-| 설정 | SFTP 주소, 대문, 웹 주소와 HTTPS 여부, 호스트 키 지문 (읽기 전용. 바꾸려면 `config.toml`을 고치고 다시 시작) |
+| 설정 | SFTP 주소, 대문, 웹 관리 접속(§12.4)과 로그 보관(§7.1) 바꾸기, 호스트 키 지문 (나머지는 읽기 전용. 바꾸려면 `config.toml`을 고치고 다시 시작) |
 
 ### 12.4 웹 보안
 - 기본 리슨은 **`127.0.0.1:8022`** (서버에 RDP로 들어가 브라우저로 열거나 SSH 터널로 접근). 루프백이 아닌 주소로 열면 **TLS가 필수**(`tls_cert`, `tls_key` PEM 파일)이고, TLS 없이 설정하면 시작을 거부한다.
+- 예외는 `[web].allow_http = true`(기본 `false`)뿐이다. 이때만 인증서 없이 루프백이 아닌 주소를 HTTP로 연다. 관리자 비밀번호, 세션 쿠키, 웹 터미널 내용이 네트워크에서 그대로 보이므로 믿을 수 있는 내부망이나 TLS를 끝내 주는 프록시 뒤에서만 쓰고, `[firewall].remote`로 접속 주소를 좁힌다. 시작할 때 경고 로그를 남긴다. 인증서와 키가 둘 다 있으면 이 값과 관계없이 HTTPS로 열고, 하나만 있거나 읽을 수 없으면 HTTP로 넘어가지 않고 시작을 거부한다. setup.exe에는 이 선택이 없다.
+- **실행 중 변경**: 웹 설정 화면이나 `GET/PUT /api/v1/web`(`{listen, tls_cert, tls_key, allow_http}`)으로 주소, 포트, 인증서, HTTP 허용을 바꾼다. `terminal` 권한 관리자만 할 수 있고 감사 기록 `web-set`이 남는다. 새 주소를 열고 `config.toml`에 저장한 뒤 옛 주소를 닫는다. 포트가 같으면 옛 리스너를 먼저 닫고 연다. 어느 단계든 실패하면 옛 주소로 되돌리고 저장하지 않는다. 요청의 응답은 옛 연결로 보낸다. 실시간 피드와 웹 터미널은 끊긴다. 로그인은 유지하되 HTTP와 HTTPS가 바뀌면 모든 세션을 끝낸다. SFTP 포트는 쓸 수 없다. HTTP로 외부에 열 때는 화면이 위험을 알리고 확인을 받는다. 코드는 `daemun-web/src/lib.rs`의 `Console`.
 - 관리자 계정(`admins.toml`)은 SFTP 사용자와 분리한다. 첫 관리자는 `daemun admin add`로 만든다. 관리자가 없으면 웹 UI는 "CLI로 관리자를 만드세요" 안내만 보여 준다.
-- 세션 쿠키: 무작위 256비트, `HttpOnly`, `SameSite=Strict`, TLS일 때 `Secure`. 서버 메모리에 보관하며 만료는 `session_ttl_secs`.
+- 세션 쿠키: 무작위 256비트, `HttpOnly`, `SameSite=Strict`, TLS일 때 `Secure`. 이름은 HTTP `daemun_session`, HTTPS `daemun_session_tls`로 나눈다(브라우저에 남은 `Secure` 쿠키를 HTTP 페이지가 덮어쓸 수 없어, 이름이 같으면 HTTPS에서 HTTP로 바꾼 뒤 로그인이 안 된다). 서버 메모리에 보관하며 만료는 `session_ttl_secs`.
 - 세션은 로그인할 때의 관리자 비밀번호 해시를 기억한다. 관리자가 지워지거나 비밀번호가 바뀌면 그 세션은 끝난다(유출 뒤 비밀번호를 바꾸는 이유). 이벤트·로그 스트림(SSE)도 열린 터미널처럼 주기적으로 세션을 다시 확인해 끝난 세션이면 닫는다.
 - 루프백에서 들을 때는 `Host`가 `localhost`·`127.0.0.1`·`[::1]`인 요청만 받는다(421). 공격자 도메인을 127.0.0.1로 돌리는 DNS 리바인딩 페이지가 같은 출처처럼 콘솔에 말을 걸지 못하게 한다.
 - CSRF: `SameSite=Strict`에 더해 상태를 바꾸는 요청은 `X-Daemun-CSRF` 헤더(로그인 응답으로 받은 토큰)를 요구한다.
@@ -486,7 +489,7 @@ pub trait Firewall {
 | 경로 탈출 | Vfs 검사(§8.3)가 유일한 방어선 — 탈출 시도 통합 테스트로 고정 |
 | 셸을 통한 권한 상승 | 셸/exec는 `shell` 권한 계정만(기본 꺼짐, 감사 기록, 회수 시 즉시 끊김), 포워딩 거부 (§17) |
 | 에이전트 경유 접근 | `direct-tcpip`은 등록된 에이전트 이름만, 계정별 허용 목록. 대상 서버 범위는 에이전트 설정(내보내기·`--shell`)이 최종 결정 (§18.4–18.5) |
-| 관리 채널 악용 | 파이프 ACL 관리자 전용·원격 거부, 첫 인스턴스 필수·CLI가 서버 프로세스 확인 (§11) / 웹은 기본 루프백, 외부 노출 시 TLS 필수, 관리자 계정 분리 |
+| 관리 채널 악용 | 파이프 ACL 관리자 전용·원격 거부, 첫 인스턴스 필수·CLI가 서버 프로세스 확인 (§11) / 웹은 기본 루프백, 외부 노출 시 TLS 필수(`allow_http`로 명시한 경우만 예외, §12.4), 관리자 계정 분리 |
 | 웹 공격 (CSRF, XSS, 클릭재킹) | SameSite=Strict + CSRF 헤더, 엄격한 CSP, `X-Frame-Options: DENY`, WebSocket은 `Origin` 검사 |
 | 설정 파일 탈취 | 모든 실행 방식에서 쓰기 전에 데이터 폴더 ACL 잠금 (§7.1), 해시만 저장, 원격 비밀은 DPAPI (§16.9) |
 | 업데이트 파일 바꿔치기 | `service update`는 릴리스의 SHA-256(`--sha256`)이 필수, 설치 폴더 사본을 검사 (§22) |
@@ -773,6 +776,7 @@ perm  = "rw"
 **TLS**
 - 기본은 explicit(`AUTH TLS`)에 인증서 검증, 데이터 채널은 `PROT P`다. `data_protection = "clear"`는 거부한다(제어 연결이 보호되면 데이터 연결도 항상 보호).
 - 장비의 자체 서명 인증서는 `ca` 파일이나 `pin_sha256` 지문 고정으로 허용한다(둘 중 하나만). 검증을 아예 끄는 옵션은 두지 않는다.
+- 인증서를 거부하면 `share test`가 `certificate` 단계 실패로 원인과 서버 인증서의 SHA-256 지문을 보여 준다. 로그인 전에 끊으므로 비밀번호는 보내지 않는다. 관리자가 장비 쪽 지문과 비교한 뒤 `daemun share trust <name> <AB:CD:...>` 또는 웹의 "이 인증서를 신뢰"로 확정하면 `pin_sha256`에 저장하고 `ca`는 지운다. 인증서가 바뀌면 다시 확인해야 한다. 상태는 `needs_trust`가 아니라 `failed`다(서버가 인증서를 갱신하면 저절로 다시 연결된다).
 - `tls = "none"`(평문 FTP)도 그대로 허용한다.
 - TLS 세션 캐시는 연결마다 따로 둔다. 데이터 연결은 자기 제어 연결의 세션을 재개해야 하고(vsftpd `require_ssl_reuse` 기본값 등이 확인), 풀이 함께 쓰는 캐시는 다른 연결의 세션을 줄 수 있다.
 
@@ -977,7 +981,7 @@ perm  = "rw"
 |---|---|---|
 | 공유 폴더 목록 | `daemun share list` | **공유 폴더** 메뉴 / `GET /shares` |
 | 추가 (local) | `daemun share add <name> --path <dir> [--quota 200GB] [--allow-symlink-create]` | `POST /shares` |
-| 추가 (FTP/FTPS) | `daemun share add <name> --ftp <host[:port]> --user <u> --password-stdin [--opt tls=implicit\|none] [--opt root=/out] [--opt encoding=cp949]` | `POST /shares` |
+| 추가 (FTP/FTPS) | `daemun share add <name> --ftp <host[:port]> --user <u> --password-stdin [--opt tls=implicit\|none] [--opt root=/out] [--opt encoding=cp949]`, 자체 서명이면 `daemun share trust <name> <AB:CD:...>` | `POST /shares`, `POST /shares/{name}/trust` |
 | 추가 (SFTP) | `daemun share add <name> --sftp <host[:port]> --user <u> (--password \| --password-stdin \| --key-file <file> [--key-passphrase])`, `daemun share trust <name> <SHA256:...>` | 같은 화면 / `POST /shares/{name}/trust` |
 | 추가 (에이전트) | `daemun share add <name> --agent <agent> --export <export> [--opt root=/sub]` | `POST /shares` (화면 없음) |
 | 변경 / 삭제 | `daemun share set <name> [--path ..] [--quota ..] [--opt 키=값 …]` / `daemun share del <name> [--force]` | 공유 폴더 편집의 **고급** / `PATCH`·`DELETE /shares/{name}` |

@@ -56,12 +56,16 @@ pub struct FirewallConfig {
     pub remote: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebConfig {
     pub enabled: bool,
-    /// Loopback by default. Any other address requires `tls_cert` and `tls_key`.
+    /// Loopback by default. Any other address requires `tls_cert` and `tls_key`, or
+    /// `allow_http`.
     pub listen: String,
+    /// Serve plain HTTP beyond loopback when there is no certificate. Passwords and session
+    /// cookies then cross the network unencrypted.
+    pub allow_http: bool,
     pub tls_cert: Option<std::path::PathBuf>,
     pub tls_key: Option<std::path::PathBuf>,
     pub session_ttl_secs: u64,
@@ -77,11 +81,23 @@ impl Default for FirewallConfig {
     }
 }
 
+impl WebConfig {
+    /// `https` with a certificate, else `http`.
+    pub fn scheme(&self) -> &'static str {
+        if self.tls_cert.is_some() {
+            "https"
+        } else {
+            "http"
+        }
+    }
+}
+
 impl Default for WebConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             listen: "127.0.0.1:8022".into(),
+            allow_http: false,
             tls_cert: None,
             tls_key: None,
             session_ttl_secs: 8 * 3600,
@@ -292,10 +308,11 @@ impl Config {
             (Some(_), Some(_)) | (None, None) => {}
             _ => bail!("the web console needs both a TLS certificate and its key, or neither"),
         }
-        if !web.ip().is_loopback() && self.web.tls_cert.is_none() {
+        if !web.ip().is_loopback() && self.web.tls_cert.is_none() && !self.web.allow_http {
             bail!(
                 "the web console on {web} is reachable from other computers and needs TLS: \
-                 give a certificate and key (PEM), or listen on 127.0.0.1"
+                 give a certificate and key (PEM), listen on 127.0.0.1, or accept plain \
+                 HTTP with [web].allow_http = true"
             );
         }
         Ok(())
@@ -389,6 +406,12 @@ mod install_tests {
             ..Default::default()
         };
         assert!(cfg.clone().apply_install(&open).is_err());
+        // Plain HTTP only when the administrator asked for it; half a TLS pair never passes.
+        let mut http = cfg.clone();
+        http.web.allow_http = true;
+        http.apply_install(&open).unwrap();
+        http.web.tls_cert = Some("web.crt".into());
+        assert!(http.check_install().is_err());
         let tls = InstallSettings {
             tls_cert: Some("web.crt".into()),
             tls_key: Some("web.key".into()),

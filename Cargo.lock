@@ -958,6 +958,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rand 0.10.5",
+ "rcgen",
  "rust-embed",
  "serde",
  "serde_json",

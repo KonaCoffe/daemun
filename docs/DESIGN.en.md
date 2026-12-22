@@ -243,9 +243,10 @@ remote    = "any"               # e.g. "10.0.0.0/8,192.168.0.0/16"
 
 [web]
 enabled  = true
-listen   = "127.0.0.1:8022"     # local only by default. tls_cert and tls_key are required to open it externally
+listen   = "127.0.0.1:8022"     # local only by default. opening it externally needs tls_cert and tls_key, or allow_http
 # tls_cert = 'C:\certs\web.pem'
 # tls_key  = 'C:\certs\web.key'
+allow_http = false              # true allows opening it externally over HTTP without a certificate (§12.4)
 session_ttl_secs = 28800
 
 [retention]                     # §7.1 retention. 0 means no limit
@@ -440,7 +441,7 @@ Passwords travel in plaintext only inside the pipe (local only, administrators o
 | PUT | `/users/{name}/mounts` | Replace all of an account's mounts (§16.11) |
 | POST / GET | `/mounts/import`, `/mounts/export` | CSV import and export (§23) |
 | GET/POST, PATCH/DELETE | `/shares`, `/shares/{name}` | Shared folders (§16.11) |
-| POST | `/shares/{name}/test`, `/trust`, `/reconnect` | Connection check, trust host key, reconnect |
+| POST | `/shares/{name}/test`, `/trust`, `/reconnect` | Connection check, trust host key or FTPS certificate (the fingerprint goes in `host_key` for both), reconnect |
 | POST | `/quota/rescan` | Recount quota usage |
 | GET/POST, DELETE, POST | `/agents`, `/agents/{name}`, `/agents/{name}/rekey` | Agents (§18) |
 | GET | `/sessions` | Connected sessions |
@@ -462,12 +463,14 @@ Passwords travel in plaintext only inside the pipe (local only, administrators o
 | Audit log | Period, user and action filters |
 | Logs | Live log (§21) |
 | Terminal | Web terminal (§24, only with the `terminal` right) |
-| Settings | SFTP address, gate, web address and whether HTTPS, host key fingerprint (read-only. To change them, edit `config.toml` and restart) |
+| Settings | SFTP address, gate, changing web console access (§12.4) and log retention (§7.1), host key fingerprint (the rest is read-only. To change it, edit `config.toml` and restart) |
 
 ### 12.4 Web security
 - The default listen address is **`127.0.0.1:8022`** (log in to the server over RDP and open it in a browser, or reach it through an SSH tunnel). If opened on a non-loopback address, **TLS is mandatory** (`tls_cert`, `tls_key` PEM files), and a configuration without TLS refuses to start.
+- The only exception is `[web].allow_http = true` (default `false`), which opens a non-loopback address over HTTP without a certificate. The administrator password, session cookie and web terminal contents are then readable on the network, so use it only on a trusted internal network or behind a proxy that terminates TLS, and narrow the allowed addresses with `[firewall].remote`. A warning is logged at startup. With both a certificate and key the console uses HTTPS regardless of this value; with only one, or an unreadable one, it refuses to start rather than falling back to HTTP. setup.exe does not offer this choice.
+- **Changing it at runtime**: the web settings page or `GET/PUT /api/v1/web` (`{listen, tls_cert, tls_key, allow_http}`) changes the address, port, certificate and HTTP permission. Only administrators with the `terminal` right can do it, and it writes an audit record `web-set`. The new address is opened, saved to `config.toml`, and then the old one is closed. When the port stays the same, the old listener closes first. If any step fails, the console goes back to the old address and nothing is saved. The request is answered over the old connection. Live feeds and web terminals are disconnected. Logins are kept, but a switch between HTTP and HTTPS ends every session. The SFTP port cannot be used. Before opening over HTTP to the network, the page states the risk and asks for confirmation. The code is `Console` in `daemun-web/src/lib.rs`.
 - Administrator accounts (`admins.toml`) are separate from SFTP users. The first administrator is created with `daemun admin add`. If there is no administrator, the web UI shows only a "Create an administrator with the CLI" notice.
-- Session cookie: random 256 bits, `HttpOnly`, `SameSite=Strict`, `Secure` under TLS. Kept in server memory; expires after `session_ttl_secs`.
+- Session cookie: random 256 bits, `HttpOnly`, `SameSite=Strict`, `Secure` under TLS. It is named `daemun_session` over HTTP and `daemun_session_tls` over HTTPS (an HTTP page cannot replace a `Secure` cookie left in the browser, so with one name nobody could log in after a switch from HTTPS to HTTP). Kept in server memory; expires after `session_ttl_secs`.
 - A session remembers the administrator's password hash at login. If the administrator is deleted or the password changes, the session ends (the reason to change a password after a leak). The event and log streams (SSE) also recheck the session periodically, like an open terminal, and close if the session has ended.
 - When listening on loopback, only requests whose `Host` is `localhost`, `127.0.0.1` or `[::1]` are accepted (421). This keeps a DNS rebinding page, which points an attacker's domain at 127.0.0.1, from talking to the console as if it were the same origin.
 - CSRF: in addition to `SameSite=Strict`, requests that change state require the `X-Daemun-CSRF` header (the token received in the login response).
@@ -486,7 +489,7 @@ Passwords travel in plaintext only inside the pipe (local only, administrators o
 | Path escape | The Vfs checks (§8.3) are the only line of defense — escape attempts pinned down by integration tests |
 | Privilege escalation through a shell | Shell/exec only for accounts with the `shell` right (off by default, audited, disconnected immediately when revoked), forwarding refused (§17) |
 | Access through an agent | `direct-tcpip` only to registered agent names, per-account allow list. The agent's settings (exports, `--shell`) have the final say on the scope of the target server (§18.4–18.5) |
-| Abuse of the management channel | Pipe ACL for administrators only, remote refused, first instance required, CLI checks the server process (§11) / web is loopback by default, TLS mandatory when exposed, separate administrator accounts |
+| Abuse of the management channel | Pipe ACL for administrators only, remote refused, first instance required, CLI checks the server process (§11) / web is loopback by default, TLS mandatory when exposed (except when `allow_http` says otherwise, §12.4), separate administrator accounts |
 | Web attacks (CSRF, XSS, clickjacking) | SameSite=Strict + CSRF header, strict CSP, `X-Frame-Options: DENY`, `Origin` check for WebSocket |
 | Theft of configuration files | Data folder ACL locked before writing in every run mode (§7.1), only hashes stored, remote secrets with DPAPI (§16.9) |
 | Swapped update file | `service update` requires the release's SHA-256 (`--sha256`) and checks the copy in the install folder (§22) |
@@ -773,6 +776,7 @@ Library: `suppaftp` (MIT OR Apache-2.0) with the `tokio` + `tokio-rustls-ring` f
 **TLS**
 - The default is explicit (`AUTH TLS`) with certificate verification, and `PROT P` for the data channel. `data_protection = "clear"` is refused (if the control connection is protected, the data connection is always protected too).
 - Self-signed equipment certificates are allowed with a `ca` file or a `pin_sha256` fingerprint pin (only one of the two). There is no option to turn verification off entirely.
+- When a certificate is refused, `share test` fails at the `certificate` step and shows the cause and the SHA-256 fingerprint of the server's certificate. It disconnects before logging in, so no password is sent. After comparing it with the equipment's own fingerprint, the administrator confirms it with `daemun share trust <name> <AB:CD:...>` or "Trust this certificate" on the web, which saves it as `pin_sha256` and removes `ca`. If the certificate changes, it must be confirmed again. The state is `failed`, not `needs_trust` (the share reconnects by itself once the server renews its certificate).
 - `tls = "none"` (plaintext FTP) is also allowed as is.
 - The TLS session cache is kept per connection. A data connection must resume the session of its own control connection (required by, for example, vsftpd's `require_ssl_reuse` default), and a cache shared by the pool could hand out another connection's session.
 
@@ -977,7 +981,7 @@ Unsupported options (`source_addr`, `kex`, `ciphers`, `macs`, `host_key_algorith
 |---|---|---|
 | Shared folder list | `daemun share list` | **Shared folders** menu / `GET /shares` |
 | Add (local) | `daemun share add <name> --path <dir> [--quota 200GB] [--allow-symlink-create]` | `POST /shares` |
-| Add (FTP/FTPS) | `daemun share add <name> --ftp <host[:port]> --user <u> --password-stdin [--opt tls=implicit\|none] [--opt root=/out] [--opt encoding=cp949]` | `POST /shares` |
+| Add (FTP/FTPS) | `daemun share add <name> --ftp <host[:port]> --user <u> --password-stdin [--opt tls=implicit\|none] [--opt root=/out] [--opt encoding=cp949]`, and `daemun share trust <name> <AB:CD:...>` for a self-signed certificate | `POST /shares`, `POST /shares/{name}/trust` |
 | Add (SFTP) | `daemun share add <name> --sftp <host[:port]> --user <u> (--password \| --password-stdin \| --key-file <file> [--key-passphrase])`, `daemun share trust <name> <SHA256:...>` | Same screen / `POST /shares/{name}/trust` |
 | Add (agent) | `daemun share add <name> --agent <agent> --export <export> [--opt root=/sub]` | `POST /shares` (no screen) |
 | Change / delete | `daemun share set <name> [--path ..] [--quota ..] [--opt key=value …]` / `daemun share del <name> [--force]` | **Advanced** in shared folder edit / `PATCH`, `DELETE /shares/{name}` |

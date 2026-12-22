@@ -167,10 +167,12 @@ impl AdminService {
             ok: steps.iter().all(|s| s.ok),
             steps,
             host_key: outcome.host_key,
+            certificate: outcome.certificate,
         })
     }
 
-    /// Trusts an SFTP share's host key (`SHA256:...`), as `share test` showed it.
+    /// Trusts what `share test` showed: an SFTP share's host key (`SHA256:...`) or an FTPS
+    /// share's certificate (`AB:CD:...`).
     pub async fn trust_share(&self, name: &str, fingerprint: &str) -> AdminResult<()> {
         if self.state.remotes.own_host_key() == Some(fingerprint.trim()) {
             return Err(Reason::ShareSelfRelay.into());
@@ -317,6 +319,7 @@ fn test_local(path: &Path) -> ShareTestReport {
         ok,
         steps,
         host_key: None,
+        certificate: None,
     }
 }
 

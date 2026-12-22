@@ -307,16 +307,20 @@
     settings: "설정",
     connect: "접속과 로그인",
     "host key": "호스트 키",
+    certificate: "인증서 확인",
     login: "로그인",
     list: "목록을 읽을 수 있는지",
     write: "파일을 쓸 수 있는지",
   };
+  /** The FTPS certificate to offer for trust: the one the test refused. */
+  const offeredCert = $derived(report?.certificate ?? null);
   /** The key to offer for trust: the server's, when the host key step failed on it. */
-  const offered = $derived(
+  const offeredKey = $derived(
     report?.host_key && report.steps.some((st) => st.step === "host key" && !st.ok && !(st.message ?? "").includes("itself"))
       ? report.host_key
       : null,
   );
+  const offered = $derived(offeredCert ?? offeredKey);
   let trusting = $state(false);
 
   async function test(s: ShareInfo | string) {
@@ -334,9 +338,10 @@
   async function trust() {
     if (!testing || !offered) return;
     trusting = true;
+    const cert = offeredCert !== null;
     try {
       await api.trustShare(testing, offered);
-      say(t("{name}: 호스트 키를 신뢰합니다", { name: testing }));
+      say(cert ? t("{name}: 인증서를 신뢰합니다", { name: testing }) : t("{name}: 호스트 키를 신뢰합니다", { name: testing }));
       void load();
       await test(testing);
     } catch (e) {
@@ -491,7 +496,7 @@
             <option value="implicit">{t("FTPS, 처음부터 TLS (990번 포트)")}</option>
             <option value="none">{t("암호화하지 않음")}</option>
           </select>
-          <p class="hint">{t("인증서는 항상 확인합니다. 자체 서명 인증서는 고급 설정의 pin_sha256이나 ca로 신뢰합니다.")}</p>
+          <p class="hint">{t("인증서는 항상 확인합니다. 자체 서명 인증서는 저장한 뒤 점검에서 지문을 확인하고 신뢰하거나, 고급 설정의 ca로 신뢰합니다.")}</p>
         </div>
       {/if}
       <div class="pair">
@@ -587,8 +592,8 @@
       </ul>
       {#if offered}
         <div class="trust">
-          <p>{t("서버가 보낸 호스트 키")}</p>
-          <p class="mono">{offered}</p>
+          <p>{offeredCert ? t("서버가 보낸 인증서의 SHA-256 지문") : t("서버가 보낸 호스트 키")}</p>
+          <p class="mono break">{offered}</p>
           <p class="hint">{t("원격 서버 관리자에게 받은 지문과 같은지 확인한 뒤 신뢰하세요. 같지 않으면 신뢰하지 마세요.")}</p>
         </div>
       {/if}
@@ -596,7 +601,7 @@
     {/if}
     <div class="row">
       {#if offered}
-        <button type="button" class="btn btn-quiet" disabled={trusting} onclick={trust}>{t("이 키를 신뢰")}</button>
+        <button type="button" class="btn btn-quiet" disabled={trusting} onclick={trust}>{offeredCert ? t("이 인증서를 신뢰") : t("이 키를 신뢰")}</button>
       {/if}
       <button class="btn btn-primary">{t("닫기")}</button>
     </div>
