@@ -9,6 +9,7 @@ use russh::client::{self, GexParams, Handle};
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg};
 use russh::{Channel, ChannelMsg, Disconnect, Preferred, SshId};
 use russh::{cipher, compression, kex, mac};
+use russh_sftp::client::SftpSession;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
@@ -200,6 +201,18 @@ impl Session {
         }
         typing.abort();
         end
+    }
+
+    pub async fn sftp(&self) -> Result<SftpSession, Error> {
+        let mut channel = self.ssh.channel_open_session().await?;
+        channel.request_subsystem(true, "sftp").await?;
+        accepted(&mut channel, "SFTP").await?;
+        let config = russh_sftp::client::Config {
+            // The default 10 seconds are short for a disk that has to spin up.
+            request_timeout_secs: 60,
+            ..Default::default()
+        };
+        Ok(SftpSession::new_with_config(channel.into_stream(), config).await?)
     }
 
     /// Says goodbye, so the server does not have to notice a dropped connection.

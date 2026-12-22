@@ -5,6 +5,7 @@ mod auth;
 pub mod cli;
 mod hostkey;
 mod session;
+pub mod sftp;
 mod target;
 pub mod term;
 
@@ -58,6 +59,16 @@ pub enum Error {
     Closed,
     #[error("the remote program was ended by signal {0}")]
     Killed(String),
+    /// A line that `daemun-sftp` cannot read as a command.
+    #[error("{0}")]
+    Command(String),
+    /// A file or folder, here or on the server.
+    #[error("{path}: {why}")]
+    File { path: String, why: String },
+    #[error("the copy is not whole: {0} left out")]
+    LeftOut(usize),
+    #[error("the connection to the server was lost")]
+    Lost,
     #[error("{}", explain(.0))]
     Ssh(#[from] russh::Error),
     #[error("SFTP: {0}")]

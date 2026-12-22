@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "daemun-ssh"
 path = "src/bin/daemun-ssh.rs"
 
+[[bin]]
+name = "daemun-sftp"
+path = "src/bin/daemun-sftp.rs"
+
 [dependencies]
 daemun-core.workspace = true
 # For servers and keys other than Daemun's. hash-sha1 is only for hashed known_hosts lines.
