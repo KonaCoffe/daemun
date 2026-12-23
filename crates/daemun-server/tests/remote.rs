@@ -396,6 +396,33 @@ async fn ftps_share_needs_a_trusted_certificate() {
     assert!(!report.ok);
     let msg = report.steps[0].message.clone().unwrap();
     assert!(msg.contains("TLS"), "{msg}");
+    // The test shows the certificate it refused; trusting it is enough.
+    assert_eq!(report.steps[0].step, "certificate");
+    assert_eq!(report.certificate.as_deref(), Some(pin.as_str()));
+    s.admin.trust_share("untrusted", &pin).await.unwrap();
+    let report = s.admin.test_share("untrusted").await.unwrap();
+    assert!(report.ok && report.certificate.is_none(), "{report:?}");
+
+    // Another pin, or a CA that did not sign it: refused, shown, and replaced by trust.
+    let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let ca_file = certs.path().join("ca.pem");
+    std::fs::write(&ca_file, other.cert.pem()).unwrap();
+    let wrong_pin = daemun_server::remote::tls::cert_fingerprint(other.cert.der());
+    let ca = ca_file.to_str().unwrap();
+    for (name, extra) in [
+        ("wrong-pin", ("pin_sha256", wrong_pin.into())),
+        ("wrong-ca", ("ca", ca.into())),
+    ] {
+        s.admin.add_share(add(name, Some(extra))).await.unwrap();
+        let report = s.admin.test_share(name).await.unwrap();
+        assert!(!report.ok);
+        assert_eq!(report.certificate.as_deref(), Some(pin.as_str()), "{name}");
+        s.admin.trust_share(name, &pin).await.unwrap();
+        let report = s.admin.test_share(name).await.unwrap();
+        assert!(report.ok, "{name}: {report:?}");
+    }
+    assert!(s.admin.trust_share("wrong-ca", "SHA256:abc").await.is_err());
+    assert!(s.admin.trust_share("wrong-ca", " ").await.is_err());
 
     // Pinned, it works, and the data connection is protected too.
     s.admin

@@ -37,6 +37,12 @@ const REASONS: Record<Reason, string> = {
   share_not_remote: "{name}은(는) 로컬 폴더입니다. 원격 공유 폴더만 연결합니다.",
   keep_at_least_one_day: "적어도 1일은 남겨야 합니다.",
   log_file_over_total: "로그 파일 하나의 크기는 전체 보관 크기보다 클 수 없습니다.",
+  web_address: "{listen}은(는) 웹 관리가 쓸 수 있는 IP 주소와 포트가 아닙니다.",
+  web_address_missing: "이 컴퓨터에는 {listen} 주소가 없습니다.",
+  web_needs_tls: "{listen}은(는) 다른 컴퓨터에서 접속할 수 있는 주소입니다. 인증서를 지정하거나 HTTP를 허용하세요.",
+  web_tls_pair: "인증서와 개인 키를 둘 다 지정하세요.",
+  web_tls_files: "인증서나 개인 키를 쓸 수 없습니다: {detail}",
+  web_port_is_sftp: "{port}번은 SFTP 포트입니다. 다른 포트를 입력하세요.",
   needs_terminal_right: "{what}에는 터미널 권한이 필요합니다. 서비스 계정만큼 넓은 권한이기 때문입니다.",
   csrf_mismatch: "요청 확인 값이 맞지 않습니다. 페이지를 새로 고치세요.",
   terminal_not_allowed: "이 관리자는 터미널을 열 수 없습니다(daemun admin set <이름> --terminal true).",
@@ -54,6 +60,7 @@ const PRIVILEGES: Record<string, string> = {
   share_folder: "이 서버의 폴더 공유하기",
   audit_prune: "감사 기록 정리하기",
   retention: "로그 보관 기간 바꾸기",
+  web_access: "웹 관리 접속 설정 바꾸기",
 };
 
 /** The reason in the console's language, or null for a reason this console does not know. */

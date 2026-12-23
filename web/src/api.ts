@@ -54,6 +54,17 @@ export interface LogStorage {
   server: LogUsage;
 }
 
+/** How the console is reached: `[web]` in config.toml. */
+export interface WebAccess {
+  /** IP:port */
+  listen: string;
+  /** PEM files on the server; both or neither. */
+  tls_cert: string | null;
+  tls_key: string | null;
+  /** Plain HTTP beyond loopback. */
+  allow_http: boolean;
+}
+
 /** `[retention]` in config.toml; 0 means no limit. */
 export interface Retention {
   audit_days: number;
@@ -215,6 +226,8 @@ export interface ShareTestReport {
   steps: { step: string; ok: boolean; message: string | null }[];
   /** The host key an SFTP server offered, to trust it. */
   host_key?: string;
+  /** SHA-256 of the certificate an FTPS server offered, when it was refused. */
+  certificate?: string;
 }
 
 export interface SessionInfo {
@@ -322,6 +335,12 @@ export type Reason =
   | "share_not_remote"
   | "keep_at_least_one_day"
   | "log_file_over_total"
+  | "web_address"
+  | "web_address_missing"
+  | "web_needs_tls"
+  | "web_tls_pair"
+  | "web_tls_files"
+  | "web_port_is_sftp"
   | "needs_terminal_right"
   | "csrf_mismatch"
   | "terminal_not_allowed"
@@ -459,6 +478,9 @@ export const api = {
   },
   logLevel: () => request<LogLevelInfo>("GET", "/logs/level"),
   logStorage: () => request<LogStorage>("GET", "/logs/storage"),
+  web: () => request<WebAccess>("GET", "/web"),
+  /** Answers over the old address, then the console is at the new one. */
+  setWeb: (w: WebAccess) => request<WebAccess>("PUT", "/web", w),
   retention: () => request<Retention>("GET", "/logs/retention"),
   setRetention: (r: Retention) => request<Retention>("PUT", "/logs/retention", r),
   pruneLogs: (kind: LogKind, keep_days: number) => request<PruneResult>("POST", "/logs/prune", { kind, keep_days }),
@@ -474,6 +496,7 @@ export const api = {
   reconnectShare: (name: string) =>
     request<ShareHealth>("POST", "/shares/" + encodeURIComponent(name) + "/reconnect"),
   testShare: (name: string) => request<ShareTestReport>("POST", "/shares/" + encodeURIComponent(name) + "/test"),
+  /** `host_key`: the SFTP host key or FTPS certificate fingerprint the test showed. */
   trustShare: (name: string, host_key: string) =>
     request<void>("POST", "/shares/" + encodeURIComponent(name) + "/trust", { host_key }),
   quotaRescan: () => request<void>("POST", "/quota/rescan"),

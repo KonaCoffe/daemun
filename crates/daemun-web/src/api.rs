@@ -14,12 +14,12 @@ use daemun_core::api::{
     AdminError, AuditQuery, FirewallState, LogKind, LogStorage, NewShare, NewUser, PruneResult,
     SharePatch, Status, UserPatch,
 };
-use daemun_core::config::RetentionConfig;
+use daemun_core::config::{RetentionConfig, WebConfig};
 use daemun_core::reason::{Privilege, Reason};
 use daemun_core::shares::ShareKind;
 use daemun_core::users::Mount;
 use futures_util::{Stream, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
@@ -132,6 +132,7 @@ pub fn routes(state: AppState) -> Router {
         .route("/logs/storage", get(log_storage))
         .route("/logs/retention", get(get_retention).put(set_retention))
         .route("/logs/prune", post(prune_logs))
+        .route("/web", get(get_web).put(set_web))
         .route("/terminal", get(crate::terminal::open))
         .route("/terminal/targets", get(crate::terminal::targets))
         .route_layer(middleware::from_fn_with_state(
@@ -611,6 +612,49 @@ async fn set_retention(
 ) -> ApiResult<Json<RetentionConfig>> {
     server_admin(&s, &admin, Privilege::Retention)?;
     Ok(Json(s.admin.set_retention(r, &admin).await?))
+}
+
+/// How the console is reached: the part of `[web]` it can change itself (§12.4).
+#[derive(Serialize, Deserialize)]
+struct WebAccess {
+    listen: String,
+    tls_cert: Option<std::path::PathBuf>,
+    tls_key: Option<std::path::PathBuf>,
+    allow_http: bool,
+}
+
+impl From<WebConfig> for WebAccess {
+    fn from(c: WebConfig) -> Self {
+        Self {
+            listen: c.listen,
+            tls_cert: c.tls_cert,
+            tls_key: c.tls_key,
+            allow_http: c.allow_http,
+        }
+    }
+}
+
+async fn get_web(State(s): State<AppState>) -> Json<WebAccess> {
+    Json(s.admin.config().web.into())
+}
+
+/// Moves the console, and answers over the old connection. It names files of the server and
+/// can open the console to the network, so it takes a server administrator.
+async fn set_web(
+    State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+    JsonBody(w): JsonBody<WebAccess>,
+) -> ApiResult<Json<WebAccess>> {
+    server_admin(&s, &admin, Privilege::WebAccess)?;
+    let cfg = WebConfig {
+        listen: w.listen.trim().to_string(),
+        tls_cert: w.tls_cert,
+        tls_key: w.tls_key,
+        allow_http: w.allow_http,
+        ..s.admin.config().web
+    };
+    s.shared.change(cfg, admin).await?;
+    Ok(Json(s.admin.config().web.into()))
 }
 
 async fn log_level() -> impl IntoResponse {

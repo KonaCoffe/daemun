@@ -310,6 +310,9 @@ pub struct ShareTestReport {
     /// The host key an SFTP server offered (`SHA256:...`), to trust it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_key: Option<String>,
+    /// SHA-256 of the certificate an FTPS server offered (`AB:CD:...`), when it was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

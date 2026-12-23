@@ -11,6 +11,7 @@ mod sessions;
 mod shares;
 mod update;
 mod users;
+mod web;
 
 use std::sync::{Arc, RwLock};
 use std::time::Instant;

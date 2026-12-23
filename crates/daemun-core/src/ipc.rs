@@ -71,7 +71,8 @@ pub enum Request {
     ShareTest {
         name: String,
     },
-    /// Trusts an SFTP share's host key (`SHA256:...`).
+    /// Trusts an SFTP share's host key (`SHA256:...`), or an FTPS share's certificate
+    /// (`AB:CD:...`) in the same field.
     ShareTrust {
         name: String,
         host_key: String,

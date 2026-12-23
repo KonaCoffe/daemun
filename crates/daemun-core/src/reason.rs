@@ -86,6 +86,21 @@ pub enum Reason {
     KeepAtLeastOneDay,
     #[error("log_file_max_mb must not be larger than log_max_mb")]
     LogFileOverTotal,
+    #[error("'{listen}' is not an IP:port address for the web console")]
+    WebAddress { listen: String },
+    #[error("this computer has no address {listen} for the web console")]
+    WebAddressMissing { listen: String },
+    #[error(
+        "refusing to serve the web console on {listen} without TLS: set [web].tls_cert and \
+         tls_key, listen on 127.0.0.1, or accept plain HTTP with [web].allow_http = true"
+    )]
+    WebNeedsTls { listen: String },
+    #[error("[web] needs both tls_cert and tls_key, or neither")]
+    WebTlsPair,
+    #[error("the web console's certificate or key cannot be used: {detail}")]
+    WebTlsFiles { detail: String },
+    #[error("port {port} is the SFTP port; give the web console another one")]
+    WebPortIsSftp { port: u16 },
 
     // ---- forbidden ----
     #[error("{what} needs the terminal right: it reaches as far as the service account")]
@@ -116,6 +131,7 @@ pub enum Privilege {
     ShareFolder,
     AuditPrune,
     Retention,
+    WebAccess,
 }
 
 impl std::fmt::Display for Privilege {
@@ -130,6 +146,7 @@ impl std::fmt::Display for Privilege {
             Privilege::ShareFolder => "sharing a folder of this server",
             Privilege::AuditPrune => "cleaning up the audit log",
             Privilege::Retention => "changing how long logs are kept",
+            Privilege::WebAccess => "changing how the web console is reached",
         })
     }
 }
@@ -178,7 +195,13 @@ impl Reason {
             | ShareSelfRelay
             | ShareNotRemote { .. }
             | KeepAtLeastOneDay
-            | LogFileOverTotal => Kind::Invalid,
+            | LogFileOverTotal
+            | WebAddress { .. }
+            | WebAddressMissing { .. }
+            | WebNeedsTls { .. }
+            | WebTlsPair
+            | WebTlsFiles { .. }
+            | WebPortIsSftp { .. } => Kind::Invalid,
             NeedsTerminalRight { .. }
             | CsrfMismatch
             | TerminalNotAllowed

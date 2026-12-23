@@ -20,7 +20,15 @@ use crate::AppState;
 use crate::api::{ApiError, JsonBody};
 use daemun_core::reason::Reason;
 
-pub const COOKIE: &str = "daemun_session";
+/// The session cookie over plain HTTP and over TLS. Two names, because a browser that still
+/// holds a `Secure` cookie does not let an HTTP page replace it: after a switch from HTTPS
+/// to HTTP on the same host, nobody could log in.
+const COOKIE: &str = "daemun_session";
+const COOKIE_TLS: &str = "daemun_session_tls";
+
+fn cookie_name(state: &AppState) -> &'static str {
+    if state.secure { COOKIE_TLS } else { COOKIE }
+}
 pub const CSRF_HEADER: &str = "x-daemun-csrf";
 
 /// Failures from one address before it is locked out, and for how long.
@@ -162,19 +170,19 @@ fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
-fn cookie_token(headers: &HeaderMap) -> Option<String> {
+fn cookie_token(state: &AppState, headers: &HeaderMap) -> Option<String> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(Cookie::split_parse)
         .filter_map(Result::ok)
-        .find(|c| c.name() == COOKIE)
+        .find(|c| c.name() == cookie_name(state))
         .map(|c| c.value().to_string())
 }
 
 fn set_cookie(state: &AppState, value: String, max_age: Duration) -> String {
-    Cookie::build((COOKIE, value))
+    Cookie::build((cookie_name(state), value))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Strict)
@@ -209,7 +217,7 @@ pub async fn session(
     headers: HeaderMap,
 ) -> Result<Json<SessionState>, ApiError> {
     let admins = state.admins.load().map_err(AdminError::from)?;
-    let current = match cookie_token(&headers) {
+    let current = match cookie_token(&state, &headers) {
         Some(t) => live_session(&state, &t)?.map(|(s, a)| (a.terminal, s)),
         None => None,
     };
@@ -275,7 +283,7 @@ pub async fn login(
 }
 
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(token) = cookie_token(&headers) {
+    if let Some(token) = cookie_token(&state, &headers) {
         state.sessions.remove(&token);
     }
     (
@@ -295,7 +303,7 @@ pub async fn require_admin(
     mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let token = cookie_token(req.headers()).ok_or(ApiError::unauthorized())?;
+    let token = cookie_token(&state, req.headers()).ok_or(ApiError::unauthorized())?;
     let (session, _) = live_session(&state, &token)?.ok_or(ApiError::unauthorized())?;
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if !safe {
