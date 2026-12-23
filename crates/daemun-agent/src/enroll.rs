@@ -94,7 +94,10 @@ pub async fn enroll(dir: &AgentDir, opts: EnrollOptions) -> anyhow::Result<Agent
     let host_key = daemun_server::load_or_create_host_key(&dir.host_key())?;
 
     let connect = client::connect(
-        Arc::new(client::Config::default()),
+        Arc::new(client::Config {
+            preferred: daemun_server::ALGORITHMS,
+            ..Default::default()
+        }),
         (cfg.server.as_str(), cfg.port),
         Pinned(token.host_key.clone()),
     );

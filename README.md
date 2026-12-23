@@ -149,9 +149,24 @@ systemctl status daemun
 ### 릴리스 zip
 
 `packaging/scripts/package.sh`(Git Bash)가 `daemun-<버전>-x86_64-windows.zip`을 만들어요. 안에는 `daemun.exe`,
-`daemun-agent.exe`, `LICENSE`, `THIRDPARTY.md`(exe에 들어간 모든 것의 라이선스)가 있어요. 옆의
+`daemun-agent.exe`, 단독 클라이언트 `daemun-ssh.exe`와 `daemun-sftp.exe`, `LICENSE`, `THIRDPARTY.md`(exe에 들어간 모든 것의 라이선스)가 있어요. 옆의
 `daemun-<버전>-x86_64-windows.sha256`에는 zip과 각 exe의 SHA-256이 있어요. exe에는 코드 서명이 없어서 처음 실행할 때 SmartScreen이 경고할 수 있어요.
 `Get-FileHash daemun.exe`를 `.sha256` 파일과 비교하세요. 버전 번호와 릴리스 절차는 [docs/DESIGN.md §14.1](docs/DESIGN.md)에 있어요.
+
+### 단독 클라이언트
+
+OpenSSH가 없는 PC에서는 zip의 `daemun-ssh.exe`와 `daemun-sftp.exe`를 써요. 설치할 것 없이 파일 하나만 복사하면 되고,
+Daemun뿐 아니라 일반 SSH 서버에도 붙어요.
+
+```powershell
+.\daemun-ssh.exe -p 2222 admin@server                  # 셸 (shell 권한이 있는 계정)
+.\daemun-ssh.exe -p 2222 admin@server daemun status    # 명령 하나를 실행하고 그 종료 코드로 끝남
+.\daemun-sftp.exe -p 2222 alice@server                 # sftp> 에서 ls, cd, get, put … (help)
+.\daemun-sftp.exe -p 2222 -b jobs.txt alice@server     # 파일에 적은 명령을 차례로, 실패하면 멈춤
+```
+
+처음 접속하면 서버의 지문을 보여 주고 물어요. `daemun hostkey` 출력과 같으면 `yes`를 입력하세요. 나중에 키가 바뀌어 있으면
+접속을 거부해요. 옵션과 명령은 [docs/DESIGN.md §27](docs/DESIGN.md)에 있어요.
 
 ## 계정
 

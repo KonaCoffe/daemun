@@ -41,7 +41,7 @@ CC_x86_64_pc_windows_gnu=clang CFLAGS_x86_64_pc_windows_gnu="--target=x86_64-w64
 
 ## 크레이트와 의존 방향
 
-`daemun-core` ← `daemun-server` ← `daemun-web` ← `daemun`(CLI 실행 파일), `daemun-agent`(server에 의존). `daemun-setup`(Windows 설치 프로그램)은 core에만 의존한다. core는 네트워크 코드도 다른 크레이트 의존도 없다.
+`daemun-core` ← `daemun-server` ← `daemun-web` ← `daemun`(CLI 실행 파일), `daemun-agent`(server에 의존). `daemun-setup`(Windows 설치 프로그램)과 `daemun-client`(단독 SSH·SFTP 클라이언트)는 core에만 의존한다(`daemun-client`의 테스트만 server를 쓴다). core는 네트워크 코드도 다른 크레이트 의존도 없다.
 
 | 위치 | 내용 |
 |---|---|
@@ -50,6 +50,7 @@ CC_x86_64_pc_windows_gnu=clang CFLAGS_x86_64_pc_windows_gnu="--target=x86_64-w64
 | `crates/daemun-web/src` | axum `/api/v1`(`api.rs`), 언어팩 `/i18n`(`i18n.rs`, 내장 팩은 `crates/daemun-web/i18n/`), 로그인·CSRF(`auth.rs`), WebSocket 터미널, TLS, SPA 내장(`assets.rs`, `build.rs`), 라우터 테스트(`tests.rs`) |
 | `crates/daemun/src` | CLI 하위 명령마다 파일 하나(`user.rs`, `share.rs`, `port.rs`, `session.rs`, `log.rs`, `admin.rs`, `agent.rs`), `run.rs`(서버 기동·종료), `ctl.rs`(제어 채널 클라이언트), `service.rs`(Windows 서비스), `update/`, `logging.rs` |
 | `crates/daemun-agent/src` | 에이전트: 등록(`enroll.rs`), 터널(`lib.rs`), 서비스, 업데이트 |
+| `crates/daemun-client/src` | 단독 클라이언트 `daemun-ssh`·`daemun-sftp`(DESIGN §27, 릴리스 zip에만 들어감): 접속과 알고리즘 목록(`session.rs`), known_hosts(`hostkey.rs`), 로그인(`auth.rs`), 터미널(`term.rs`), SFTP 명령과 전송(`sftp/`). 여기서 켜는 russh feature는 워크스페이스 빌드의 서버에도 켜지므로, 서버가 제안하는 목록은 `daemun_server::ALGORITHMS`로 고정하고 `tests/server_offers.rs`가 지킨다 |
 | `crates/daemun-setup/src` | Windows setup.exe: egui를 CPU로 그리는 한국어/영어 화면(`app.rs`, `window.rs`, `raster.rs`, `text.rs`), 빌드 때 `DAEMUN_MSI`의 MSI를 담아 조용히 설치하고 `daemun admin add --password-stdin`으로 첫 관리자(`install.rs`). Windows가 아니면 안내만 하는 main. 설정 값 검사는 core `config::{check_port, check_web_listen, Config::apply_install}` |
 | `crates/daemun/wix/main.wxs` | MSI(cargo-wix). 서비스 설정은 `service.rs`의 `SERVICE_*` 상수와 같아야 하고 `src/packaging_tests.rs`가 확인한다. config.toml은 숨은 명령 `daemun install-config`(`installer.rs`)가 쓴다 |
 | `web/` | Svelte 5 + Vite SPA. `src/pages/*.svelte` 화면, `src/api.ts` API 클라이언트, `src/i18n/` 번역 런타임, `src/lib/errors.ts` 오류 사유 문구. 디자인 규칙은 `design/README.md` |
@@ -81,7 +82,7 @@ CC_x86_64_pc_windows_gnu=clang CFLAGS_x86_64_pc_windows_gnu="--target=x86_64-w64
 
 ## 테스트
 
-- 통합 테스트는 프로세스 안에서 실제 서버를 띄우고 russh/russh-sftp 클라이언트로 접속한다: `crates/daemun-server/tests/{sftp,mounts,control,shell,remote,port,agent_tunnel}.rs`, `crates/daemun-agent/tests/`.
+- 통합 테스트는 프로세스 안에서 실제 서버를 띄우고 russh/russh-sftp 클라이언트로 접속한다: `crates/daemun-server/tests/{sftp,mounts,control,shell,remote,port,agent_tunnel}.rs`, `crates/daemun-agent/tests/`, `crates/daemun-client/tests/`(빌드한 exe도 실행한다).
 - `remote.rs`는 libunftp(FTP)와 또 다른 Daemun(SFTP)을 원격으로 쓴다. 약 20초 걸린다.
 - Windows 전용 테스트: 정션·`.lnk`(`mounts.rs`의 `links_lead_to_the_users_folders_only`), DPAPI 0.1.0 호환. Unix 짝: `symlinks_lead_to_the_users_folders_only`.
 - `shell.rs` 테스트는 `cfg!(windows)`로 `cmd` 문법과 `sh` 문법을 나눈다.
