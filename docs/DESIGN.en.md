@@ -539,6 +539,7 @@ Self-update (§22) only accepts versions higher than the current one. So version
 - There is no code signing certificate, so releases go out unsigned, and Windows SmartScreen may warn on first run.
 - `package.sh` has a signing hook: if `DAEMUN_SIGN_CMD` is given a command that signs one file (the last argument is the exe path), files are signed before the hashes are computed. For example: `signtool sign /fd SHA256 /tr <timestamp URL> /td SHA256 /f cert.pfx /p ...`, or Azure Trusted Signing. If empty, nothing is signed and the script says so. If the signing command fails, the script stops.
 - Self-update does not check Authenticode signatures.
+- Release builds of `daemun.exe`, `daemun-agent.exe` and setup.exe carry version information (product name, description, version, copyright) and an icon. The values are in `[package.metadata.winresource]` of each crate's `Cargo.toml`, the icon is `docs/brand/daemun.ico`, and `build.rs` embeds them with `winresource`. This needs a resource compiler (`rc.exe` from MSVC, `windres` for gnu cross-builds), so debug builds go without. It does not replace signing.
 
 ### 14.3 Installers and packages
 

@@ -539,6 +539,7 @@ pub trait Firewall {
 - 코드 서명 인증서가 없어서 릴리스는 서명하지 않은 채로 나가고, Windows SmartScreen이 처음 실행 때 경고할 수 있다.
 - `package.sh`에는 서명 훅이 있다: `DAEMUN_SIGN_CMD`에 파일 하나를 서명하는 명령을 주면(마지막 인자가 exe 경로) 해시를 계산하기 전에 서명한다. 예: `signtool sign /fd SHA256 /tr <타임스탬프 URL> /td SHA256 /f cert.pfx /p ...`, 또는 Azure Trusted Signing. 비어 있으면 서명하지 않고 그 사실을 알린다. 서명 명령이 실패하면 스크립트가 멈춘다.
 - 셀프 업데이트는 Authenticode 서명을 확인하지 않는다.
+- 릴리스 빌드의 `daemun.exe`, `daemun-agent.exe`, setup.exe에는 버전 정보(제품 이름, 설명, 버전, 저작권)와 아이콘이 들어간다. 값은 각 crate `Cargo.toml`의 `[package.metadata.winresource]`, 아이콘은 `docs/brand/daemun.ico`이고 `build.rs`가 `winresource`로 넣는다. 리소스 컴파일러(MSVC의 `rc.exe`, gnu 교차 빌드는 `windres`)가 필요해서 디버그 빌드에는 넣지 않는다. 서명을 대신하지는 않는다.
 
 ### 14.3 설치 프로그램과 패키지
 

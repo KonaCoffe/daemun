@@ -25,7 +25,7 @@ Windows 계정 대신 자체 계정을 쓰고, 계정마다 홈 폴더 밖으로
 이름은 영어 *daemon*처럼 읽히기도 하고, 곳간 앞의 대문이라는 뜻도 있어요.
 
 > [!NOTE]
-> [Releases](https://github.com/KonnaCoffe/daemun/releases)에서 zip을 받거나 소스에서 빌드하세요.
+> [Releases](https://github.com/KonaCoffe/daemun/releases)에서 zip을 받거나 소스에서 빌드하세요.
 
 ## 왜 Daemun인가요?
 
@@ -74,7 +74,7 @@ Windows 계정 대신 자체 계정을 쓰고, 계정마다 홈 폴더 밖으로
 Windows에 Rust 1.89 이상과 Node.js가 있어야 해요. release 빌드가 웹 콘솔을 실행 파일 안에 넣기 때문에 웹 콘솔을 먼저 빌드해요.
 
 ```powershell
-git clone https://github.com/KonnaCoffe/daemun.git
+git clone https://github.com/KonaCoffe/daemun.git
 cd daemun
 cd web; npm ci; npm run build; cd ..
 cargo build --release

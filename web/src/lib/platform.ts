@@ -57,6 +57,6 @@ export function runModeText(mode: string | undefined): string {
 export function restartHint(): string {
   if (isWindows()) return t("서비스를 다시 시작하세요(daemun service restart).");
   if (inContainer()) return t("컨테이너를 다시 시작하세요(docker restart).");
-  if (platform() === "macos") return t("Daemun을 다시 시작하세요(launchd라면 sudo launchctl kickstart -k system/io.github.konnacoffe.daemun).");
+  if (platform() === "macos") return t("Daemun을 다시 시작하세요(launchd라면 sudo launchctl kickstart -k system/io.github.konacoffe.daemun).");
   return t("Daemun을 다시 시작하세요(systemd라면 sudo systemctl restart daemun).");
 }
