@@ -118,6 +118,9 @@ pub enum FtpTls {
     /// `AUTH TLS` on the normal port.
     #[default]
     Explicit,
+    /// `AUTH TLS`, or plain FTP from a server that does not offer it. Someone in between can
+    /// take the offer away and read the password, so this is never the default.
+    ExplicitIfAvailable,
     /// TLS from the first byte, usually port 990.
     Implicit,
     /// Plain FTP.
@@ -547,7 +550,7 @@ impl Options for FtpShare {
         if self.tls == FtpTls::None
             && (self.ca.is_some() || self.pin_sha256.is_some() || self.server_name.is_some())
         {
-            return Err("ca, pin_sha256 and server_name need tls = explicit or implicit".into());
+            return Err("ca, pin_sha256 and server_name mean nothing with tls = none".into());
         }
         if let Some(pin) = &self.pin_sha256 {
             parse_pin(pin)?;

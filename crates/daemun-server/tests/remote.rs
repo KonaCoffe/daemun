@@ -779,3 +779,63 @@ async fn implicit_ftps_share_lists_and_copies() {
     let (_ssh, client) = sftp(s.port, "bob").await;
     exercise(&client, ftp_root.path()).await;
 }
+
+/// `tls = explicit_if_available` goes without TLS only where the server turns `AUTH TLS` down:
+/// not over a certificate it does not trust, and not once the share trusts a certificate.
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_ftp_only_from_a_server_without_tls() {
+    let ftp_root = tempfile::tempdir().unwrap();
+    let certs = tempfile::tempdir().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let (cert_file, key_file) = (certs.path().join("c.pem"), certs.path().join("k.pem"));
+    std::fs::write(&cert_file, cert.cert.pem()).unwrap();
+    std::fs::write(&key_file, cert.signing_key.serialize_pem()).unwrap();
+    let pin = daemun_server::remote::tls::cert_fingerprint(cert.cert.der());
+    let root = ftp_root.path().to_path_buf();
+    let server = libunftp::ServerBuilder::new(Box::new(move || {
+        unftp_sbe_fs::Filesystem::new(root.clone()).unwrap()
+    }))
+    .ftps(cert_file, key_file)
+    .passive_ports(50401..=50500)
+    .build()
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let with_tls = listener.local_addr().unwrap().port();
+    tokio::spawn(server.listen_with_listener(listener));
+    let (without_tls, _ftp) = ftp_server(ftp_root.path().into(), 0).await;
+
+    let s = start().await;
+    let test = async |name: &str, port: u16, tls: &str, pin: Option<&str>| {
+        let mut pairs = vec![
+            ("host", toml::Value::from("127.0.0.1")),
+            ("port", i64::from(port).into()),
+            ("tls", tls.into()),
+        ];
+        pairs.extend(pin.map(|p| ("pin_sha256", p.into())));
+        s.admin
+            .add_share(NewShare {
+                name: name.into(),
+                kind: ShareKind::Ftp(opts(&pairs)),
+                quota: None,
+                allow_symlink_create: false,
+                secrets: Default::default(),
+            })
+            .await
+            .unwrap();
+        s.admin.test_share(name).await.unwrap()
+    };
+    let maybe = "explicit_if_available";
+    let r = test("plain", without_tls, maybe, None).await;
+    assert!(r.ok, "{r:?}");
+    assert!(!test("required", without_tls, "explicit", None).await.ok);
+    let r = test("secure", with_tls, maybe, Some(&pin)).await;
+    assert!(r.ok, "{r:?}");
+
+    let r = test("untrusted", with_tls, maybe, None).await;
+    assert!(!r.ok);
+    assert_eq!(r.certificate.as_deref(), Some(pin.as_str()));
+    let r = test("stripped", without_tls, maybe, Some(&pin)).await;
+    assert!(!r.ok);
+    let msg = r.steps[0].message.clone().unwrap();
+    assert!(msg.contains("no longer offers"), "{msg}");
+}

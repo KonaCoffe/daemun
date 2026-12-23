@@ -30,7 +30,8 @@ pub enum ShareCmd {
         /// The agent's export to mount
         #[arg(long, requires = "agent")]
         export: Option<String>,
-        /// An FTP server, host[:port]. FTPS (explicit TLS) unless --opt tls=implicit or none
+        /// An FTP server, host[:port]. FTPS (explicit TLS) unless --opt tls=implicit,
+        /// explicit_if_available (plain FTP when the server has no TLS) or none
         #[arg(long, conflicts_with = "sftp", requires = "user")]
         ftp: Option<String>,
         /// An SFTP server, host[:port]

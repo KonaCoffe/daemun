@@ -271,6 +271,7 @@
     formError = null;
     busy = true;
     const q = quota.trim();
+    let check: string | null = null;
     try {
       if (editing) {
         const patch: SharePatch = {};
@@ -287,6 +288,7 @@
           if (Object.keys(opts).length) patch.opts = opts;
           const sec = secrets();
           if (Object.keys(sec).length) patch.secrets = sec;
+          if (patch.opts || patch.secrets) check = editing.name;
         }
         await api.updateShare(editing.name, patch);
         saved(t("{name} 공유 폴더를 바꿨습니다", { name: editing.name }));
@@ -296,9 +298,11 @@
       } else {
         const body = { kind, name: name.trim(), ...wanted(), secrets: secrets() } as ShareKind & { name: string; secrets: ShareSecrets };
         await api.addShare(body);
-        saved(kind === "sftp" ? t("{name}을(를) 추가했습니다. 점검에서 서버의 호스트 키를 확인하세요", { name: name.trim() }) : t("{name} 공유 폴더를 추가했습니다", { name: name.trim() }));
+        saved(t("{name} 공유 폴더를 추가했습니다", { name: name.trim() }));
+        check = name.trim();
       }
       dialog.close();
+      if (check) void checkSaved(check);
     } catch (err) {
       formError = err;
     } finally {
@@ -311,7 +315,7 @@
     if (s.kind === "local") return s.path;
     const o = options(s);
     if (s.kind === "agent") return `agent://${o.agent}/${o.export}${o.root ?? ""}`;
-    const scheme = s.kind === "sftp" ? "sftp" : o.tls === "none" ? "ftp" : o.tls === "implicit" ? "ftps" : "ftpes";
+    const scheme = s.kind === "sftp" ? "sftp" : o.tls === "none" || o.tls === "explicit_if_available" ? "ftp" : o.tls === "implicit" ? "ftps" : "ftpes";
     const p = o.port ?? (s.kind === "sftp" ? 22 : o.tls === "implicit" ? 990 : 21);
     const u = o.user ?? (s.kind === "ftp" ? "anonymous" : "");
     return `${scheme}://${u}@${o.host}:${p}${o.root ?? "/"}`;
@@ -343,13 +347,37 @@
   let trusting = $state(false);
 
   async function test(s: ShareInfo | string) {
-    testing = typeof s === "string" ? s : s.name;
+    const share = typeof s === "string" ? s : s.name;
+    testing = share;
     report = null;
     if (!testDialog.open) testDialog.showModal();
     try {
-      report = await api.testShare(testing);
+      const r = await api.testShare(share);
+      // A slow test must not fill in the report of the share looked at since.
+      if (testing === share) report = r;
     } catch (e) {
+      if (testing !== share) return;
       testDialog.close();
+      error = e;
+    }
+  }
+
+  /** After a remote share is saved: quiet when it works, else the report, with the
+   * certificate or host key to trust if that is what is missing. */
+  async function checkSaved(share: string) {
+    try {
+      const r = await api.testShare(share);
+      if (r.ok) {
+        say(t("{name}: 접속을 확인했습니다", { name: share }));
+      } else if (!document.querySelector("dialog[open]")) {
+        testing = share;
+        report = r;
+        testDialog.showModal();
+      } else {
+        say(t("{name}: 연결하지 못했습니다", { name: share }));
+      }
+      void load();
+    } catch (e) {
       error = e;
     }
   }
@@ -357,18 +385,20 @@
   async function trust() {
     if (!testing || !offered) return;
     trusting = true;
+    const share = testing;
     const cert = offeredCert !== null;
     try {
-      await api.trustShare(testing, offered);
-      say(cert ? t("{name}: 인증서를 신뢰합니다", { name: testing }) : t("{name}: 호스트 키를 신뢰합니다", { name: testing }));
+      await api.trustShare(share, offered);
+      say(cert ? t("{name}: 인증서를 신뢰합니다", { name: share }) : t("{name}: 호스트 키를 신뢰합니다", { name: share }));
       void load();
-      await test(testing);
     } catch (e) {
       testDialog.close();
       error = e;
+      return;
     } finally {
       trusting = false;
     }
+    await test(share);
   }
 
   // ---- remove ----
@@ -533,11 +563,17 @@
         <div class="field">
           <label for="rt">{t("암호화")}</label>
           <select id="rt" bind:value={tls}>
-            <option value="explicit">{t("FTPS, 접속 후 TLS 시작 (FTPES)")}</option>
-            <option value="implicit">{t("FTPS, 처음부터 TLS (990번 포트)")}</option>
-            <option value="none">{t("암호화하지 않음")}</option>
+            <option value="explicit_if_available">{t("사용 가능한 경우 TLS를 통한 명시적 FTP 사용")}</option>
+            <option value="explicit">{t("TLS를 통한 명시적 FTP 필요 (21번 포트)")}</option>
+            <option value="implicit">{t("TLS를 통한 묵시적 FTP 필요 (990번 포트)")}</option>
+            <option value="none">{t("일반 FTP만 사용 (안전하지 않음)")}</option>
           </select>
-          <p class="hint">{t("인증서는 항상 확인합니다. 자체 서명 인증서는 저장한 뒤 점검에서 지문을 확인하고 신뢰하거나, 고급 설정의 ca로 신뢰합니다.")}</p>
+          {#if tls === "explicit_if_available"}
+            <p class="hint">{t("서버가 TLS를 지원하지 않으면 비밀번호와 파일을 암호화하지 않고 보냅니다. 인증서를 신뢰해 둔 서버에는 암호화 없이 보내지 않습니다.")}</p>
+          {:else if tls === "none"}
+            <p class="hint">{t("비밀번호와 파일을 암호화하지 않고 보냅니다.")}</p>
+          {/if}
+          <p class="hint">{t("인증서는 항상 확인합니다. 신뢰할 수 없는 인증서면 저장할 때 지문을 보여 드리니, 맞는지 확인하고 신뢰하세요. 고급 설정의 ca로 신뢰할 수도 있습니다.")}</p>
         </div>
       {/if}
       <div class="pair">

@@ -815,8 +815,9 @@ Library: `suppaftp` (MIT OR Apache-2.0) with the `tokio` + `tokio-rustls-ring` f
 
 **TLS**
 - The default is explicit (`AUTH TLS`) with certificate verification, and `PROT P` for the data channel. With implicit TLS `PBSZ 0` and `PROT P` are sent after login too, and a server that refuses them as unknown still gets TLS. `data_protection = "clear"` is refused (if the control connection is protected, the data connection is always protected too).
+- `explicit_if_available` is not the default, because someone in between who blocks `AUTH TLS` gets the password in the clear. It goes without TLS only when the server refuses `AUTH TLS`, with a warning. A certificate or `PROT P` problem is a failure, and a share with `ca` or `pin_sha256` (a server reached over TLS before) never goes without TLS.
 - Self-signed equipment certificates are allowed with a `ca` file or a `pin_sha256` fingerprint pin (only one of the two). There is no option to turn verification off entirely.
-- When a certificate is refused, `share test` fails at the `certificate` step and shows the cause and the SHA-256 fingerprint of the server's certificate. It disconnects before logging in, so no password is sent. After comparing it with the equipment's own fingerprint, the administrator confirms it with `daemun share trust <name> <AB:CD:...>` or "Trust this certificate" on the web, which saves it as `pin_sha256` and removes `ca`. If the certificate changes, it must be confirmed again. The state is `failed`, not `needs_trust` (the share reconnects by itself once the server renews its certificate).
+- When a certificate is refused, `share test` fails at the `certificate` step and shows the cause and the SHA-256 fingerprint of the server's certificate. It disconnects before logging in, so no password is sent. After comparing it with the equipment's own fingerprint, the administrator confirms it with `daemun share trust <name> <AB:CD:...>` or "Trust this certificate" on the web, which saves it as `pin_sha256` and removes `ca`. If the certificate changes, it must be confirmed again. The state is `failed`, not `needs_trust` (the share reconnects by itself once the server renews its certificate). The console runs the same test by itself right after a remote share is saved (added, or its options or secrets changed) and shows this only when it fails. It never trusts without the fingerprint being confirmed.
 - `tls = "none"` (plaintext FTP) is also allowed as is.
 - The TLS session cache is kept per connection. A data connection must resume the session of its own control connection (required by, for example, vsftpd's `require_ssl_reuse` default), and a cache shared by the pool could hand out another connection's session.
 
@@ -858,7 +859,7 @@ Library: `suppaftp` (MIT OR Apache-2.0) with the `tokio` + `tokio-rustls-ring` f
 | Login | `user`, `password` | anonymous, — | Password stored with DPAPI (§16.9) |
 | | `account` | none | Servers that require the `ACCT` command |
 | | `init_commands` | `[]` | Commands sent in order right after login (e.g. `SITE UMASK 002`). Connection fails if a reply is not 2xx or 3xx |
-| TLS | `tls` | `explicit` | `explicit`(AUTH TLS) \| `implicit` \| `none` |
+| TLS | `tls` | `explicit` | `explicit`(AUTH TLS) \| `explicit_if_available`(plain if the server refuses `AUTH TLS` with 5xx) \| `implicit` \| `none` |
 | | `tls_min` | `1.2` | `1.2` \| `1.3` |
 | | `ca`, `pin_sha256` | System trust store | Self-signed equipment: a CA file or a certificate fingerprint pin |
 | | `server_name` | `host` | Name used for certificate name verification (when connecting by IP) |
