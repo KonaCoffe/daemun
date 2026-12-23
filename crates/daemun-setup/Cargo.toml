@@ -10,6 +10,7 @@ publish = false
 
 [build-dependencies]
 embed-manifest = "1.5"
+winresource = "0.1.34"
 
 # Everything is Windows-only: elsewhere the crate builds a stub, so the workspace builds on
 # every OS. egui draws on the CPU (softbuffer), since servers and VMs often have no GPU.
@@ -23,3 +24,11 @@ rfd = "0.18.0"
 softbuffer = { version = "0.4.8", default-features = false }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 windows-sys = { workspace = true, features = ["Win32_System_ApplicationInstallationAndServicing", "Win32_UI_WindowsAndMessaging"] }
+
+# Version information of the exe on Windows (build.rs); the version is the package's.
+[package.metadata.winresource]
+ProductName = "Daemun"
+FileDescription = "Daemun Setup"
+CompanyName = "Daemun"
+LegalCopyright = "Copyright (c) 2026 KonaCoffe"
+OriginalFilename = "daemun-setup.exe"

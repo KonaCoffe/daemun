@@ -23,6 +23,7 @@ serde_json.workspace = true
 
 [build-dependencies]
 embed-manifest = "1.5"
+winresource = "0.1.34"
 
 [target.'cfg(windows)'.dependencies]
 windows-service.workspace = true
@@ -31,6 +32,14 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 [dev-dependencies]
 log = "0.4"
 tempfile.workspace = true
+
+# Version information of the exe on Windows (build.rs); the version is the package's.
+[package.metadata.winresource]
+ProductName = "Daemun"
+FileDescription = "Daemun SSH/SFTP Server"
+CompanyName = "Daemun"
+LegalCopyright = "Copyright (c) 2026 KonaCoffe"
+OriginalFilename = "daemun.exe"
 
 # Linux packages (docs/DESIGN.md §14.3). Build the web console and a release build first:
 #   cargo build --release --locked -p daemun -p daemun-agent
