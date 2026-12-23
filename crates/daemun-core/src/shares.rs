@@ -31,7 +31,7 @@ impl ShareKind {
             ShareKind::Local { path } => path.display().to_string(),
             ShareKind::Ftp(f) => {
                 let scheme = match f.tls {
-                    FtpTls::None => "ftp",
+                    FtpTls::None | FtpTls::ExplicitIfAvailable => "ftp",
                     FtpTls::Explicit => "ftpes",
                     FtpTls::Implicit => "ftps",
                 };

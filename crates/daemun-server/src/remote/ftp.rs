@@ -492,11 +492,22 @@ impl Pool {
                 .await
                 .map_err(|e| fail("connection", e))?,
         };
-        if let (FtpTls::Explicit, Some(cfg)) = (c.tls, &tls) {
-            ftp = tokio::time::timeout(limit, ftp.into_secure(connector(cfg), self.domain()))
-                .await
-                .map_err(|_| timed_out("TLS"))?
-                .map_err(|e| fail("TLS", e))?;
+        if let (FtpTls::Explicit | FtpTls::ExplicitIfAvailable, Some(cfg)) = (c.tls, &tls) {
+            let secured =
+                tokio::time::timeout(limit, ftp.into_secure(connector(cfg), self.domain()))
+                    .await
+                    .map_err(|_| timed_out("TLS"))?;
+            ftp = match secured {
+                Ok(f) => f,
+                Err(e @ FtpError::UnexpectedResponse(_))
+                    if c.tls == FtpTls::ExplicitIfAvailable =>
+                {
+                    self.without_tls(addr, limit)
+                        .await?
+                        .ok_or_else(|| fail("TLS", e))?
+                }
+                Err(e) => return Err(fail("TLS", e)),
+            };
         }
         ftp.set_passive_nat_workaround(c.passive_host == PassiveHost::Control);
         ftp.set_mode(if self.epsv.load(Ordering::Relaxed) {
@@ -532,6 +543,21 @@ impl Pool {
             Ok(Err(e)) => return Err(fail("login", e)),
             Ok(Ok(())) => {}
         }
+        if c.tls == FtpTls::Implicit {
+            // Explicit TLS asked for this on the way in. Without it many servers keep data
+            // connections in the clear or refuse them. One that knows neither command protects
+            // them anyway; either way this end only ever speaks TLS on them.
+            for line in ["PBSZ 0", "PROT P"] {
+                match tokio::time::timeout(cmd, ftp.custom_command(line, &positive())).await {
+                    Err(_) => return Err(timed_out(line)),
+                    Ok(Err(FtpError::UnexpectedResponse(r))) => {
+                        tracing::debug!(host = %c.host, "{line} refused: {}", r.status.code());
+                    }
+                    Ok(Err(e)) => return Err(fail(line, e)),
+                    Ok(Ok(_)) => {}
+                }
+            }
+        }
         let feats = Arc::new(ftp.feat().await.unwrap_or_default());
         let utf8 = self.encoding == encoding_rs::UTF_8;
         let send_utf8 = match c.utf8_opts {
@@ -564,10 +590,38 @@ impl Pool {
         })
     }
 
-    /// Whether `e` is the server refusing `EPSV`; from then on this pool uses `PASV`.
+    /// A plain connection for `tls = explicit_if_available`, but only to a server that turns
+    /// `AUTH TLS` down: None when it takes it, so that what went wrong after that (a
+    /// certificate, `PROT P`) never ends in a password sent in the clear.
+    async fn without_tls(&self, addr: SocketAddr, limit: Duration) -> FsResult<Option<Ftp>> {
+        let c = &self.cfg;
+        let fail = |e: FtpError| FsError::Failure(format!("connection: {e}"));
+        let mut ftp = Ftp::connect_timeout(addr, limit).await.map_err(fail)?;
+        let answer = tokio::time::timeout(limit, ftp.custom_command("AUTH TLS", &positive()))
+            .await
+            .map_err(|_| FsError::Failure("AUTH TLS: timed out".into()))?;
+        match answer {
+            Ok(_) => Ok(None),
+            Err(e) if matches!(status_code(&e), Some(500..=599)) => {
+                if c.pin_sha256.is_some() || c.ca.is_some() {
+                    return Err(FsError::Failure(
+                        "TLS: the server no longer offers it, although this share trusts its \
+                         certificate; not sending the password unprotected"
+                            .into(),
+                    ));
+                }
+                tracing::warn!(host = %c.host, "the server offers no TLS; the password and files travel unprotected");
+                Ok(Some(ftp))
+            }
+            Err(e) => Err(fail(e)),
+        }
+    }
+
+    /// Whether `e` is the server refusing `EPSV`; from then on this pool uses `PASV`. Some
+    /// answer `EPSV` as if they took it and then say 425, "use PORT, PASV or EPSV first".
     fn epsv_refused(&self, e: &FtpError) -> bool {
         let refused = self.cfg.passive_cmd == PassiveCmd::Auto
-            && matches!(status_code(e), Some(500..=504))
+            && matches!(status_code(e), Some(425 | 500..=504))
             && self.epsv.swap(false, Ordering::Relaxed);
         if refused {
             tracing::info!(host = %self.cfg.host, "remote server refuses EPSV; using PASV");

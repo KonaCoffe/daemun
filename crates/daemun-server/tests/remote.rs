@@ -652,3 +652,190 @@ async fn a_server_that_accepts_and_says_nothing_does_not_hang_the_share() {
     assert!(states.contains(&HealthState::Failed), "{states:?}");
     hold.abort();
 }
+
+/// libunftp speaks explicit TLS only. This puts implicit TLS in front of it: TLS from the first
+/// byte towards the client, `AUTH TLS` towards libunftp. Data connections go straight to
+/// libunftp, which protects them only after `PROT P`. Listings after `EPSV` get the 425 of
+/// servers that answer `EPSV` but only honour `PASV`.
+async fn implicit_front(backend: u16, cert: &rcgen::CertifiedKey<rcgen::KeyPair>) -> u16 {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, ServerName};
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+
+    let der = cert.cert.der().clone();
+    let key = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+    #[allow(deprecated)]
+    let ring = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let server = ServerConfig::builder_with_provider(ring.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der.clone()], key)
+        .unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(der).unwrap();
+    let client = ClientConfig::builder_with_provider(ring)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let (acceptor, connector) = (acceptor.clone(), connector.clone());
+            tokio::spawn(async move {
+                let front = acceptor.accept(tcp).await?;
+                let mut back =
+                    BufReader::new(tokio::net::TcpStream::connect(("127.0.0.1", backend)).await?);
+                let (mut welcome, mut line) = (String::new(), String::new());
+                back.read_line(&mut welcome).await?;
+                back.write_all(b"AUTH TLS\r\n").await?;
+                back.read_line(&mut line).await?;
+                assert!(line.starts_with("234"), "{line}");
+                let name = ServerName::try_from("localhost").unwrap();
+                let back = connector.connect(name, back.into_inner()).await?;
+                let (from_client, mut to_client) = tokio::io::split(front);
+                let (from_server, mut to_server) = tokio::io::split(back);
+                let mut commands = BufReader::new(from_client).lines();
+                let mut replies = BufReader::new(from_server).lines();
+                to_client.write_all(welcome.as_bytes()).await?;
+                let mut epsv = false;
+                loop {
+                    to_client.flush().await?;
+                    to_server.flush().await?;
+                    tokio::select! {
+                        c = commands.next_line() => {
+                            let Some(c) = c? else { break };
+                            if epsv && (c.starts_with("MLSD") || c.starts_with("LIST")) {
+                                let no = "425 Use PORT, PASV or EPSV first\r\n";
+                                to_client.write_all(no.as_bytes()).await?;
+                                continue;
+                            }
+                            epsv = c.starts_with("EPSV") || (epsv && !c.starts_with("PASV"));
+                            to_server.write_all(format!("{c}\r\n").as_bytes()).await?;
+                        }
+                        r = replies.next_line() => {
+                            let Some(r) = r? else { break };
+                            to_client.write_all(format!("{r}\r\n").as_bytes()).await?;
+                        }
+                    }
+                }
+                std::io::Result::Ok(())
+            });
+        }
+    });
+    port
+}
+
+/// The data connections of an implicit FTPS server are protected only once asked for, and
+/// `EPSV` gives way to `PASV`.
+#[tokio::test(flavor = "multi_thread")]
+async fn implicit_ftps_share_lists_and_copies() {
+    let ftp_root = tempfile::tempdir().unwrap();
+    let certs = tempfile::tempdir().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let (cert_file, key_file) = (certs.path().join("c.pem"), certs.path().join("k.pem"));
+    std::fs::write(&cert_file, cert.cert.pem()).unwrap();
+    std::fs::write(&key_file, cert.signing_key.serialize_pem()).unwrap();
+    let root = ftp_root.path().to_path_buf();
+    let server = libunftp::ServerBuilder::new(Box::new(move || {
+        unftp_sbe_fs::Filesystem::new(root.clone()).unwrap()
+    }))
+    .ftps(cert_file, key_file)
+    // The front ends the client's TLS session, so there is none to resume.
+    .ftps_session_reuse(libunftp::options::FtpsSessionReuse::Optional)
+    .passive_ports(50301..=50400)
+    .build()
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = listener.local_addr().unwrap().port();
+    tokio::spawn(server.listen_with_listener(listener));
+    let port = implicit_front(backend, &cert).await;
+
+    let s = start().await;
+    let pin = daemun_server::remote::tls::cert_fingerprint(cert.cert.der());
+    s.admin
+        .add_share(NewShare {
+            name: "implicit".into(),
+            kind: ShareKind::Ftp(opts(&[
+                ("host", toml::Value::from("127.0.0.1")),
+                ("port", i64::from(port).into()),
+                ("tls", "implicit".into()),
+                ("pin_sha256", pin.into()),
+            ])),
+            quota: None,
+            allow_symlink_create: false,
+            secrets: Default::default(),
+        })
+        .await
+        .unwrap();
+    let report = s.admin.test_share("implicit").await.unwrap();
+    assert!(report.ok, "{report:?}");
+    let home = tempfile::tempdir().unwrap();
+    add_user(&s, "bob", home.path(), vec![mount("/r", "implicit")]).await;
+    let (_ssh, client) = sftp(s.port, "bob").await;
+    exercise(&client, ftp_root.path()).await;
+}
+
+/// `tls = explicit_if_available` goes without TLS only where the server turns `AUTH TLS` down:
+/// not over a certificate it does not trust, and not once the share trusts a certificate.
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_ftp_only_from_a_server_without_tls() {
+    let ftp_root = tempfile::tempdir().unwrap();
+    let certs = tempfile::tempdir().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let (cert_file, key_file) = (certs.path().join("c.pem"), certs.path().join("k.pem"));
+    std::fs::write(&cert_file, cert.cert.pem()).unwrap();
+    std::fs::write(&key_file, cert.signing_key.serialize_pem()).unwrap();
+    let pin = daemun_server::remote::tls::cert_fingerprint(cert.cert.der());
+    let root = ftp_root.path().to_path_buf();
+    let server = libunftp::ServerBuilder::new(Box::new(move || {
+        unftp_sbe_fs::Filesystem::new(root.clone()).unwrap()
+    }))
+    .ftps(cert_file, key_file)
+    .passive_ports(50401..=50500)
+    .build()
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let with_tls = listener.local_addr().unwrap().port();
+    tokio::spawn(server.listen_with_listener(listener));
+    let (without_tls, _ftp) = ftp_server(ftp_root.path().into(), 0).await;
+
+    let s = start().await;
+    let test = async |name: &str, port: u16, tls: &str, pin: Option<&str>| {
+        let mut pairs = vec![
+            ("host", toml::Value::from("127.0.0.1")),
+            ("port", i64::from(port).into()),
+            ("tls", tls.into()),
+        ];
+        pairs.extend(pin.map(|p| ("pin_sha256", p.into())));
+        s.admin
+            .add_share(NewShare {
+                name: name.into(),
+                kind: ShareKind::Ftp(opts(&pairs)),
+                quota: None,
+                allow_symlink_create: false,
+                secrets: Default::default(),
+            })
+            .await
+            .unwrap();
+        s.admin.test_share(name).await.unwrap()
+    };
+    let maybe = "explicit_if_available";
+    let r = test("plain", without_tls, maybe, None).await;
+    assert!(r.ok, "{r:?}");
+    assert!(!test("required", without_tls, "explicit", None).await.ok);
+    let r = test("secure", with_tls, maybe, Some(&pin)).await;
+    assert!(r.ok, "{r:?}");
+
+    let r = test("untrusted", with_tls, maybe, None).await;
+    assert!(!r.ok);
+    assert_eq!(r.certificate.as_deref(), Some(pin.as_str()));
+    let r = test("stripped", without_tls, maybe, Some(&pin)).await;
+    assert!(!r.ok);
+    let msg = r.steps[0].message.clone().unwrap();
+    assert!(msg.contains("no longer offers"), "{msg}");
+}
