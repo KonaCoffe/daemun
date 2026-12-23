@@ -128,6 +128,6 @@ FTPS만 되는 설비에서 사용자가 많으면, 같은 로그를 보는 사�
   넘은 것이다. Windows 설정으로는 늘릴 수 없다. 동작에는 지장이 없지만 한도를 넘은 뒤 들어온 세션의 키는 잠기지 않아
   페이지 파일에 쓰일 수 있다. 동시 접속이 수백 개인 서버는 페이지 파일을 암호화해 두면 키가 디스크에 평문으로 남지 않는다.
   관리자 명령 프롬프트에서 `fsutil behavior set EncryptPagingFile 1`을 실행하고 다시 시작한다(`fsutil behavior query
-  EncryptPagingFile`로 확인). 한도를 정할 수 있게 하는 변경은 russh에 제안해 두었다([russh#880](https://github.com/Eugeny/russh/pull/880)).
+  EncryptPagingFile`로 확인).
 - **Windows 한 대에는 Daemun 하나**: 제어 채널이 PC에 하나뿐인 이름(`\\.\pipe\daemun-ctl`)이라, 두 번째 Daemun의 CLI가
   `--data-dir`를 줘도 첫 번째 서버에 붙는다. 게이트웨이를 나누거나 엮을 때는 장비를 따로 쓴다.

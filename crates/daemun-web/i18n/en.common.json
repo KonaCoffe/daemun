@@ -12,7 +12,7 @@
     "Daemun 관리": "Daemun Admin",
     "Daemun 서비스 계정(LocalSystem)": "the Daemun service account (LocalSystem)",
     "Daemun 서비스가 멈췄거나 다시 시작하는 중입니다. 5초마다 다시 연결을 시도합니다.": "The Daemun service stopped or is restarting. Reconnecting every 5 seconds.",
-    "Daemun을 다시 시작하세요(launchd라면 sudo launchctl kickstart -k system/io.github.konnacoffe.daemun).": "Restart Daemun (with launchd: sudo launchctl kickstart -k system/io.github.konnacoffe.daemun).",
+    "Daemun을 다시 시작하세요(launchd라면 sudo launchctl kickstart -k system/io.github.konacoffe.daemun).": "Restart Daemun (with launchd: sudo launchctl kickstart -k system/io.github.konacoffe.daemun).",
     "Daemun을 다시 시작하세요(systemd라면 sudo systemctl restart daemun).": "Restart Daemun (with systemd: sudo systemctl restart daemun).",
     "Daemun을 실행하는 계정(root로 실행했다면 root)": "the account that runs Daemun (root if you ran it as root)",
     "Daemun이 방화벽 규칙을 관리하지 않습니다.": "Daemun does not manage a firewall rule.",

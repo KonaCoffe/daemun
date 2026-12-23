@@ -1,4 +1,6 @@
-//! Embeds the Windows application manifest.
+//! Embeds the Windows application manifest and, in release builds, the version information
+//! (Cargo.toml `[package.metadata.winresource]`) and icon. Debug builds go without those, so
+//! checking for Windows from another OS needs no resource compiler.
 //!
 //! Release builds (what ships) ask for elevation, so starting daemun.exe shows the UAC
 //! prompt: the server and most commands need Administrator rights (firewall rule, data
@@ -22,4 +24,12 @@ fn main() {
     };
     embed_manifest(new_manifest("Daemun").requested_execution_level(level))
         .expect("embedding the Windows manifest");
+    if release {
+        let icon = "../../docs/brand/daemun.ico";
+        println!("cargo:rerun-if-changed={icon}");
+        winresource::WindowsResource::new()
+            .set_icon(icon)
+            .compile()
+            .expect("embed the version information and icon");
+    }
 }
