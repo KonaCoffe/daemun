@@ -6,6 +6,7 @@ pub mod fs;
 pub mod limits;
 pub mod listener;
 pub mod livelog;
+mod read_ahead;
 pub mod remote;
 pub mod retention;
 pub mod sessions;
@@ -14,6 +15,7 @@ mod shell;
 mod ssh;
 pub mod terminal;
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -26,9 +28,9 @@ use daemun_core::api::Event;
 use daemun_core::config::Config;
 use daemun_core::shares::ShareDb;
 use daemun_core::users::UserDb;
-use russh::MethodKind;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, HashAlg, PrivateKey};
+use russh::{MethodKind, Preferred, cipher, compression, kex, mac};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast};
 
@@ -50,6 +52,7 @@ where
     let fs = fs::UserFs::new(state, user.to_string())
         .await
         .map_err(|e| anyhow::anyhow!("cannot open the folders of '{user}': {e}"))?;
+    let stream = read_ahead::ReadAhead::new(stream);
     russh_sftp::server::run(stream, sftp::SftpHandler::new(fs, peer, None)).await;
     Ok(())
 }
@@ -200,23 +203,71 @@ pub fn fingerprint(key: &PrivateKey) -> String {
 /// Silence on a connection before the OS starts probing whether the client is still there.
 const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 
+/// What Daemun and its agents offer in every key exchange, as server and as client (§5).
+/// Written out because russh's own default list follows its cargo features, and a workspace
+/// build shares those between all programs: what `daemun-client` turns on for other servers
+/// must not change what this one offers, or which host key a trusted SFTP share shows.
+pub const ALGORITHMS: Preferred = Preferred {
+    kex: Cow::Borrowed(&[
+        kex::CURVE25519,
+        kex::CURVE25519_PRE_RFC_8731,
+        kex::EXTENSION_SUPPORT_AS_CLIENT,
+        kex::EXTENSION_SUPPORT_AS_SERVER,
+        kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+        kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+    ]),
+    key: Cow::Borrowed(&[
+        Algorithm::Ed25519,
+        Algorithm::Rsa {
+            hash: Some(HashAlg::Sha512),
+        },
+        Algorithm::Rsa {
+            hash: Some(HashAlg::Sha256),
+        },
+        Algorithm::Rsa { hash: None },
+    ]),
+    host_key_certificates: Cow::Borrowed(&[]),
+    cipher: Cow::Borrowed(&[
+        cipher::CHACHA20_POLY1305,
+        cipher::AES_256_GCM,
+        cipher::AES_256_CTR,
+        cipher::AES_192_CTR,
+        cipher::AES_128_CTR,
+    ]),
+    mac: Cow::Borrowed(&[
+        mac::HMAC_SHA512_ETM,
+        mac::HMAC_SHA256_ETM,
+        mac::HMAC_SHA512,
+        mac::HMAC_SHA256,
+    ]),
+    compression: Cow::Borrowed(&[compression::NONE]),
+};
+
+/// Keys a client may offer on one connection before it is cut off.
+const KEY_OFFERS: usize = 10;
+
 pub fn ssh_config(cfg: &Config, host_key: PrivateKey) -> russh::server::Config {
     let idle = cfg.server.idle_timeout_secs;
     russh::server::Config {
         server_id: russh::SshId::Standard(
             format!("SSH-2.0-Daemun_{}", env!("CARGO_PKG_VERSION")).into(),
         ),
-        // Public keys are for agents only (`agent:<name>`, §18.3); accounts use passwords.
         methods: (&[MethodKind::Password, MethodKind::PublicKey][..]).into(),
         auth_rejection_time: Duration::from_secs(1),
         auth_rejection_time_initial: Some(Duration::ZERO),
-        max_auth_attempts: cfg.auth.max_attempts_per_conn,
+        // russh counts the opening `none` and every key the client offers and we do not know
+        // too; the handler counts wrong passwords itself (`max_attempts_per_conn`).
+        max_auth_attempts: match cfg.auth.max_attempts_per_conn {
+            0 => 0,
+            n => n + KEY_OFFERS,
+        },
         inactivity_timeout: (idle > 0).then(|| Duration::from_secs(idle)),
         // No SSH keepalives: russh sends them before authentication too, and an OpenSSH
         // client that is still waiting for its password then drops the connection
         // ("bad message during authentication: type 80"). TCP keepalives find dead
         // peers instead (`run_connection`).
         keepalive_interval: None,
+        preferred: ALGORITHMS,
         keys: vec![host_key],
         nodelay: true,
         ..Default::default()

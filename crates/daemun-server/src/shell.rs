@@ -28,7 +28,8 @@ pub struct Spec {
 }
 
 /// Runs the process and relays it over `channel` until it exits or the client goes away.
-pub async fn run(channel: Channel<Msg>, spec: Spec) {
+/// Returns its exit code, or `None` when it was ended from outside.
+pub async fn run(channel: Channel<Msg>, spec: Spec) -> Option<u32> {
     let (mut rx, tx) = channel.split();
     let mut child = match sys::Child::spawn(&spec) {
         Ok(c) => c,
@@ -39,7 +40,7 @@ pub async fn run(channel: Channel<Msg>, spec: Spec) {
             let _ = tx.exit_status(127).await;
             let _ = tx.eof().await;
             let _ = tx.close().await;
-            return;
+            return Some(127);
         }
     };
 
@@ -126,6 +127,7 @@ pub async fn run(channel: Channel<Msg>, spec: Spec) {
     }
     let _ = tx.eof().await;
     let _ = tx.close().await;
+    code
 }
 
 /// Input to a terminal that is not an SSH channel (the web console, §24).

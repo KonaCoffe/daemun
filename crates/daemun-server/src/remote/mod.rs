@@ -338,10 +338,12 @@ impl RemoteFile {
     }
 }
 
-/// What `share test` found for a remote share, and the host key an SFTP server offered.
+/// What `share test` found for a remote share, the host key an SFTP server offered, and the
+/// certificate of an FTPS server when it was refused.
 pub struct TestOutcome {
     pub steps: Vec<(&'static str, Result<(), String>)>,
     pub host_key: Option<String>,
+    pub certificate: Option<String>,
 }
 
 /// `share test` for a remote share: connect and log in, list its folder, and write and
@@ -350,6 +352,7 @@ pub async fn test(remotes: &Remotes, kind: &ShareKind) -> TestOutcome {
     let own_host_key = remotes.own_host_key();
     let mut steps = Vec::new();
     let mut host_key = None;
+    let mut certificate = None;
     let (pool, root) = match kind {
         ShareKind::Ftp(f) => {
             let health = health::Health::new("share test", f.health_opts(), None);
@@ -357,15 +360,29 @@ pub async fn test(remotes: &Remotes, kind: &ShareKind) -> TestOutcome {
                 Ok(p) => Arc::new(p),
                 Err(e) => {
                     steps.push(("settings", Err(e.to_string())));
-                    return TestOutcome { steps, host_key };
+                    return TestOutcome {
+                        steps,
+                        host_key,
+                        certificate,
+                    };
                 }
             };
             let connected = pool.lease().await.map(drop).map_err(|e| e.to_string());
-            let ok = connected.is_ok();
-            steps.push(("connect", connected));
-            if !ok {
-                return TestOutcome { steps, host_key };
+            if let Err(e) = connected {
+                certificate = pool.refused_certificate();
+                let step = if certificate.is_some() {
+                    "certificate"
+                } else {
+                    "connect"
+                };
+                steps.push((step, Err(e)));
+                return TestOutcome {
+                    steps,
+                    host_key,
+                    certificate,
+                };
             }
+            steps.push(("connect", Ok(())));
             (Pool::Ftp(pool), f.root.clone())
         }
         ShareKind::Sftp(f) => {
@@ -392,13 +409,21 @@ pub async fn test(remotes: &Remotes, kind: &ShareKind) -> TestOutcome {
             let ok = key_step.is_ok();
             steps.push(("host key", key_step));
             if !ok {
-                return TestOutcome { steps, host_key };
+                return TestOutcome {
+                    steps,
+                    host_key,
+                    certificate,
+                };
             }
             let login = probe.result.map_err(|e| e.to_string());
             let ok = login.is_ok();
             steps.push(("login", login));
             if !ok {
-                return TestOutcome { steps, host_key };
+                return TestOutcome {
+                    steps,
+                    host_key,
+                    certificate,
+                };
             }
             let pool = Arc::new(sftp::Pool::new(
                 (**f).clone(),
@@ -413,7 +438,11 @@ pub async fn test(remotes: &Remotes, kind: &ShareKind) -> TestOutcome {
                 Ok(c) => c,
                 Err(e) => {
                     steps.push(("settings", Err(e.to_string())));
-                    return TestOutcome { steps, host_key };
+                    return TestOutcome {
+                        steps,
+                        host_key,
+                        certificate,
+                    };
                 }
             };
             let pool = Arc::new(sftp::Pool::new(
@@ -426,13 +455,21 @@ pub async fn test(remotes: &Remotes, kind: &ShareKind) -> TestOutcome {
             let ok = connected.is_ok();
             steps.push(("connect", connected));
             if !ok {
-                return TestOutcome { steps, host_key };
+                return TestOutcome {
+                    steps,
+                    host_key,
+                    certificate,
+                };
             }
             (Pool::Sftp(pool), a.base())
         }
         ShareKind::Local { .. } => {
             steps.push(("settings", Err("not a remote share".into())));
-            return TestOutcome { steps, host_key };
+            return TestOutcome {
+                steps,
+                host_key,
+                certificate,
+            };
         }
     };
     let listed = pool.list(&root).await.map(drop).map_err(|e| e.to_string());
@@ -460,7 +497,11 @@ pub async fn test(remotes: &Remotes, kind: &ShareKind) -> TestOutcome {
         .map_err(|e| e.to_string());
         steps.push(("write", written));
     }
-    TestOutcome { steps, host_key }
+    TestOutcome {
+        steps,
+        host_key,
+        certificate,
+    }
 }
 
 /// Joins a remote base (`/out/alice`) and the components below the mount.

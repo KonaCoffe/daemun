@@ -16,8 +16,8 @@
   - `daemun install-config` locks %ProgramData%\Daemun to SYSTEM and Administrators
     (acl::secure_data_dir; it refuses a folder a standard user planted files in, which
     fails the install) and writes config.toml when it is missing, from the public
-    properties DAEMUN_PORT, DAEMUN_WEB (address:port or off), DAEMUN_WEB_CERT and
-    DAEMUN_WEB_KEY. An existing file changes only with DAEMUN_UPDATE=1, so repairs and
+    properties DAEMUN_PORT, DAEMUN_WEB (address:port or off), DAEMUN_WEB_CERT,
+    DAEMUN_WEB_KEY and DAEMUN_REMOTE (who the firewall rule lets in). An existing file changes only with DAEMUN_UPDATE=1, so repairs and
     upgrades keep it. setup.exe passes these properties.
   - Uninstall removes the program, the service and Daemun's firewall rules (group
     Daemun, which the server keeps in step with its port), and keeps the data folder:
@@ -64,6 +64,7 @@
         <Property Id='DAEMUN_WEB' Secure='yes' />
         <Property Id='DAEMUN_WEB_CERT' Secure='yes' />
         <Property Id='DAEMUN_WEB_KEY' Secure='yes' />
+        <Property Id='DAEMUN_REMOTE' Secure='yes' />
         <Property Id='DAEMUN_UPDATE' Secure='yes' />
 
         <Directory Id='TARGETDIR' Name='SourceDir'>
@@ -119,7 +120,7 @@
         <!-- crates/daemun/src/installer.rs. A trailing | keeps a path's last backslash from
              escaping the quote. Runs before StartServices, as SYSTEM. -->
         <SetProperty Id='DaemunConfig' Sequence='execute' Before='DaemunConfig'
-            Value='"[#DaemunExe]" install-config "port=[DAEMUN_PORT]" "web=[DAEMUN_WEB]" "cert=[DAEMUN_WEB_CERT]|" "key=[DAEMUN_WEB_KEY]|" "update=[DAEMUN_UPDATE]"' />
+            Value='"[#DaemunExe]" install-config "port=[DAEMUN_PORT]" "web=[DAEMUN_WEB]" "cert=[DAEMUN_WEB_CERT]|" "key=[DAEMUN_WEB_KEY]|" "remote=[DAEMUN_REMOTE]" "update=[DAEMUN_UPDATE]"' />
         <CustomAction Id='DaemunConfig' BinaryKey='WixCA' DllEntry='WixQuietExec64' Execute='deferred' Impersonate='no' Return='check' />
         <!-- The rules the server made (daemun-core firewall.rs: group Daemun). None is fine. -->
         <SetProperty Id='DaemunFirewallRemove' Sequence='execute' Before='DaemunFirewallRemove'

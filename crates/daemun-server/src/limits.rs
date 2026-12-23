@@ -16,6 +16,8 @@ pub struct Limits {
     max_total: usize,
     max_per_ip: usize,
     pub login_timeout: Duration,
+    /// Wrong passwords one connection may send; 0 for no limit.
+    pub max_attempts: usize,
     max_failures: usize,
     window: Duration,
     open: Mutex<Open>,
@@ -64,6 +66,7 @@ impl Limits {
             max_total: cfg.server.max_connections,
             max_per_ip: cfg.server.max_connections_per_ip,
             login_timeout: Duration::from_secs(cfg.server.login_timeout_secs.max(1)),
+            max_attempts: cfg.auth.max_attempts_per_conn,
             max_failures: cfg.auth.max_failures_per_ip,
             window: Duration::from_secs(cfg.auth.failure_window_secs),
             open: Mutex::default(),

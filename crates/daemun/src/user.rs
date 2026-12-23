@@ -4,15 +4,16 @@
 use std::io::BufRead;
 use std::path::PathBuf;
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
-use daemun_core::api::{NewUser, UserInfo, UserPatch};
+use daemun_core::api::{NewUser, SshKeyInfo, UserInfo, UserPatch};
 use daemun_core::config::DataDir;
 use daemun_core::ipc::{Request, Response};
 use daemun_core::mountcsv::{self, ImportMode, ImportReport};
 use daemun_core::perm::Perm;
 use daemun_core::shares::ShareDb;
 use daemun_core::size::ByteSize;
+use daemun_core::sshkey;
 use daemun_core::users::{self, Mount, UserDb};
 
 use crate::ctl::call_ok;
@@ -35,6 +36,12 @@ pub enum UserCmd {
         /// (LocalSystem): only for people who may administer this server
         #[arg(long)]
         shell: bool,
+        /// A public key file (.pub) the account may log in with; repeat for more
+        #[arg(long = "key", value_name = "FILE")]
+        keys: Vec<PathBuf>,
+        /// Let only the keys log in, not the password
+        #[arg(long, requires = "keys")]
+        key_only: bool,
         #[command(flatten)]
         pw: PasswordArgs,
     },
@@ -62,7 +69,13 @@ pub enum UserCmd {
         /// (web-*); an empty value takes them all away
         #[arg(long, value_delimiter = ',', num_args = 0..)]
         agents: Option<Vec<String>>,
+        /// Let only the account's keys log in, not its password
+        #[arg(long)]
+        key_only: Option<bool>,
     },
+    /// Public keys the account may log in with
+    #[command(subcommand)]
+    Key(KeyCmd),
     /// Shared folders mounted into an account's tree
     #[command(subcommand)]
     Mount(MountCmd),
@@ -74,6 +87,20 @@ pub enum UserCmd {
     Enable { name: String },
     /// Stop the account from logging in and disconnect its sessions
     Disable { name: String },
+}
+
+#[derive(Subcommand)]
+pub enum KeyCmd {
+    /// List an account's keys
+    List { user: String },
+    /// Add the keys of a .pub or authorized_keys file
+    Add { user: String, file: PathBuf },
+    /// Remove a key; the account's sessions are disconnected
+    Del {
+        user: String,
+        /// As `key list` prints it (SHA256:...)
+        fingerprint: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -136,7 +163,7 @@ pub struct PasswordArgs {
 }
 
 impl PasswordArgs {
-    fn read(&self) -> anyhow::Result<String> {
+    fn read(&self, name: &str) -> anyhow::Result<String> {
         let pw = if self.password_stdin {
             let mut line = String::new();
             std::io::stdin().lock().read_line(&mut line)?;
@@ -148,7 +175,7 @@ impl PasswordArgs {
             }
             first
         };
-        users::validate_password(&pw)?;
+        users::validate_password(name, &pw)?;
         Ok(pw)
     }
 }
@@ -162,23 +189,32 @@ pub fn run(dir: &DataDir, cmd: UserCmd) -> anyhow::Result<()> {
             perm,
             quota,
             shell,
+            keys,
+            key_only,
             pw,
         } => {
             let home = users::normalize_home(&home)?;
+            let mut lines = Vec::new();
+            for file in &keys {
+                lines.extend(read_keys(file)?);
+            }
             let user = NewUser {
                 name: name.clone(),
-                password: pw.read()?,
+                password: pw.read(&name)?,
                 home,
                 perm,
                 shell,
                 quota,
                 mounts: Vec::new(),
+                agents: Vec::new(),
+                keys: lines,
+                key_only,
             };
             (Request::UserAdd { user }, format!("added '{name}'"))
         }
         UserCmd::Passwd { name, pw } => {
             let patch = UserPatch {
-                password: Some(pw.read()?),
+                password: Some(pw.read(&name)?),
                 ..Default::default()
             };
             (
@@ -196,6 +232,7 @@ pub fn run(dir: &DataDir, cmd: UserCmd) -> anyhow::Result<()> {
             quota,
             shell,
             agents,
+            key_only,
         } => {
             let home = home.map(|h| users::normalize_home(&h)).transpose()?;
             let agents = agents.map(|a| a.into_iter().filter(|s| !s.is_empty()).collect());
@@ -205,6 +242,7 @@ pub fn run(dir: &DataDir, cmd: UserCmd) -> anyhow::Result<()> {
                 quota,
                 shell,
                 agents,
+                key_only,
                 ..Default::default()
             };
             (
@@ -245,6 +283,7 @@ pub fn run(dir: &DataDir, cmd: UserCmd) -> anyhow::Result<()> {
             Request::UserDel { name: name.clone() },
             format!("removed '{name}'"),
         ),
+        UserCmd::Key(cmd) => return run_key(dir, cmd),
         UserCmd::Mount(cmd) => return run_mount(dir, cmd),
     };
 
@@ -278,6 +317,9 @@ fn offline(dir: &DataDir, req: Request) -> anyhow::Result<()> {
             db.add(&user.name, &user.password, user.home, user.perm)?;
             db.set_shell(&user.name, user.shell)?;
             db.set_quota(&user.name, user.quota.filter(|q| q.0 > 0))?;
+            db.set_agents(&user.name, &user.agents)?;
+            db.set_keys(&user.name, &user.keys)?;
+            db.set_key_only(&user.name, user.key_only)?;
         }
         Request::UserUpdate { name, patch } => {
             if let Some(pw) = patch.password {
@@ -297,6 +339,15 @@ fn offline(dir: &DataDir, req: Request) -> anyhow::Result<()> {
             }
             if let Some(agents) = &patch.agents {
                 db.set_agents(&name, agents)?;
+            }
+            if patch.key_only == Some(false) {
+                db.set_key_only(&name, false)?;
+            }
+            if let Some(keys) = &patch.keys {
+                db.set_keys(&name, keys)?;
+            }
+            if patch.key_only == Some(true) {
+                db.set_key_only(&name, true)?;
             }
             if patch.quota.is_some() {
                 db.set_quota(&name, patch.quota.filter(|q| q.0 > 0))?;
@@ -328,20 +379,79 @@ fn offline_list(db: &UserDb) -> Vec<UserInfo> {
             used: None,
             mounts: u.mounts.clone(),
             agents: u.agents.clone(),
+            keys: SshKeyInfo::list(&u.keys),
+            key_only: u.key_only,
         })
         .collect()
 }
 
-/// The account's current mounts, from the server or users.toml.
-fn current_mounts(dir: &DataDir, user: &str) -> anyhow::Result<Vec<Mount>> {
+/// The keys of a .pub or authorized_keys file, one a line.
+fn read_keys(file: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let lines: Vec<String> = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect();
+    if lines.is_empty() {
+        bail!("no key in {}", file.display());
+    }
+    sshkey::normalize(&lines).with_context(|| file.display().to_string())
+}
+
+fn run_key(dir: &DataDir, cmd: KeyCmd) -> anyhow::Result<()> {
+    let lines = |user: &str| -> anyhow::Result<Vec<SshKeyInfo>> { Ok(account(dir, user)?.keys) };
+    let (user, keys, done) = match cmd {
+        KeyCmd::List { user } => {
+            for k in lines(&user)? {
+                let mut parts = k.line.splitn(3, ' ');
+                let kind = parts.next().unwrap_or_default();
+                let comment = parts.nth(1).unwrap_or_default();
+                println!("{}  {kind}  {comment}", k.fingerprint);
+            }
+            return Ok(());
+        }
+        KeyCmd::Add { user, file } => {
+            let mut keys: Vec<String> = lines(&user)?.into_iter().map(|k| k.line).collect();
+            let new = read_keys(&file)?;
+            let done = format!("added {} key(s) to '{user}'", new.len());
+            keys.extend(new);
+            (user, keys, done)
+        }
+        KeyCmd::Del { user, fingerprint } => {
+            let mut keys = lines(&user)?;
+            let before = keys.len();
+            keys.retain(|k| k.fingerprint != fingerprint);
+            if keys.len() == before {
+                bail!("'{user}' has no key {fingerprint}");
+            }
+            let done = format!("removed the key from '{user}'");
+            (user, keys.into_iter().map(|k| k.line).collect(), done)
+        }
+    };
+    let patch = UserPatch {
+        keys: Some(keys),
+        ..Default::default()
+    };
+    send(dir, Request::UserUpdate { name: user, patch }, &done)
+}
+
+/// The account as it is, from the server or users.toml.
+fn account(dir: &DataDir, user: &str) -> anyhow::Result<UserInfo> {
     let list = match call_ok(Request::UserList)? {
         Some(Response::Users(list)) => list,
         _ => offline_list(&UserDb::load(&dir.users_file())?),
     };
     list.into_iter()
         .find(|u| u.name.eq_ignore_ascii_case(user))
-        .map(|u| u.mounts)
         .ok_or_else(|| anyhow::anyhow!("no such user '{user}'"))
+}
+
+fn current_mounts(dir: &DataDir, user: &str) -> anyhow::Result<Vec<Mount>> {
+    Ok(account(dir, user)?.mounts)
 }
 
 fn same_path(a: &str, b: &str) -> bool {

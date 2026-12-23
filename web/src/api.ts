@@ -22,6 +22,8 @@ export interface Status {
   uptime_secs: number;
   host_key_fingerprint: string;
   firewall: FirewallState;
+  /** Who the rule lets in; missing from servers before 0.2.0. */
+  firewall_remote?: string;
   run_mode: RunMode;
   /** Outcome of the most recent self-update or rollback; null when none has run. */
   last_update?: LastUpdate | null;
@@ -52,6 +54,17 @@ export interface LogUsage {
 export interface LogStorage {
   audit: LogUsage;
   server: LogUsage;
+}
+
+/** How the console is reached: `[web]` in config.toml. */
+export interface WebAccess {
+  /** IP:port */
+  listen: string;
+  /** PEM files on the server; both or neither. */
+  tls_cert: string | null;
+  tls_key: string | null;
+  /** Plain HTTP beyond loopback. */
+  allow_http: boolean;
 }
 
 /** `[retention]` in config.toml; 0 means no limit. */
@@ -105,6 +118,68 @@ export interface UserInfo {
   /** Bytes used in the home; known only when it has a limit. */
   used: number | null;
   mounts: Mount[];
+  /** Agents it may reach with `ssh -J`: names or patterns. */
+  agents: string[];
+  keys: SshKeyInfo[];
+  /** Only a key logs in, the password does not. */
+  key_only: boolean;
+}
+
+export interface SshKeyInfo {
+  /** The authorized_keys line. */
+  line: string;
+  fingerprint: string;
+}
+
+/** A web console administrator. */
+export interface AdminInfo {
+  name: string;
+  server: boolean;
+  terminal: boolean;
+}
+
+export interface AdminPatch {
+  password?: string;
+  server?: boolean;
+  terminal?: boolean;
+}
+
+/** What is left out stays. */
+export interface FirewallPatch {
+  /** false also removes Daemun's rule. */
+  manage?: boolean;
+  remote?: string;
+}
+
+export interface AgentInfo {
+  name: string;
+  /** Its keys are registered; before that only the token logs in. */
+  enrolled: boolean;
+  online: boolean;
+  peer: string | null;
+  connected_unix: number | null;
+  last_seen_unix: number | null;
+  version: string | null;
+  shell: boolean;
+  exports: { name: string; perm: Perm }[];
+  host_key: string | null;
+  /** While a token is outstanding: when it expires. */
+  enroll_expires_unix: number | null;
+}
+
+export interface AgentToken {
+  name: string;
+  token: string;
+  expires_unix: number;
+  /** The command line for the agent's server. */
+  command: string;
+}
+
+export interface AgentUpdateResult {
+  name: string;
+  version: string | null;
+  ok: boolean;
+  message: string;
 }
 
 export interface NewUser {
@@ -115,6 +190,9 @@ export interface NewUser {
   shell?: boolean;
   quota?: ByteSize | null;
   mounts?: Mount[];
+  agents?: string[];
+  keys?: string[];
+  key_only?: boolean;
 }
 
 export type ImportMode = "merge" | "replace";
@@ -148,6 +226,10 @@ export interface UserPatch {
   shell?: boolean | null;
   /** New home limit; "0" removes it. */
   quota?: ByteSize | null;
+  agents?: string[] | null;
+  /** Replaces the public keys. */
+  keys?: string[] | null;
+  key_only?: boolean | null;
 }
 
 /** A remote option's value, as the server stores it (only non-default options are listed). */
@@ -156,7 +238,8 @@ export type OptValue = string | number | boolean | string[];
 export type ShareKind =
   | { kind: "local"; path: string }
   | ({ kind: "ftp"; host: string; user?: string; [opt: string]: OptValue | undefined })
-  | ({ kind: "sftp"; host: string; user: string; host_key?: string; [opt: string]: OptValue | undefined });
+  | ({ kind: "sftp"; host: string; user: string; host_key?: string; [opt: string]: OptValue | undefined })
+  | ({ kind: "agent"; agent: string; export: string; [opt: string]: OptValue | undefined });
 
 /** Passwords and keys on their way to the server; never sent back. */
 export interface ShareSecrets {
@@ -215,6 +298,8 @@ export interface ShareTestReport {
   steps: { step: string; ok: boolean; message: string | null }[];
   /** The host key an SFTP server offered, to trust it. */
   host_key?: string;
+  /** SHA-256 of the certificate an FTPS server offered, when it was refused. */
+  certificate?: string;
 }
 
 export interface SessionInfo {
@@ -260,7 +345,9 @@ export type Event =
   | { type: "gate_changed"; open: boolean }
   | { type: "users_changed" }
   | { type: "shares_changed" }
-  | { type: "share_health"; name: string; health: ShareHealth };
+  | { type: "share_health"; name: string; health: ShareHealth }
+  | { type: "agent_health"; agent: AgentInfo }
+  | { type: "agent_removed"; name: string };
 
 /** One line of the live log (DESIGN §21). */
 export interface LogLine {
@@ -295,9 +382,12 @@ export type Reason =
   | "share_not_found"
   | "agent_not_found"
   | "session_not_found"
+  | "admin_not_found"
   | "terminal_target_not_found"
   | "user_exists"
   | "share_exists"
+  | "admin_exists"
+  | "admins_exist"
   | "share_mounted"
   | "import_stale"
   | "not_listening"
@@ -310,6 +400,13 @@ export type Reason =
   | "invalid_user_name"
   | "invalid_share_name"
   | "password_too_short"
+  | "password_too_simple"
+  | "password_has_name"
+  | "invalid_ssh_key"
+  | "duplicate_ssh_key"
+  | "key_only_needs_key"
+  | "firewall_remote"
+  | "firewall_shuts_you_out"
   | "folder_missing"
   | "network_folder_missing"
   | "invalid_mount_path"
@@ -322,7 +419,17 @@ export type Reason =
   | "share_not_remote"
   | "keep_at_least_one_day"
   | "log_file_over_total"
-  | "needs_terminal_right"
+  | "web_address"
+  | "web_address_missing"
+  | "web_needs_tls"
+  | "web_tls_pair"
+  | "web_tls_files"
+  | "web_port_is_sftp"
+  | "needs_server_right"
+  | "wrong_password"
+  | "setup_code_wrong"
+  | "own_rights"
+  | "web_terminal_off"
   | "csrf_mismatch"
   | "terminal_not_allowed"
   | "terminal_cross_origin"
@@ -346,7 +453,9 @@ export interface SessionState {
   admins_exist: boolean;
   admin: string | null;
   csrf: string | null;
-  /** May open the web terminal (`daemun admin set <name> --terminal true`). */
+  /** A server administrator (`daemun admin set <name> --server true`). */
+  server: boolean;
+  /** May open the web terminal now: the right, and the terminal turned on. */
   terminal: boolean;
 }
 
@@ -423,17 +532,42 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     // not JSON: a proxy or the dev server answered
   }
   const code = (err.code ?? (res.status >= 500 ? "internal" : "invalid")) as ApiError["code"];
-  if (res.status === 401 && path !== "/auth/login") onUnauthorized();
+  if (res.status === 401 && path !== "/auth/login" && path !== "/auth/setup") onUnauthorized();
   throw new ApiError(res.status, code, err.message ?? res.statusText, err.reason, err.params);
 }
 
 export const api = {
   session: () => request<SessionState>("GET", "/auth/session"),
   login: (name: string, password: string) => request<SessionState>("POST", "/auth/login", { name, password }),
+  /** The first administrator, with the code of `daemun admin setup-code`. */
+  setup: (code: string, name: string, password: string) =>
+    request<SessionState>("POST", "/auth/setup", { code, name, password }),
+  /** One's own; the answer is a new session. */
+  changePassword: (current: string, password: string) =>
+    request<SessionState>("POST", "/auth/password", { current, password }),
   logout: () => request<void>("POST", "/auth/logout"),
   status: () => request<Status>("GET", "/status"),
   changePort: (port: number, firewall = true) => request<Status>("PUT", "/port", { port, firewall }),
   syncFirewall: () => request<FirewallState>("POST", "/firewall/sync"),
+  setFirewall: (p: FirewallPatch) => request<Status>("PUT", "/firewall", p),
+  // `confirm` is the password of the administrator making the change.
+  admins: () => request<AdminInfo[]>("GET", "/admins"),
+  addAdmin: (a: { name: string; password: string; server: boolean; terminal: boolean }, confirm: string) =>
+    request<void>("POST", "/admins", { ...a, confirm }),
+  updateAdmin: (name: string, patch: AdminPatch, confirm: string) =>
+    request<void>("PATCH", "/admins/" + encodeURIComponent(name), { ...patch, confirm }),
+  removeAdmin: (name: string, confirm: string) =>
+    request<void>("DELETE", "/admins/" + encodeURIComponent(name), { confirm }),
+  webTerminal: () => request<{ on: boolean }>("GET", "/web/terminal"),
+  setWebTerminal: (on: boolean, confirm: string) => request<{ on: boolean }>("PUT", "/web/terminal", { on, confirm }),
+  agents: () => request<AgentInfo[]>("GET", "/agents"),
+  addAgent: (name: string, address: string | null) => request<AgentToken>("POST", "/agents", { name, address }),
+  rekeyAgent: (name: string, address: string | null) =>
+    request<AgentToken>("POST", "/agents/" + encodeURIComponent(name) + "/rekey", { address }),
+  removeAgent: (name: string) => request<void>("DELETE", "/agents/" + encodeURIComponent(name)),
+  /** `exe`: a daemun-agent.exe on the Daemun server; no names for every enrolled agent. */
+  updateAgents: (u: { names: string[]; exe: string; sha256: string | null; allow_downgrade: boolean }) =>
+    request<AgentUpdateResult[]>("POST", "/agent-update", u),
   setGate: (open: boolean) => request<Status>("PUT", "/gate", { open }),
   users: () => request<UserInfo[]>("GET", "/users"),
   addUser: (u: NewUser) => request<void>("POST", "/users", u),
@@ -459,6 +593,9 @@ export const api = {
   },
   logLevel: () => request<LogLevelInfo>("GET", "/logs/level"),
   logStorage: () => request<LogStorage>("GET", "/logs/storage"),
+  web: () => request<WebAccess>("GET", "/web"),
+  /** Answers over the old address, then the console is at the new one. */
+  setWeb: (w: WebAccess) => request<WebAccess>("PUT", "/web", w),
   retention: () => request<Retention>("GET", "/logs/retention"),
   setRetention: (r: Retention) => request<Retention>("PUT", "/logs/retention", r),
   pruneLogs: (kind: LogKind, keep_days: number) => request<PruneResult>("POST", "/logs/prune", { kind, keep_days }),
@@ -474,6 +611,7 @@ export const api = {
   reconnectShare: (name: string) =>
     request<ShareHealth>("POST", "/shares/" + encodeURIComponent(name) + "/reconnect"),
   testShare: (name: string) => request<ShareTestReport>("POST", "/shares/" + encodeURIComponent(name) + "/test"),
+  /** `host_key`: the SFTP host key or FTPS certificate fingerprint the test showed. */
   trustShare: (name: string, host_key: string) =>
     request<void>("POST", "/shares/" + encodeURIComponent(name) + "/trust", { host_key }),
   quotaRescan: () => request<void>("POST", "/quota/rescan"),

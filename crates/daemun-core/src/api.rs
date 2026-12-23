@@ -9,6 +9,7 @@ use crate::perm::Perm;
 use crate::reason::{Kind, Reason};
 use crate::shares::ShareKind;
 use crate::size::ByteSize;
+use crate::sshkey::SshKey;
 use crate::users::Mount;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +23,9 @@ pub struct Status {
     pub uptime_secs: u64,
     pub host_key_fingerprint: String,
     pub firewall: FirewallState,
+    /// Who the rule lets in: `[firewall].remote`.
+    #[serde(default)]
+    pub firewall_remote: String,
     pub run_mode: RunMode,
     /// The last self-update (§22), if there was one.
     #[serde(default)]
@@ -151,6 +155,74 @@ pub struct UserInfo {
     /// Agents the account may reach with `ssh -J` (names or `*` patterns).
     #[serde(default)]
     pub agents: Vec<String>,
+    /// Public keys the account may log in with.
+    #[serde(default)]
+    pub keys: Vec<SshKeyInfo>,
+    /// Only a key logs in, the password does not.
+    #[serde(default)]
+    pub key_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshKeyInfo {
+    /// The `authorized_keys` line.
+    pub line: String,
+    pub fingerprint: String,
+}
+
+impl SshKeyInfo {
+    pub fn list(lines: &[String]) -> Vec<Self> {
+        lines
+            .iter()
+            .map(|line| Self {
+                line: line.clone(),
+                // Checked when saved; a line broken by hand shows without one.
+                fingerprint: SshKey::parse(line)
+                    .map(|k| k.fingerprint())
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+}
+
+/// A web console administrator, without the password hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInfo {
+    pub name: String,
+    /// The server administrator right (§12.4).
+    pub server: bool,
+    /// The web terminal right; works only while `[web].terminal` is on.
+    pub terminal: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewAdmin {
+    pub name: String,
+    pub password: String,
+    #[serde(default)]
+    pub server: bool,
+    #[serde(default)]
+    pub terminal: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdminPatch {
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub server: Option<bool>,
+    #[serde(default)]
+    pub terminal: Option<bool>,
+}
+
+/// A change of `[firewall]`; what is left out stays.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FirewallPatch {
+    /// `false` also removes Daemun's rule.
+    #[serde(default)]
+    pub manage: Option<bool>,
+    #[serde(default)]
+    pub remote: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +237,12 @@ pub struct NewUser {
     pub quota: Option<ByteSize>,
     #[serde(default)]
     pub mounts: Vec<Mount>,
+    #[serde(default)]
+    pub agents: Vec<String>,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub key_only: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -181,6 +259,11 @@ pub struct UserPatch {
     /// Agents for `ssh -J`; an empty list takes them all away.
     #[serde(default)]
     pub agents: Option<Vec<String>>,
+    /// Replaces the public keys.
+    #[serde(default)]
+    pub keys: Option<Vec<String>>,
+    #[serde(default)]
+    pub key_only: Option<bool>,
 }
 
 /// A shared folder as the console shows it. Never carries secrets.
@@ -310,6 +393,9 @@ pub struct ShareTestReport {
     /// The host key an SFTP server offered (`SHA256:...`), to trust it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_key: Option<String>,
+    /// SHA-256 of the certificate an FTPS server offered (`AB:CD:...`), when it was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

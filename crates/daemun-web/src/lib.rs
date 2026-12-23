@@ -14,11 +14,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use axum::Router;
 use axum::http::{HeaderName, HeaderValue, header};
+use daemun_core::api::{AdminError, AdminResult};
 use daemun_core::config::WebConfig;
+use daemun_core::reason::Reason;
 use daemun_server::admin::AdminService;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tower_http::set_header::SetResponseHeaderLayer;
 
@@ -36,8 +42,9 @@ const LOGIN_FAIL_DELAY: Duration = Duration::from_secs(1);
 pub(crate) struct Inner {
     pub admin: Arc<AdminService>,
     pub admins: AdminStore,
-    pub sessions: Sessions,
-    pub limiter: LoginLimiter,
+    pub sessions: Arc<Sessions>,
+    pub limiter: Arc<LoginLimiter>,
+    pub shared: Shared,
     /// Bounds concurrent Argon2 checks, like the SSH side's `[auth].hash_concurrency`.
     pub hasher: tokio::sync::Semaphore,
     /// Cookies get `Secure` when the console runs over TLS.
@@ -76,54 +83,253 @@ pub async fn serve(
     result
 }
 
+/// What outlives a change of address: logins, the lockout, and the way to ask for a change.
+#[derive(Clone)]
+pub(crate) struct Shared {
+    pub sessions: Arc<Sessions>,
+    pub limiter: Arc<LoginLimiter>,
+    changes: mpsc::Sender<Change>,
+}
+
+/// A new `[web]`, asked for by the admin `by`.
+struct Change {
+    cfg: WebConfig,
+    by: String,
+    reply: oneshot::Sender<AdminResult<()>>,
+}
+
+impl Shared {
+    fn new() -> (Self, mpsc::Receiver<Change>) {
+        let (changes, rx) = mpsc::channel(1);
+        let shared = Self {
+            sessions: Arc::default(),
+            limiter: Arc::default(),
+            changes,
+        };
+        (shared, rx)
+    }
+
+    /// Serves the console as `cfg` says from now on, or leaves it as it was and says why.
+    pub async fn change(&self, cfg: WebConfig, by: String) -> AdminResult<()> {
+        let gone = || AdminError::Internal("the web console is stopping".into());
+        let (reply, done) = oneshot::channel();
+        self.changes
+            .send(Change { cfg, by, reply })
+            .await
+            .map_err(|_| gone())?;
+        done.await.map_err(|_| gone())?
+    }
+}
+
+/// A checked `[web]`: where to listen, and the certificate when there is one.
+#[derive(Clone)]
+struct Plan {
+    cfg: WebConfig,
+    addr: SocketAddr,
+    tls: Option<TlsAcceptor>,
+}
+
+impl Plan {
+    fn new(cfg: WebConfig) -> anyhow::Result<Self> {
+        let addr = check_listen(&cfg)?;
+        let tls = match (&cfg.tls_cert, &cfg.tls_key) {
+            (Some(cert), Some(key)) => {
+                Some(tls::acceptor(cert, key).map_err(|e| Reason::WebTlsFiles {
+                    detail: format!("{e:#}"),
+                })?)
+            }
+            _ => None,
+        };
+        Ok(Self { cfg, addr, tls })
+    }
+
+    /// Binds the address. With `wait`, a listener that is just closing gets time to go.
+    async fn bind(&self, wait: bool) -> std::io::Result<TcpListener> {
+        use std::io::ErrorKind::{AddrInUse, PermissionDenied};
+        let mut tries = if wait { 30 } else { 0 };
+        loop {
+            match TcpListener::bind(self.addr).await {
+                Err(e) if tries > 0 && matches!(e.kind(), AddrInUse | PermissionDenied) => {
+                    tries -= 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                r => return r,
+            }
+        }
+    }
+}
+
+/// Runs the console and moves it when an admin changes how it is reached.
+struct Console {
+    admin: Arc<AdminService>,
+    shared: Shared,
+    cancel: CancellationToken,
+    plan: Plan,
+    /// Stops what serves now: its listener, live feeds and web terminals.
+    current: CancellationToken,
+    served: JoinSet<()>,
+}
+
 async fn run(
     admin: Arc<AdminService>,
     cfg: WebConfig,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
-    let addr = check_listen(&cfg)?;
-    let tls = match (&cfg.tls_cert, &cfg.tls_key) {
-        (Some(cert), Some(key)) => Some(tls::acceptor(cert, key)?),
-        _ => None,
-    };
-    let state = new_state(admin, &cfg, tls.is_some(), LOGIN_FAIL_DELAY, cancel.clone());
-    let app = router(state);
-    let listener = tokio::net::TcpListener::bind(addr)
+    let plan = Plan::new(cfg)?;
+    let listener = plan
+        .bind(false)
         .await
-        .with_context(|| format!("binding web console to {addr}"))?;
-    let scheme = if tls.is_some() { "https" } else { "http" };
-    tracing::info!(url = %format!("{scheme}://{addr}/"), "web console listening");
+        .with_context(|| format!("binding web console to {}", plan.addr))?;
+    let (shared, mut changes) = Shared::new();
+    let mut console = Console {
+        admin,
+        shared,
+        current: cancel.child_token(),
+        cancel: cancel.clone(),
+        plan,
+        served: JoinSet::new(),
+    };
+    console.serve(listener);
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            Some(change) = changes.recv() => {
+                let done = console.change(change.cfg, &change.by).await;
+                let _ = change.reply.send(done);
+            }
+            // Finished ones only; the current one runs until it is cancelled.
+            Some(_) = console.served.join_next() => {}
+        }
+    }
+    while console.served.join_next().await.is_some() {}
+    Ok(())
+}
 
-    match tls {
-        Some(acceptor) => tls::serve(listener, acceptor, app, cancel).await,
-        None => {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(cancel.cancelled_owned())
-            .await?;
-            Ok(())
+impl Console {
+    /// Serves `self.plan` on `listener` until `self.current` is cancelled.
+    fn serve(&mut self, listener: TcpListener) {
+        self.current = self.cancel.child_token();
+        let Plan { cfg, addr, tls } = self.plan.clone();
+        let state = new_state(
+            self.admin.clone(),
+            &cfg,
+            tls.is_some(),
+            LOGIN_FAIL_DELAY,
+            self.current.clone(),
+            self.shared.clone(),
+        );
+        let app = router(state);
+        tracing::info!(url = %format!("{}://{addr}/", cfg.scheme()), "web console listening");
+        if tls.is_none() && !addr.ip().is_loopback() {
+            tracing::warn!(
+                "the web console is open to other computers over plain HTTP ([web].allow_http): \
+                 passwords and session cookies can be read on the network"
+            );
+        }
+        let stop = self.current.clone();
+        self.served.spawn(async move {
+            let served = match tls {
+                Some(acceptor) => tls::serve(listener, acceptor, app, stop).await,
+                None => axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(stop.cancelled_owned())
+                .await
+                .map_err(Into::into),
+            };
+            if let Err(e) = served {
+                tracing::error!(error = %format!("{e:#}"), "web console stopped");
+            }
+        });
+    }
+
+    /// Listens as `cfg` says, saves it, and stops the old listener. The old one comes back
+    /// when a step fails. The request that asked is answered over its open connection.
+    async fn change(&mut self, cfg: WebConfig, by: &str) -> AdminResult<()> {
+        for file in [&cfg.tls_cert, &cfg.tls_key].into_iter().flatten() {
+            // A service starts in another folder than `daemun run`.
+            if !file.is_absolute() {
+                return Err(Reason::WebTlsFiles {
+                    detail: format!("{} is not a full path", file.display()),
+                }
+                .into());
+            }
+        }
+        let next = Plan::new(cfg)?;
+        if next.addr.port() == 0 {
+            return Err(Reason::PortOutOfRange.into());
+        }
+        self.admin.check_web_port(next.addr.port())?;
+
+        // The same port cannot be bound twice, so there the old listener goes first.
+        let same_port = next.addr.port() == self.plan.addr.port();
+        if same_port {
+            self.current.cancel();
+        }
+        let moved = async {
+            let listener = next
+                .bind(same_port)
+                .await
+                .map_err(|e| bind_error(&next, &e))?;
+            self.admin.save_web(next.cfg.clone(), by).await?;
+            Ok::<_, AdminError>(listener)
+        }
+        .await;
+        match moved {
+            Ok(listener) => {
+                if next.tls.is_some() != self.plan.tls.is_some() {
+                    // A session that crossed the network in the clear ends with HTTP.
+                    self.shared.sessions = Arc::default();
+                }
+                let old = self.current.clone();
+                self.plan = next;
+                self.serve(listener);
+                old.cancel();
+                Ok(())
+            }
+            Err(e) => {
+                if same_port {
+                    match self.plan.bind(true).await {
+                        Ok(listener) => self.serve(listener),
+                        Err(e) => {
+                            tracing::error!(error = %e, "web console could not go back to its old address; restart the server")
+                        }
+                    }
+                }
+                Err(e)
+            }
         }
     }
 }
 
-/// Loopback is the default; any other address needs both TLS files (§12.4).
-fn check_listen(cfg: &WebConfig) -> anyhow::Result<SocketAddr> {
+fn bind_error(plan: &Plan, e: &std::io::Error) -> AdminError {
+    let port = plan.addr.port();
+    match e.kind() {
+        std::io::ErrorKind::AddrInUse => Reason::PortInUse { port }.into(),
+        std::io::ErrorKind::PermissionDenied => Reason::PortReserved { port }.into(),
+        std::io::ErrorKind::AddrNotAvailable => Reason::WebAddressMissing {
+            listen: plan.cfg.listen.clone(),
+        }
+        .into(),
+        _ => AdminError::Internal(format!("binding web console to {}: {e}", plan.addr).into()),
+    }
+}
+
+/// Loopback is the default; any other address needs both TLS files or `allow_http` (§12.4).
+fn check_listen(cfg: &WebConfig) -> Result<SocketAddr, Reason> {
     let tls = match (&cfg.tls_cert, &cfg.tls_key) {
         (Some(_), Some(_)) => true,
         (None, None) => false,
-        _ => bail!("[web] needs both tls_cert and tls_key, or neither"),
+        _ => return Err(Reason::WebTlsPair),
     };
+    let listen = || cfg.listen.clone();
     let addr: SocketAddr = cfg
         .listen
         .parse()
-        .with_context(|| format!("[web].listen '{}' is not an IP:port address", cfg.listen))?;
-    if !addr.ip().is_loopback() && !tls {
-        bail!(
-            "refusing to serve the web console on {addr} without TLS: \
-             set [web].tls_cert and tls_key, or listen on 127.0.0.1"
-        );
+        .map_err(|_| Reason::WebAddress { listen: listen() })?;
+    if !addr.ip().is_loopback() && !tls && !cfg.allow_http {
+        return Err(Reason::WebNeedsTls { listen: listen() });
     }
     Ok(addr)
 }
@@ -134,6 +340,7 @@ pub(crate) fn new_state(
     secure: bool,
     fail_delay: Duration,
     cancel: CancellationToken,
+    shared: Shared,
 ) -> AppState {
     let hasher = tokio::sync::Semaphore::new(admin.config().auth.effective_hash_concurrency());
     let terminals = Arc::new(LocalTerminals::new(
@@ -145,8 +352,9 @@ pub(crate) fn new_state(
         i18n,
         admins: AdminStore::new(admin.data_dir().admins_file()),
         admin,
-        sessions: Sessions::default(),
-        limiter: LoginLimiter::default(),
+        sessions: shared.sessions.clone(),
+        limiter: shared.limiter.clone(),
+        shared,
         hasher,
         secure,
         ttl: Duration::from_secs(cfg.session_ttl_secs.max(60)),

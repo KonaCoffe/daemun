@@ -209,6 +209,15 @@ fn matches(q: &AuditQuery, e: &AuditEntry) -> bool {
         && q.action.as_ref().is_none_or(|a| &e.action == a)
 }
 
+tokio::task_local! {
+    static ACTOR: String;
+}
+
+/// Runs `f` for `who`: admin operations audited meanwhile (peer `admin`) name them.
+pub async fn acting<F: Future>(who: String, f: F) -> F::Output {
+    ACTOR.scope(who, f).await
+}
+
 /// Writes `audit` events to the day's file. Give it a `filter_fn` on [`TARGET`] so the
 /// console's log level never turns the audit log off.
 pub struct AuditLayer {
@@ -250,7 +259,15 @@ impl<S: Subscriber> Layer<S> for AuditLayer {
         if event.metadata().target() != TARGET {
             return;
         }
-        let entry = entry_from(event, now_unix());
+        let mut entry = entry_from(event, now_unix());
+        if entry.peer.as_deref() == Some("admin") {
+            let _ = ACTOR.try_with(|who| {
+                entry.detail = Some(match entry.detail.take() {
+                    Some(d) => format!("by {who}; {d}"),
+                    None => format!("by {who}"),
+                });
+            });
+        }
         if let Err(e) = self.append(&entry) {
             // Not through tracing: that could recurse into this layer.
             eprintln!("daemun: writing the audit log failed: {e}");
@@ -293,6 +310,7 @@ fn entry_from(event: &Event<'_>, time_unix: u64) -> AuditEntry {
             None => v.extra,
         });
     }
+    detail = detail.filter(|d| !d.is_empty());
     let mut target = v.target.filter(|t| !t.is_empty());
     for f in [&mut target, &mut detail].into_iter().flatten() {
         clip(f, MAX_FIELD);

@@ -190,6 +190,10 @@ pub(crate) mod win {
             Duration::from_secs(30),
         );
         tracing::info!(data_dir = %dir.path().display(), version = env!("CARGO_PKG_VERSION"), "starting as a Windows service");
+        match daemun_core::privileges::drop_unused() {
+            Ok(removed) => tracing::debug!(?removed, "privileges the service does not use"),
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "keeping unused privileges"),
+        }
         let res = (|| -> anyhow::Result<()> {
             // Locked at enroll and install, so normally only checked; refusing beats using
             // keys that others could read or have placed.

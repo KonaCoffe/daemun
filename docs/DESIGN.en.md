@@ -14,7 +14,7 @@
 |---|---|
 | Product name | **Daemun** — '대문' (daemun, the front gate into a house and its storehouse), which also reads as *daemon* in English. It carries both meanings: an SSH server you enter only after authentication, and a background service |
 | Storehouse | `goatgan` (곳간, storehouse) — the store where files pile up; Daemun is the front gate to that store |
-| Executable | A single `daemun.exe` (server + CLI + service + embedded web UI). `daemun-agent.exe` placed on other servers (§18) |
+| Executable | A single `daemun.exe` (server + CLI + service + embedded web UI). `daemun-agent.exe` placed on other servers (§18), standalone clients `daemun-ssh.exe` and `daemun-sftp.exe` (§27) |
 | Web admin UI | `http://127.0.0.1:8022/` (SPA, embedded in the executable) |
 | Windows service name | `Daemun` (display name: `Daemun SSH/SFTP Server`) |
 | Service account | `LocalSystem` only (no choice, §3) |
@@ -80,7 +80,7 @@ Naming rule: romanize a Korean word as it sounds, so that an English word reads 
 - There is **one executable**. The web UI's static files (HTML/JS/CSS) are put inside `daemun.exe` at build time. No installation or external runtime (Node, IIS) is needed.
 - Management features are implemented **in one place only, `AdminService`**. The web API (`/api/v1`) and the CLI pipe are thin adapters that call this service. That is why the web and the CLI can do mostly the same things.
 - There is **a single writer** of the configuration and account files (the running server). The CLI edits the files directly only when the server is off (offline mode).
-- The service account is **LocalSystem only**. Handling the firewall when the port is changed from the web UI requires administrator rights. There is no option for a Windows virtual account (`NT SERVICE\Daemun`). SFTP accounts are not Windows accounts, so Daemun itself does per-account access control (home jail, `rwdm` rights), and path defense depends on the Vfs checks (§8.3).
+- The service account is **LocalSystem only**; §6 says why, and which privileges it gives up. SFTP accounts are not Windows accounts, so Daemun itself does per-account access control (home jail, `rwdm` rights), and path defense depends on the Vfs checks (§8.3).
 
 ---
 
@@ -98,7 +98,8 @@ daemun/                       # repository root
 │  ├─ daemun-server/         # russh / russh-sftp handlers, ListenerManager, AdminService, ControlServer, fs, remote, shell, terminal
 │  ├─ daemun-web/            # axum web server: /api/v1, SSE, WebSocket terminal, admin login, serves the embedded SPA
 │  ├─ daemun/                # bin: daemun.exe (CLI + run + service + update)
-│  └─ daemun-agent/          # bin: daemun-agent.exe (§18)
+│  ├─ daemun-agent/          # bin: daemun-agent.exe (§18)
+│  └─ daemun-client/         # bin: daemun-ssh.exe, daemun-sftp.exe (§27)
 ├─ web/                      # SPA source (Svelte + Vite) → daemun-web embeds web/dist
 └─ packaging/
    ├─ about.toml, about.hbs  # cargo-about notice templates
@@ -135,8 +136,9 @@ daemun/                       # repository root
 
 | Area | Decision |
 |---|---|
-| Ciphers | russh default priority: `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes*-ctr`. MAC is HMAC-SHA2. All computed on the CPU |
-| Key exchange | `curve25519-sha256` preferred, ECDH (nistp) for compatibility |
+| Ciphers | Priority: `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes*-ctr`. MAC is HMAC-SHA2. All computed on the CPU |
+| Key exchange | `curve25519-sha256` only |
+| Offered lists | The server, the SFTP relay and the agent all use `daemun_server::ALGORITHMS`. russh's default lists are not used, because they follow the features that crates in the same build turn on (the standalone clients, §27.3). `daemun-client/tests/server_offers.rs` guards the lists |
 | Host key | A single Ed25519 key |
 | Password hash | Argon2id `m=19 MiB, t=2, p=1` (OWASP recommended baseline). **The number of concurrent hash operations is limited by a semaphore** (default `core count / 2`) — so that a login flood does not eat all the CPU |
 | File I/O | `tokio::fs` (blocking pool internally). Up to 256 KiB read per request; the maximum SFTP packet size is the russh-sftp default |
@@ -158,12 +160,14 @@ daemun service update <exe> --sha256 <hex> [--allow-downgrade] | --rollback | --
 daemun status                                         # port, session count, gate, version, last update
 daemun port get
 daemun port set <PORT>    [--no-firewall]             # runtime port change + firewall check
+daemun firewall set [--remote <LIST|any|private>] [--manage true|false]   # §10
 daemun firewall sync|remove                           # match the rule to the current config (idempotent) / remove it
 daemun gate open|close                                # §15.1
 
-daemun user add <NAME>    --home <DIR> [--perm rwdm] [--quota <SIZE>] [--shell] [--password-stdin]
-daemun user set <NAME>    [--home ..] [--perm ..] [--quota ..] [--shell true|false] [--agents a,b]
+daemun user add <NAME>    --home <DIR> [--perm rwdm] [--quota <SIZE>] [--shell] [--key <FILE>] [--key-only] [--password-stdin]
+daemun user set <NAME>    [--home ..] [--perm ..] [--quota ..] [--shell true|false] [--agents a,b] [--key-only true|false]
 daemun user passwd|del|enable|disable <NAME>
+daemun user key list|add|del <NAME> ...               # SSH public keys (§8.2)
 daemun user list
 daemun user mount list|add|set|del|import|export ...  # §16.11, §23
 
@@ -174,10 +178,13 @@ daemun log tail [-f] ... | daemun log level ...       # §21
 daemun session list
 daemun session kick <ID>
 
-daemun admin add <NAME>   [--terminal] [--password-stdin]   # web UI administrator account
-daemun admin set|passwd|del <NAME>
+daemun admin setup-code                               # one-time code that makes the first administrator (§12.4)
+daemun admin add <NAME>   [--server] [--terminal] [--password-stdin]   # web UI administrator account
+daemun admin set <NAME>   [--server true|false] [--terminal true|false]
+daemun admin passwd|del <NAME>
 daemun admin list
 daemun admin url                                      # print the web UI address
+daemun web terminal       [on|off]                    # web terminal (§24, off by default)
 
 daemun hostkey                                        # print the SHA256 fingerprint
 daemun agent add|list|del|rekey|update ...            # §18
@@ -186,6 +193,15 @@ daemun agent add|list|del|rekey|update ...            # §18
 - Every management command first sends its request over the pipe to the running server. If there is no pipe (server off), it is handled in **offline mode**, editing the configuration files directly, and the command says so.
 - Passwords are never taken as arguments (to avoid exposure in command history and process lists). Interactive input (`rpassword`) or `--password-stdin`.
 - Commands that need administrator rights (`service *`, `port set`, `firewall *`, ACL grant of `user add --home`) check whether they run elevated, and if not, fail with a clear error.
+- The web console cannot do two things: `run` and `service *` (they install, stop or replace the very service that serves the console), and `admin setup-code` (it proves the right to administer the server, so it is made only there). Everything else is in both the CLI and the console.
+
+**Why the service account is LocalSystem**: all of the following together need an administrator-level account.
+- Creating and changing the Windows Firewall rule at runtime (§10).
+- Stopping the service itself and replacing the exe in `Program Files` (self-update, §22).
+- Using any folder an administrator chooses as a home or shared folder. A virtual account (`NT SERVICE\Daemun`) would need the ACL of every such folder changed, and homes on servers already installed would stop opening.
+- Reaching SMB shares as the computer account in a domain (§16.5).
+
+So the account stays and its token shrinks. At startup the service (the agent too) **removes** the privileges it does not use from its token (`daemun-core/src/privileges.rs`; `SE_PRIVILEGE_REMOVED`, so they cannot be turned back on). Only `SeChangeNotify`, `SeCreateGlobal`, `SeCreateSymbolicLink`, `SeImpersonate` and `SeShutdown` stay; `SeDebug`, `SeLoadDriver`, `SeTcb`, `SeBackup`, `SeRestore`, `SeTakeOwnership` and the rest are gone. Shells, web terminals and the update helper inherit this token. If the removal fails, a warning is logged and the service still starts. **What remains**: LocalSystem still belongs to `Administrators` and can register or change services, so this limits damage; it is not a boundary that makes the `shell` or web terminal rights safe (§13).
 
 ---
 
@@ -210,9 +226,9 @@ ACL: `SYSTEM`, `Administrators` full control / no access for anyone else (`D:P(A
 
 **Retention** (`daemun-server/src/retention.rs`): audit records are `audit/audit-YYYY-MM-DD.jsonl`, one file per UTC day. The server log starts as `logs/daemun.YYYY-MM-DD.log`, and when a file is about to exceed `log_file_max_mb`, writing continues in the same day's `daemun.YYYY-MM-DD.1.log`, `.2.log` …. A line (one event) is never split. After a restart, writing continues in today's last file. Only files of this name pattern are handled; `restart.log` and `update.log` are not touched.
 - Automatic: when the server starts, hourly after that, and when the retention settings change, cleanup follows `[retention]`. First, files of days older than `*_days` are deleted (today's file is kept); then, if the combined size exceeds `*_max_mb`, files are deleted oldest first. The size rule keeps only the newest file (the one being written), so even if a lot piles up in a single day at debug level, today's earlier files are deleted first and the total stays within `log_max_mb`. 0 means no limit. An audit record `log-prune` (peer `retention`) is written only when something was actually deleted.
-- Change at runtime: CLI `daemun log retention [--audit-days N] [--audit-max-mb N] [--log-days N] [--log-max-mb N] [--log-file-max-mb N]`, web `GET/PUT /api/v1/logs/retention` and **Settings › Log retention**. Saved to `config.toml`; file size follows the new rule from the next line, and cleanup immediately. If the server is stopped, the CLI only edits the file. `log_file_max_mb` cannot be larger than `log_max_mb`. Reducing retention can delete audit records, so on the web only administrators with the terminal right can change it, and an audit record `retention-set` is written.
+- Change at runtime: CLI `daemun log retention [--audit-days N] [--audit-max-mb N] [--log-days N] [--log-max-mb N] [--log-file-max-mb N]`, web `GET/PUT /api/v1/logs/retention` and **Settings › Log retention**. Saved to `config.toml`; file size follows the new rule from the next line, and cleanup immediately. If the server is stopped, the CLI only edits the file. `log_file_max_mb` cannot be larger than `log_max_mb`. Reducing retention can delete audit records, so on the web only server administrators (§12.4) can change it, and an audit record `retention-set` is written.
 - The `target` and `detail` of an audit record entry are truncated at 4KB, and `action` at 128 bytes.
-- Manual: CLI `daemun log usage`, `daemun log prune {audit|server} --keep-days N` (if the server is stopped, it handles the files directly), web `GET /api/v1/logs/storage`, `POST /api/v1/logs/prune {kind, keep_days}`, and the "Retention" area of the audit record and server log screens. `keep_days` is 1 or more (keeps N days including today). Deleting audit records erases traces, so on the web only administrators with the terminal right can do it, and an audit record `log-prune` is always written to today's file.
+- Manual: CLI `daemun log usage`, `daemun log prune {audit|server} --keep-days N` (if the server is stopped, it handles the files directly), web `GET /api/v1/logs/storage`, `POST /api/v1/logs/prune {kind, keep_days}`, and the "Retention" area of the audit record and server log screens. `keep_days` is 1 or more (keeps N days including today). Deleting audit records erases traces, so on the web only server administrators (§12.4) can do it, and an audit record `log-prune` is always written to today's file.
 - Query: the audit record query (`AuditLog::query`) reads the date files backward 64KB at a time and returns entries newest first, stopping when `limit` (default 500, max 5,000) is filled or when it meets an entry earlier than `from`. Memory is used only for the entries returned, and lines longer than 64KB are skipped without being read.
 
 - The folder is locked **before writing by every path that writes anything into it**, not only at service installation (`acl::secure_data_dir`): `daemun run`, `user`, `share`, `port`, `firewall`, `admin` (editing files directly when there is no server), `hostkey`, service start, and the agent's `enroll`, `run` and service start. The folder is created if missing. `ProgramData` passes read and create rights down to `Users`, so writing before locking would let other users read the host key and account files.
@@ -231,7 +247,7 @@ max_connections_per_ip = 32     # concurrent connections from one address, 0 mea
 login_timeout_secs     = 60     # disconnect if not logged in within this time
 
 [auth]
-max_attempts_per_conn = 3
+max_attempts_per_conn = 3       # wrong passwords one connection may send (§15.2)
 max_failures_per_ip   = 20      # an address with this many failures within the window is refused until the window passes, 0 turns it off
 failure_window_secs   = 600
 hash_concurrency      = 0       # 0 = core count / 2
@@ -239,14 +255,16 @@ hash_concurrency      = 0       # 0 = core count / 2
 [firewall]
 manage    = true
 rule_name = "Daemun SSH"
-remote    = "any"               # e.g. "10.0.0.0/8,192.168.0.0/16"
+remote    = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10"   # private IP ranges by default; "any" lets everyone in (§10)
 
 [web]
 enabled  = true
-listen   = "127.0.0.1:8022"     # local only by default. tls_cert and tls_key are required to open it externally
+listen   = "127.0.0.1:8022"     # local only by default. opening it externally needs tls_cert and tls_key, or allow_http
 # tls_cert = 'C:\certs\web.pem'
 # tls_key  = 'C:\certs\web.key'
+allow_http = false              # true allows opening it externally over HTTP without a certificate (§12.4)
 session_ttl_secs = 28800
+terminal = false                # web terminal (§24)
 
 [retention]                     # §7.1 retention. 0 means no limit
 audit_days     = 365
@@ -268,6 +286,8 @@ enabled   = true
 shell     = true          # optional, §17
 quota     = "10GB"        # optional, §16.10
 agents    = ["srv01"]     # optional, §18.5
+keys      = ["ssh-ed25519 AAAA... alice@pc"]   # optional, SSH public keys (§8.2)
+key_only  = true          # optional, refuses the password
 
 [[user.mount]]            # optional, §16.2
 path  = "/공용"
@@ -276,6 +296,8 @@ perm  = "r"
 ```
 Writes are **atomic replacement: write to a temporary file, then rename**. The server holds it in memory as `RwLock<Arc<UserDb>>` and swaps it whole on change.
 
+**Password rules** (SFTP accounts and web administrators, `users::validate_password`): at least 10 characters, at least two of upper case, lower case, digits and other characters, at least 5 different characters, and not containing the account name (when it has 3 or more characters). Checked only when a password is set; passwords already stored keep working. Regular changes are not forced.
+
 ---
 
 ## 8. SSH / SFTP layer
@@ -283,15 +305,16 @@ Writes are **atomic replacement: write to a temporary file, then rename**. The s
 ### 8.1 Connection flow
 ```
 TCP accept ─▶ gate check (§15.1) ─▶ russh::server::run_stream
-   ─▶ auth_password ─▶ (semaphore) Argon2id verification
+   ─▶ auth_password ─▶ (semaphore) Argon2id verification, or auth_publickey
    ─▶ channel_open_session ─▶ subsystem_request("sftp")
    ─▶ russh_sftp::server::run(channel.into_stream(), SftpHandler{ fs })
 ```
 
 ### 8.2 SSH handler
 - `auth_password`: acquires the hash semaphore, then verifies with `spawn_blocking`. Nonexistent users are also verified against a dummy hash so that response times are equal (to avoid revealing whether an account exists). russh waits 1 second on every rejection (`auth_rejection_time`).
-- `auth_publickey`: accepted only for `agent:<name>` accounts (agent tunnel, §18). Regular accounts use only passwords.
+- `auth_publickey`: accepts the public keys registered on an account (`keys` in `users.toml`) and those of `agent:<name>` accounts (agent tunnel, §18). Only Ed25519, ECDSA (P-256/384/521) and RSA of 2048 bits or more can be registered, up to 64 per account. `authorized_keys` options (`command=` and so on) are not supported, so a line with options is refused. With `key_only` a password is refused exactly like a wrong one; it cannot be turned on without a key. Removing a key or turning `key_only` on ends the account's sessions.
 - `subsystem_request("sftp")`: starts the SFTP handler with the authenticated account's mount table (`fs::UserFs`).
+- Up to 4 MiB of requests on an SFTP channel are read ahead (`read_ahead.rs`). russh reads a connection in one loop, so if the request queue fills up while a reply waits for the client's window, the message that opens the window is never read and the transfer stalls. When the client sends EOF, the channel gets `exit-status` 0 and closes; without it OpenSSH's `scp` ends as failed.
 - `shell_request` / `exec_request`: only accounts with the `shell` right (§17).
 - No SSH keepalive is sent. If russh sent one even before authentication, an OpenSSH client waiting for a password would drop the connection. Dead connections are found with TCP keepalive (60 seconds).
 
@@ -382,7 +405,7 @@ Only one inbound allow rule is managed, specified by **program path + protocol**
 | ServiceName | `Daemun` in service mode (allowed only for this service SID) |
 | Protocol | TCP (6) |
 | LocalPorts | `*` (all ports: only ports the process listens on matter). Old rules that specify a port are widened to `*` on the next sync |
-| RemoteAddresses | Configured value (default `any`) |
+| RemoteAddresses | `[firewall].remote` (private IP ranges by default) |
 | Direction / Action | Inbound / Allow |
 | Profiles | All profiles |
 
@@ -393,6 +416,10 @@ Only one inbound allow rule is managed, specified by **program path + protocol**
 - The rule is adjusted automatically at service start (including when the exe path has changed).
 - Running standalone (`daemun run`) without administrator rights means no firewall rights. In that case the firewall steps are skipped and the web UI shows "`daemun firewall sync` must be run from an administrator PowerShell".
 - In environments where Group Policy (GPO) ignores local rules, this is detected with `INetFwPolicy2::LocalPolicyModifyState` and a warning is shown.
+
+- **Allowed addresses**: a new installation lets in only `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7` and `fe80::/10`. The rule is bound to the process, so it covers SFTP and the web console alike. Clients and agents (§18) outside these ranges cannot connect until their address is added. A `config.toml` from before 0.2.0 says `any`; it is kept so nobody is cut off, with a warning at startup and on the Port page.
+- **Changing it**: `daemun firewall set`, `PUT /api/v1/firewall {remote?, manage?}`, the web **Port** page (server administrators only). It is saved and applied to the rule at once. The web refuses a value that would shut out the address the request came from (`firewall_shuts_you_out`). Setting `manage = false` deletes the rule Daemun made. Audit record `firewall-set`.
+- On Linux, macOS and Docker Daemun does not manage a firewall, so this value has no effect there. Narrow the addresses with that environment's firewall.
 
 ```rust
 pub trait Firewall {
@@ -411,7 +438,7 @@ pub trait Firewall {
 - **Squatting prevention**: the server does not start if it cannot create the first instance (`FILE_FLAG_FIRST_PIPE_INSTANCE`). It is created before the SSH port. That happens when another Daemun is already running or another program has taken the name first.
 - After connecting, the CLI finds the process that opened the pipe with `GetNamedPipeServerProcessId`, and sends a request only if that process's token is SYSTEM, a token with `Administrators` enabled (elevated), or the same account as the CLI. Otherwise it sends nothing and fails. This keeps a non-administrator user from taking the name first and receiving requests that carry passwords.
 - Protocol: JSON, one response per request (`serde_json`).
-- Requests (`daemun_core::ipc::Request`): `Status`, `UserList`, `UserAdd`, `UserUpdate`, `UserDel`, `SessionList`, `SessionKick`, `SetPort`, `FirewallSync`, `SetGate`, `ConfigReload`, `Audit`, `ShareList`, `ShareAdd`, `ShareUpdate`, `ShareDel`, `ShareTest`, `ShareTrust`, `ShareReconnect`, `UserMounts`, `QuotaRescan`, `MountImport`, `MountExport`, `LogSince`, `LogLevel`, agent management (§18) and update reports (§22).
+- Requests (`daemun_core::ipc::Request`): `Status`, `UserList`, `UserAdd`, `UserUpdate`, `UserDel`, `SessionList`, `SessionKick`, `SetPort`, `FirewallSync`, `FirewallSet`, `WebTerminal`, `AdminList`, `AdminAdd`, `AdminUpdate`, `AdminDel`, `SetGate`, `ConfigReload`, `Audit`, `ShareList`, `ShareAdd`, `ShareUpdate`, `ShareDel`, `ShareTest`, `ShareTrust`, `ShareReconnect`, `UserMounts`, `QuotaRescan`, `MountImport`, `MountExport`, `LogSince`, `LogLevel`, agent management (§18) and update reports (§22).
 
 Passwords travel in plaintext only inside the pipe (local only, administrators only), and the server hashes them as soon as it receives them.
 
@@ -429,20 +456,25 @@ Passwords travel in plaintext only inside the pipe (local only, administrators o
 ### 12.2 API (`/api/v1`, JSON)
 | Method | Path | Description |
 |---|---|---|
-| GET | `/auth/session` | Whether logged in, administrator name, `terminal` right |
+| GET | `/auth/session` | Whether logged in, administrator name, `server` right, `terminal` (has the right and the web terminal is on) |
 | POST | `/auth/login`, `/auth/logout` | Administrator login (Argon2id, failure count limit) |
 | GET | `/status` | Port, session count, uptime, gate, host key fingerprint, firewall state, version |
 | PUT | `/port` | Runtime port change (§9.2), progress via SSE |
+| POST | `/auth/setup` | Create the first administrator with the setup code `{code, name, password}` (§12.4) |
+| POST | `/auth/password` | Change one's own password `{current, password}` |
+| GET/POST, PATCH/DELETE | `/admins`, `/admins/{name}` | Administrators (server administrators only, one's own password as `confirm` in the body) |
 | POST | `/firewall/sync` | Re-match the firewall rule |
+| PUT | `/firewall` | Allowed addresses and whether the rule is managed `{remote?, manage?}` (§10) |
 | PUT | `/gate` | Open/close the gate `{open: bool}` (§15.1) |
 | GET/POST | `/users` | SFTP user list / add |
-| PATCH/DELETE | `/users/{name}` | Change password, home, rights, enabled, shell, quota / delete |
+| PATCH/DELETE | `/users/{name}` | Change password, keys, home, rights, enabled, shell, agents, quota / delete |
 | PUT | `/users/{name}/mounts` | Replace all of an account's mounts (§16.11) |
 | POST / GET | `/mounts/import`, `/mounts/export` | CSV import and export (§23) |
 | GET/POST, PATCH/DELETE | `/shares`, `/shares/{name}` | Shared folders (§16.11) |
-| POST | `/shares/{name}/test`, `/trust`, `/reconnect` | Connection check, trust host key, reconnect |
+| POST | `/shares/{name}/test`, `/trust`, `/reconnect` | Connection check, trust host key or FTPS certificate (the fingerprint goes in `host_key` for both), reconnect |
 | POST | `/quota/rescan` | Recount quota usage |
 | GET/POST, DELETE, POST | `/agents`, `/agents/{name}`, `/agents/{name}/rekey` | Agents (§18) |
+| POST | `/agent-update` | Agent update `{names, exe, sha256, allow_downgrade}`. `exe` is a path on this server (§18.7) |
 | GET | `/sessions` | Connected sessions |
 | DELETE | `/sessions/{id}` | Disconnect a session |
 | GET | `/events` | SSE: session connect/close, login failure, port switch steps, gate, account and shared folder changes, remote and agent state |
@@ -450,24 +482,30 @@ Passwords travel in plaintext only inside the pipe (local only, administrators o
 | GET | `/logs/stream` | Live log SSE (§21) |
 | GET/PUT | `/logs/level` | Runtime log level |
 | GET | `/terminal`, `/terminal/targets` | Web terminal WebSocket and target list (§24) |
+| GET/PUT | `/web/terminal` | Turn the web terminal on or off `{on, confirm}` (§24) |
 
 ### 12.3 Screens
 | Screen | Contents |
 |---|---|
 | Dashboard | Server state, open/close the gate, current port, session count, refused logins, firewall rule state (ok/mismatch/ignored by GPO) |
-| Port | Port input + [Apply] → 5-step progress display / [Re-match firewall] |
-| Users | List (name, home, rights, shell, quota), add/edit/delete, mounts, CSV import |
-| Shared folders | Add and edit local, FTP and SFTP shared folders (basic/advanced), connection check, trust host key, state, reconnect |
+| Port | Port input + [Apply] → 5-step progress display / [Re-match firewall], allowed addresses, firewall management on or off |
+| Users | List (name, home, rights, shell, keys, quota), add/edit/delete, SSH keys, reachable agents, mounts, CSV import |
+| Shared folders | Add and edit local, FTP, SFTP and agent shared folders (basic/advanced), connection check, trust host key, state, reconnect |
+| Agents | List and state, add and new token (shows the enroll command), delete, update (§18) |
 | Sessions | Live list (SSE), [Disconnect] |
 | Audit log | Period, user and action filters |
 | Logs | Live log (§21) |
-| Terminal | Web terminal (§24, only with the `terminal` right) |
-| Settings | SFTP address, gate, web address and whether HTTPS, host key fingerprint (read-only. To change them, edit `config.toml` and restart) |
+| Terminal | Web terminal (§24, only while it is on and with the `terminal` right) |
+| Settings | SFTP address, gate, changing web console access (§12.4), the web terminal (§24) and log retention (§7.1), one's own password, administrators (§12.4), host key fingerprint (the rest is read-only. To change it, edit `config.toml` and restart) |
 
 ### 12.4 Web security
 - The default listen address is **`127.0.0.1:8022`** (log in to the server over RDP and open it in a browser, or reach it through an SSH tunnel). If opened on a non-loopback address, **TLS is mandatory** (`tls_cert`, `tls_key` PEM files), and a configuration without TLS refuses to start.
-- Administrator accounts (`admins.toml`) are separate from SFTP users. The first administrator is created with `daemun admin add`. If there is no administrator, the web UI shows only a "Create an administrator with the CLI" notice.
-- Session cookie: random 256 bits, `HttpOnly`, `SameSite=Strict`, `Secure` under TLS. Kept in server memory; expires after `session_ttl_secs`.
+- The only exception is `[web].allow_http = true` (default `false`), which opens a non-loopback address over HTTP without a certificate. The administrator password, session cookie and web terminal contents are then readable on the network, so use it only on a trusted internal network or behind a proxy that terminates TLS, and narrow the allowed addresses with `[firewall].remote`. A warning is logged at startup. With both a certificate and key the console uses HTTPS regardless of this value; with only one, or an unreadable one, it refuses to start rather than falling back to HTTP. setup.exe does not offer this choice.
+- **Changing it at runtime**: the web settings page or `GET/PUT /api/v1/web` (`{listen, tls_cert, tls_key, allow_http}`) changes the address, port, certificate and HTTP permission. Only server administrators can do it, and it writes an audit record `web-set`. The new address is opened, saved to `config.toml`, and then the old one is closed. When the port stays the same, the old listener closes first. If any step fails, the console goes back to the old address and nothing is saved. The request is answered over the old connection. Live feeds and web terminals are disconnected. Logins are kept, but a switch between HTTP and HTTPS ends every session. The SFTP port cannot be used. Before opening over HTTP to the network, the page states the risk and asks for confirmation. The code is `Console` in `daemun-web/src/lib.rs`.
+- Administrator accounts (`admins.toml`) are separate from SFTP users. There are three levels: **regular**, **server** (`server`: handing out the broad rights of §13, administrators, firewall and web access settings, agent updates, pruning audit records) and **terminal** (`terminal`: the web terminal, includes server). Before 0.2.0 there was only `terminal`, so whoever had it then is still a server administrator too.
+- **First administrator**: setup does not create one; the first person in the console chooses the name and password. So that not just anyone who connects first becomes the administrator, it takes a one-time code that only an administrator of the server can make (`daemun admin setup-code`, 80 bits, 1 hour). setup.exe shows this code on its last screen. The data folder holds only the code's SHA-256 (`admin-setup.toml`). Once there is any administrator the code is useless, and wrong codes count as failed logins. An administrator made this way is a server administrator without the `terminal` right. For unattended installation use `daemun admin add --password-stdin`.
+- **Confirming again**: adding, changing and deleting administrators and switching the web terminal take the requesting administrator's password once more, so an open browser or a stolen session alone cannot change administrators or turn on the web terminal. Nothing else asks again. In particular, a server administrator's session can still create an account with `shell` or update agents, so treat a stolen server administrator session as a compromised server. Nobody can delete themselves or take away their own `server` right, so the console always keeps a server administrator.
+- Session cookie: random 256 bits, `HttpOnly`, `SameSite=Strict`, `Secure` under TLS. It is named `daemun_session` over HTTP and `daemun_session_tls` over HTTPS (an HTTP page cannot replace a `Secure` cookie left in the browser, so with one name nobody could log in after a switch from HTTPS to HTTP). Kept in server memory; expires after `session_ttl_secs`.
 - A session remembers the administrator's password hash at login. If the administrator is deleted or the password changes, the session ends (the reason to change a password after a leak). The event and log streams (SSE) also recheck the session periodically, like an open terminal, and close if the session has ended.
 - When listening on loopback, only requests whose `Host` is `localhost`, `127.0.0.1` or `[::1]` are accepted (421). This keeps a DNS rebinding page, which points an attacker's domain at 127.0.0.1, from talking to the console as if it were the same origin.
 - CSRF: in addition to `SameSite=Strict`, requests that change state require the `X-Daemun-CSRF` header (the token received in the login response).
@@ -481,22 +519,26 @@ Passwords travel in plaintext only inside the pipe (local only, administrators o
 
 | Threat | Countermeasure |
 |---|---|
-| Brute force | 3 attempts per connection, 1 second delay per rejection, limit on concurrent hashing. Web login locks for 10 minutes after 5 failures per IP (§15.2) |
+| Brute force | 3 wrong passwords per connection, 1 second delay per rejection, password rules (§7.3), key-only login (§8.2), addresses allowed by the firewall (§10), limit on concurrent hashing. Web login locks for 10 minutes after 5 failures per IP (§15.2) |
+| Hijacking the first administrator | One-time setup code that can be made only on the server (§12.4) |
+| Excess rights of the service account | Unused privileges removed from the token (§6) |
 | Revealing whether an account exists | Nonexistent users are also verified against a dummy hash |
 | Path escape | The Vfs checks (§8.3) are the only line of defense — escape attempts pinned down by integration tests |
 | Privilege escalation through a shell | Shell/exec only for accounts with the `shell` right (off by default, audited, disconnected immediately when revoked), forwarding refused (§17) |
 | Access through an agent | `direct-tcpip` only to registered agent names, per-account allow list. The agent's settings (exports, `--shell`) have the final say on the scope of the target server (§18.4–18.5) |
-| Abuse of the management channel | Pipe ACL for administrators only, remote refused, first instance required, CLI checks the server process (§11) / web is loopback by default, TLS mandatory when exposed, separate administrator accounts |
+| Abuse of the management channel | Pipe ACL for administrators only, remote refused, first instance required, CLI checks the server process (§11) / web is loopback by default, TLS mandatory when exposed (except when `allow_http` says otherwise, §12.4), separate administrator accounts |
 | Web attacks (CSRF, XSS, clickjacking) | SameSite=Strict + CSRF header, strict CSP, `X-Frame-Options: DENY`, `Origin` check for WebSocket |
 | Theft of configuration files | Data folder ACL locked before writing in every run mode (§7.1), only hashes stored, remote secrets with DPAPI (§16.9) |
 | Swapped update file | `service update` requires the release's SHA-256 (`--sha256`) and checks the copy in the install folder (§22) |
-| Weak algorithms | No SHA-1 key exchange, CBC, or SHA-1 MAC (russh default list, §5) |
+| Weak algorithms | No SHA-1 key exchange, CBC, or SHA-1 MAC (fixed list, §5) |
 | Forged host key | Generated on first run; the fingerprint can be checked in the CLI/web UI |
 
 **Same rights as an administrator**: all of the following are effectively server administrator (LocalSystem) rights. Give them only to people who may administer the server.
 - SSH accounts with the `shell` right. Commands run as the service account (LocalSystem) (§17).
-- Web console administrators with the `terminal` right (§24). Besides opening a service account shell, handing out rights as broad as the service's on the web requires this right: creating accounts (because they choose the home folder), changing home folders, turning on `shell`, granting agents (`ssh -J`), creating local shared folders and changing their paths, and changing the password of, or re-enabling, accounts that have `shell` or agents. Without the right the answer is 403.
-- Web console administrators without the `terminal` right cannot do the above, but they can change the password of an account with a broad home folder and gain rights as broad as that folder. Create administrators only for people you trust.
+- Web console administrators with the `server` right (§12.4; `terminal` includes it and also opens a service account shell while the web terminal is on). Handing out rights as broad as the service's on the web requires this right: creating accounts (because they choose the home folder), changing home folders, turning on `shell`, granting agents (`ssh -J`), creating local shared folders and changing their paths, changing the password or keys of, or re-enabling, accounts that have `shell` or agents, administrators, firewall and web access settings, and agent updates. Without the right the answer is 403.
+- Web console administrators without the `server` right cannot do the above, but they can change the password of an account with a broad home folder and gain rights as broad as that folder. Create administrators only for people you trust.
+
+**What the audit records hold** (§7.1): logins and failures (password or key, with the key's fingerprint), file writes, deletes and renames, the `exec` command line and the start and end of shells and terminals (`shell-end` has the duration and exit code), console logins, failures and failed password confirmations, and every admin operation. For admin operations `detail` starts with `by <administrator>`, or `by command line` when done with the CLI. Account changes say what changed, never a password's value. **Commands typed inside an interactive shell are not recorded**: keystrokes contain passwords, and running a script inside the shell escapes such a record anyway. Where commands must be recorded, have people use `exec` instead of a shell, or turn on Windows' process creation auditing (4688).
 
 ---
 
@@ -505,7 +547,7 @@ Passwords travel in plaintext only inside the pipe (local only, administrators o
 - Target: `x86_64-pc-windows-msvc`, `rustflags = ["-C", "target-feature=+crt-static"]` in `.cargo/config.toml` (the same for arm64 msvc) → no VC++ redistributable needed. The gnu cross build (`x86_64-pc-windows-gnu`) is for testing and imports only UCRT `api-ms-win-crt-*` and system DLLs.
 - Release profile: `lto = "thin"`, `codegen-units = 1`, `strip = true`. `panic` is the default (`unwind`), so a panic in one session does not kill the whole server.
 - Build order: `npm ci && npm run build` (web/) → `cargo build --release`. If `web/dist` is missing, `daemun-web`'s `build.rs` fails with an explanatory message.
-- Distribution format: zip (portable: `daemun.exe`, `daemun-agent.exe`, LICENSE, THIRDPARTY.md) and a hash file, a Windows MSI and a setup.exe that carries it, Linux deb and rpm (§14.3).
+- Distribution format: zip (portable: `daemun.exe`, `daemun-agent.exe`, `daemun-ssh.exe`, `daemun-sftp.exe`, LICENSE, THIRDPARTY.md) and a hash file, a Windows MSI and a setup.exe that carries it, Linux deb and rpm (§14.3).
 - CI: a single GitHub Actions `ci.yml` (`windows-latest`). External actions are pinned by commit SHA with the tag written in a comment. `github.*` values such as tag names are not put directly into `run:` scripts but passed through `env:`. The checks (`cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo deny check`, `svelte-check` and the npm license check) run only on PRs, and as little as they can. A PR into `develop` is checked on Ubuntu only; a PR into `release` on Windows, Ubuntu and macOS, plus the Docker image build. A PR into `main` and a back-merge from `main` were already checked on `release` and do not run again, and branch pushes run nothing. A PR that changes only docs (`*.md`, `docs/`, `design/`, `LICENSE`) runs nothing either, and a new push to the same PR cancels the older run. A `v*` tag only packages, with no checks, and creates a GitHub release **draft**. A manual run (`workflow_dispatch`) runs every check.
 - Integration tests: the tests start the server on a random port and verify upload/download and path escape attempts (`..`, `\`, `:`, `CON`, junctions) with a russh client + russh-sftp client.
 
@@ -545,11 +587,11 @@ Self-update (§22) only accepts versions higher than the current one. So version
 
 | Target | Format | Tool | What it does |
 |---|---|---|---|
-| Windows | `setup.exe` | `crates/daemun-setup` (egui, drawn on the CPU) | Asks for the settings in Korean (default) or English, runs the MSI it carries quietly, then creates the first web console administrator |
+| Windows | `setup.exe` | `crates/daemun-setup` (egui, drawn on the CPU) | Asks for the settings in Korean (default) or English, runs the MSI it carries quietly, then shows the code for the first web console login |
 | Windows | `.msi` | `cargo-wix` (WiX v3), `crates/daemun/wix/main.wxs` | Installs to Program Files, registers and starts the service. Uninstall removes the service and Daemun's firewall rules and keeps the data folder |
 | Debian/Ubuntu | `.deb` | `cargo-deb` | `daemun` and `daemun-agent` accounts and data folders; enables and starts `daemun` on install, restarts it on upgrade |
 | RHEL/Rocky/Fedora | `.rpm` | `cargo-generate-rpm` | The same |
-| All | zip | `package.sh` | Portable as before. Register with `daemun service install` yourself |
+| All | zip | `package.sh` | Portable as before. Register with `daemun service install` yourself. The standalone clients (§27) are only here |
 
 ```
 crates/daemun/wix/main.wxs          the MSI
@@ -582,25 +624,25 @@ cargo deb -p daemun --no-build              # target/debian/daemun_<version>-1_<
 cargo generate-rpm -p crates/daemun         # target/generate-rpm/daemun-<version>-1.<arch>.rpm
 ```
 
-- A setup.exe built without `DAEMUN_MSI` shows its screens but installs nothing. Only a build that carries an MSI asks for administrator rights in its manifest. A debug build opens or captures one screen with `DAEMUN_SETUP_PAGE` (`server`, `console`, `admin`, `review`, `choose`, `done`, ...), `DAEMUN_SETUP_LANG` (`ko`, `en`) and `DAEMUN_SETUP_SHOT` (a PNG path).
+- A setup.exe built without `DAEMUN_MSI` shows its screens but installs nothing. Only a build that carries an MSI asks for administrator rights in its manifest. A debug build opens or captures one screen with `DAEMUN_SETUP_PAGE` (`server`, `console`, `review`, `choose`, `done`, ...), `DAEMUN_SETUP_LANG` (`ko`, `en`) and `DAEMUN_SETUP_SHOT` (a PNG path).
 - `package.sh` leaves `daemun-setup` out of the zip. `installer.sh` puts the exes of the zip (signed, if they were) into the MSI, and signs the msi and setup.exe with the same hook.
 - Release CI (§14): the `release` job builds the msi and setup.exe after the zip and attaches them to the draft; the `linux-packages` job builds the deb and rpm on ubuntu-latest and adds them to the same draft.
 
 **MSI** (`main.wxs`)
 - `C:\Program Files\Daemun\daemun.exe` and `daemun-agent.exe` (not run; used by `daemun agent update`). The folder is added to the system PATH.
 - The service is the one `daemun service install` registers: name `Daemun`, display name, description, automatic start, LocalSystem, restart after 5 s, 5 s, then 60 s on failure (count reset after a day, also when it exits with an error code). Its only arguments are `service run`, so it uses the default data folder `%ProgramData%\Daemun`, which the CLI also finds without flags. The install folder cannot be changed.
-- After `InstallFiles` and before the service starts, `daemun install-config "port=…" "web=…" "cert=…|" "key=…|" "update=…"` runs as SYSTEM. It first locks the data folder with `acl::secure_data_dir` (a folder in which a standard user placed files beforehand is refused, which fails the install), then writes config.toml only if there is none. An existing one changes only with `DAEMUN_UPDATE=1`, and then only in the values given. So repairs and upgrades keep what the administrator changed. An empty value changes nothing. The trailing `|` keeps a path's last `\` from eating the closing quote; the command drops it.
-- Public properties: `DAEMUN_PORT` (SFTP port), `DAEMUN_WEB` (`address:port` or `off`), `DAEMUN_WEB_CERT` and `DAEMUN_WEB_KEY` (PEM paths), `DAEMUN_UPDATE`. The values are checked in one place, `daemun-core`'s `config::{check_port, check_web_listen, Config::apply_install}`, which setup.exe uses too: ports 1-65535, SFTP and the web console on different ports, and a web console beyond loopback needs both a certificate and a key (§12).
+- After `InstallFiles` and before the service starts, `daemun install-config "port=…" "web=…" "cert=…|" "key=…|" "remote=…" "update=…"` runs as SYSTEM. It first locks the data folder with `acl::secure_data_dir` (a folder in which a standard user placed files beforehand is refused, which fails the install), then writes config.toml only if there is none. An existing one changes only with `DAEMUN_UPDATE=1`, and then only in the values given. So repairs and upgrades keep what the administrator changed. An empty value changes nothing. The trailing `|` keeps a path's last `\` from eating the closing quote; the command drops it.
+- Public properties: `DAEMUN_PORT` (SFTP port), `DAEMUN_WEB` (`address:port` or `off`), `DAEMUN_WEB_CERT` and `DAEMUN_WEB_KEY` (PEM paths), `DAEMUN_REMOTE` (who may connect, §10), `DAEMUN_UPDATE`. The values are checked in one place, `daemun-core`'s `config::{check_port, check_web_listen, check_remote, Config::apply_install}`, which setup.exe uses too: ports 1-65535, SFTP and the web console on different ports, and a web console beyond loopback needs both a certificate and a key (§12).
 - A service that does not start (a port in use, say) does not fail the install. setup.exe watches the service for 10 seconds and says so.
 - Uninstall: stops and deletes the service, and removes only the rules the server made (the group of §10) with PowerShell `Remove-NetFirewallRule -Group Daemun`. An upgrade (`MajorUpgrade`) keeps the rules. The MSI does not create the data folder, so it does not delete it either.
 
 **setup.exe** (`crates/daemun-setup`)
 - egui drawn on the CPU (softbuffer) in a winit window, so it opens without a graphics adapter (remote desktops, VMs). The text uses Windows' Segoe UI, Malgun Gothic and Consolas; egui's default fonts are not included (license allow list, §4).
 - The language is Korean when the Windows display language is Korean, English otherwise, and can be switched at the top right of the window.
-- Screens: welcome → SFTP port (checked for being in use) → web console (on or off, port, and with "allow other computers" the PEM certificate and key files) → first administrator (name, password twice, web terminal right, §24) → review → install.
+- Screens: welcome → SFTP port (checked for being in use) and the addresses that may connect → web console (on or off, port, and with "allow other computers" the PEM certificate and key files) → review → install → done (the setup code for the first login).
 - When Daemun is installed, or the data folder holds a config.toml, the choices are "keep the settings and reinstall/update", "change the settings and install" (only the changed values are passed, with `DAEMUN_UPDATE=1`) and "remove" (data kept). A newer installed version stops setup. A service registered with `daemun service install` leads to a note to run `daemun service uninstall` first.
 - The MSI is written to the temporary folder, held open for shared reading only and read back for comparison, then installed with `MsiInstallProductW` (no windows; progress through the external UI callback; log `%TEMP%\daemun-setup.log`).
-- The administrator is created with the installed `daemun.exe admin add --password-stdin [--terminal] -- <name>`. The password goes only through a pipe, never on a command line. Existing administrators are kept, and another one can be added.
+- It creates no administrator and asks for no password. With the web console on and no administrator yet, it gets a code from the installed `daemun.exe admin setup-code` and shows it on the last screen (§12.4). The code is not written to the log.
 - `daemun.exe` started with pipes (stdin not a terminal) does not wait for Enter at the end, so installers do not hang.
 
 **Linux packages**
@@ -614,7 +656,7 @@ cargo generate-rpm -p crates/daemun         # target/generate-rpm/daemun-<versio
 
 - Binaries in `/usr/bin/daemun` and `/usr/bin/daemun-agent`, units in `/usr/lib/systemd/system/`. The package has no config.toml: the server writes the defaults (SFTP 2222, web console `127.0.0.1:8022`) on its first start.
 - The `daemun-agent` unit is installed but not enabled. After `sudo -u daemun-agent daemun-agent enroll ...` (§18), `systemctl enable --now daemun-agent`.
-- First administrator: `sudo -u daemun daemun admin add <name>`. Running as the server's account keeps the file owner right and reaches the control socket (§11).
+- First administrator: enter the code from `sudo -u daemun daemun admin setup-code` in the console (§12.4). Running as the server's account keeps the file owner right and reaches the control socket (§11).
 - With a package installed (`/usr/lib/systemd/system/daemun.service` exists), `daemun service ...` points to `systemctl` and the package manager. To change the unit, use `systemctl edit daemun` (drop-in).
 - The firewall (firewalld, ufw) is not touched.
 
@@ -644,7 +686,7 @@ OpenSSH has no equivalent switch (it can only be imitated by stopping the parent
 
 ### 15.2 Login failure limits
 
-- **SSH**: authentication attempts per connection are `max_attempts_per_conn` (default 3), with a 1 second wait on every rejection. The limit on concurrent hashing (§5) keeps a login flood from using up the CPU. Failures are recorded as the audit record `login-failed` and the event `LoginFailed`, and appear under "Refused logins" on the web dashboard. A per-connection limit alone cannot stop a client that opens many connections, so failures within `failure_window_secs` are counted per address, and when they reach `max_failures_per_ip`, that address's logins are refused without computing a hash until the window passes. Concurrent connections are accepted up to `max_connections` overall and `max_connections_per_ip` per address; connections beyond that are closed as soon as they are accepted. Connections that do not log in within `login_timeout_secs` (including connections that do not even send a version line) are also dropped. Firewall blocking is not supported.
+- **SSH**: one connection may send `max_attempts_per_conn` wrong passwords (default 3, 0 for no limit), with a 1 second wait on every rejection. Clients offer each key they have in turn, so an unknown key does not count as a wrong password, but only 10 more offers are taken per connection. The limit on concurrent hashing (§5) keeps a login flood from using up the CPU. Failures are recorded as the audit record `login-failed` and the event `LoginFailed`, and appear under "Refused logins" on the web dashboard. A per-connection limit alone cannot stop a client that opens many connections, so failures within `failure_window_secs` are counted per address, and when they reach `max_failures_per_ip`, that address's logins are refused without computing a hash until the window passes. Concurrent connections are accepted up to `max_connections` overall and `max_connections_per_ip` per address; connections beyond that are closed as soon as they are accepted. Connections that do not log in within `login_timeout_secs` (including connections that do not even send a version line) are also dropped. Firewall blocking is not supported.
 - **Web administrator login**: after 5 failures per IP, that IP's logins are not accepted for 10 minutes (§12.4). A success clears that IP's counter. Audit records `web-login`, `web-login-failed`.
 
 ---
@@ -774,6 +816,7 @@ Library: `suppaftp` (MIT OR Apache-2.0) with the `tokio` + `tokio-rustls-ring` f
 **TLS**
 - The default is explicit (`AUTH TLS`) with certificate verification, and `PROT P` for the data channel. `data_protection = "clear"` is refused (if the control connection is protected, the data connection is always protected too).
 - Self-signed equipment certificates are allowed with a `ca` file or a `pin_sha256` fingerprint pin (only one of the two). There is no option to turn verification off entirely.
+- When a certificate is refused, `share test` fails at the `certificate` step and shows the cause and the SHA-256 fingerprint of the server's certificate. It disconnects before logging in, so no password is sent. After comparing it with the equipment's own fingerprint, the administrator confirms it with `daemun share trust <name> <AB:CD:...>` or "Trust this certificate" on the web, which saves it as `pin_sha256` and removes `ca`. If the certificate changes, it must be confirmed again. The state is `failed`, not `needs_trust` (the share reconnects by itself once the server renews its certificate).
 - `tls = "none"` (plaintext FTP) is also allowed as is.
 - The TLS session cache is kept per connection. A data connection must resume the session of its own control connection (required by, for example, vsftpd's `require_ssl_reuse` default), and a cache shared by the pool could hand out another connection's session.
 
@@ -978,7 +1021,7 @@ Unsupported options (`source_addr`, `kex`, `ciphers`, `macs`, `host_key_algorith
 |---|---|---|
 | Shared folder list | `daemun share list` | **Shared folders** menu / `GET /shares` |
 | Add (local) | `daemun share add <name> --path <dir> [--quota 200GB] [--allow-symlink-create]` | `POST /shares` |
-| Add (FTP/FTPS) | `daemun share add <name> --ftp <host[:port]> --user <u> --password-stdin [--opt tls=implicit\|none] [--opt root=/out] [--opt encoding=cp949]` | `POST /shares` |
+| Add (FTP/FTPS) | `daemun share add <name> --ftp <host[:port]> --user <u> --password-stdin [--opt tls=implicit\|none] [--opt root=/out] [--opt encoding=cp949]`, and `daemun share trust <name> <AB:CD:...>` for a self-signed certificate | `POST /shares`, `POST /shares/{name}/trust` |
 | Add (SFTP) | `daemun share add <name> --sftp <host[:port]> --user <u> (--password \| --password-stdin \| --key-file <file> [--key-passphrase])`, `daemun share trust <name> <SHA256:...>` | Same screen / `POST /shares/{name}/trust` |
 | Add (agent) | `daemun share add <name> --agent <agent> --export <export> [--opt root=/sub]` | `POST /shares` (no screen) |
 | Change / delete | `daemun share set <name> [--path ..] [--quota ..] [--opt key=value …]` / `daemun share del <name> [--force]` | **Advanced** in shared folder edit / `PATCH`, `DELETE /shares/{name}` |
@@ -1005,7 +1048,7 @@ Unsupported options (`source_addr`, `kex`, `ciphers`, `macs`, `host_key_algorith
 - Account setting `shell` (default `false`). CLI `daemun user add <name> --shell`, `daemun user set <name> --shell true|false`, "Allow SSH shell and command execution" in the web account edit screen, API field `shell`.
 - The right is checked against the current account information **every time a channel is opened**, not at login. Accounts with it off get `channel_failure` and the audit record `shell-denied`.
 - Only **when the right is turned from on to off** are all of that account's sessions dropped (open shells included). Saves that change other fields only drop no one.
-- Commands run **as the service account (LocalSystem)**. This right is effectively server administrator rights, and the screens and CLI help say so. The same goes for web console administrators who can grant this right (the `terminal` right) (§13).
+- Commands run **as the service account (LocalSystem)**. This right is effectively server administrator rights, and the screens and CLI help say so. The same goes for web console administrators who can grant this right (the `server` right) (§13).
 
 **Execution**
 - `exec`: `%ComSpec% /d /s /c "<command>"`. The command is passed as received (wrapping it in quotes again would break pipes and redirection). stdout is data, stderr is extended data (1), and the exit code is `exit-status`.
@@ -1085,7 +1128,7 @@ Unsupported options (`source_addr`, `kex`, `ciphers`, `macs`, `host_key_algorith
 - If the same agent connects twice, the new connection wins and the old one is closed (cleaning up half-dead connections after a server restart).
 
 ### 18.7 Agent update
-- `daemun agent update <name|--all> <file> [--sha256 <hex>] [--allow-downgrade]`. `--all` means every agent that has finished enrollment. If names are given and any of them does not exist, nothing is sent anywhere.
+- `daemun agent update <name|--all> <file> [--sha256 <hex>] [--allow-downgrade]`. `--all` means every agent that has finished enrollment. If names are given and any of them does not exist, nothing is sent anywhere. The web **Agents** page does it too (server administrators only; the file is given as a path on the Daemun server).
 - Daemun, as the identity `@daemun`, uploads to the reserved inner SFTP path `/.daemun-update/daemun-agent.new.exe` (`update\upload\` in the agent's data folder) and sends `exec update <sha256> [--allow-downgrade]`. This path is mounted only for the `@daemun` account, and export names cannot start with `.`, so they do not collide.
 - `exec` from `@daemun` does not go to a shell. It is received by a hook (`with_service_exec`) that the agent puts into the tunnel-mode `SshHandler`, and it knows only `update`. If an account types the same command, it just runs as an ordinary command.
 - Checks: Daemun looks only at the hash (compared if `--sha256` is given) and the `MZ` header. The PE machine type, `--version` and version order are checked by the agent, with the same engine as self-update (§22) (`daemun-core::update`), on the `daemun-agent.new.exe` copy in its own install folder. The agent accepts only when the exe registered as the service is itself and is named `daemun-agent.exe`.
@@ -1229,7 +1272,8 @@ bob,/공용,pub,,r
 ## 24. Web console terminal
 
 - Opens a shell on the Daemun server itself and on agent servers from the web admin screen. The frontend is xterm.js (`@xterm/xterm` + `@xterm/addon-fit`, MIT), and the server is an axum WebSocket.
-- **Rights**: web administrators are not SSH accounts. Each web administrator account has a `terminal` right (off by default). `daemun admin add <name> --terminal`, `daemun admin set <name> --terminal true|false`, shown in `admin list`. `terminal = true` is written to `admins.toml` only when it is on. The web has no administrator edit screen, so the right is changed only with the CLI. `/auth/session` reports `terminal` so the SPA decides whether to show the menu.
+- **Off by default**: `[web].terminal` (default `false`) must be on. Change it with `daemun web terminal on|off` or on the web settings page (server administrators, password asked again); it writes an audit record `web-terminal-set`. Turning it off closes open terminals within seconds. An upgrade to 0.2.0 finds no such value, so the terminal ends up off. While off, the answer is 403 (`web_terminal_off`) even with the right.
+- **Rights**: web administrators are not SSH accounts. Each web administrator account has a `terminal` right (off by default). `daemun admin add <name> --terminal`, `daemun admin set <name> --terminal true|false`, shown in `admin list`. `terminal = true` is written to `admins.toml` only when it is on. The administrator list on the web settings page changes it too (§12.4). `/auth/session` reports `terminal` so the SPA decides whether to show the menu.
 - The server's own shell follows the same model as §17: `%ComSpec% /d`, ConPTY, job object, limited inherited handles, service account (LocalSystem). So the `terminal` right, like the `shell` right, is effectively server administrator rights (the screens and CLI help say so). It is opened with `shell::spawn_terminal`, which uses the same `sys::Child` as the SSH shell path (`shell::run`).
 - The working folder is the data folder, and `DAEMUN_SSH_USER=web:<administrator>` is added to the environment. This lets `daemun service restart` and `update` inside the shell know they run inside a session (§17, §22), and the audit records who did it.
 
@@ -1324,7 +1368,7 @@ API errors are `{code, message, reason?, params?}`. `code` is the kind (`not_fou
 - The reason codes are `Reason` in `daemun-core/src/reason.rs`, which defines the English sentence (`Display`) and the kind (`Reason::kind`) together. Core functions return `anyhow::Result` and carry a reason with `Err(Reason::X.into())`; `AdminError::from(anyhow::Error)` and `AdminError::invalid` find it again with `downcast_ref`.
 - The console picks its text from `Record<Reason, Korean source>` in `web/src/lib/errors.ts` and fills the placeholders from `params`. An unknown reason (a newer server) or an error without one shows the kind's message followed by the server's English sentence in parentheses.
 - Codes and value names are API: adding new ones is fine, but never rename one or reuse it with another meaning. Older clients without reasons only need `code` and `message` (including the CLI over the control channel). An unknown `reason` is dropped and the rest is read.
-- `what` in `needs_terminal_right` is a `Privilege` value (`home_folder`, `shell`, `agents`, `wide_account`, `share_folder`, `audit_prune`, `retention`), which the console translates separately.
+- `needs_terminal_right` was retired in 0.2.0 and is not reused. The right needed is a different one now, so a new code, `needs_server_right`, was added. Its `what` is a `Privilege` value (`home_folder`, `shell`, `agents`, `wide_account`, `share_folder`, `audit_prune`, `retention`, `web_access`, `web_terminal`, `administrators`, `firewall`, `agent_update`), which the console translates separately.
 - Errors without a reason yet: internal errors, errors mostly seen from the CLI such as remote share options, agent tokens and update verification, per-line CSV import errors, and port change step messages. These show their English sentence as is.
 
 ### 26.4 Completeness checks
@@ -1336,3 +1380,57 @@ API errors are `{code, message, reason?, params?}`. `code` is the kind (`not_fou
 ### 26.5 Documents
 
 User documents are written in Korean, with an English version next to each under the same name plus `.en.md` (`README`, `CONTRIBUTING`, `docs/DESIGN`, `docs/LOADTEST`, `docs/PERFORMANCE`, `packaging/docker/README`, `design/README`). Each starts with a language switch line. A change to the Korean version updates the English one in the same commit. Section numbers (§N) are the same in both.
+
+## 27. Standalone clients
+
+`daemun-ssh` and `daemun-sftp` are an SSH and an SFTP client that run from one file each, with nothing to install. Many Windows PCs still have no OpenSSH client, so the release zip carries both as `.exe` files. They connect to ordinary SSH servers as well as to Daemun. The server needs nothing new, since `daemun.exe` is one file already.
+
+The code is `crates/daemun-client`. Both programs connect, check the host key and log in through one library call, `connect(&Options) -> Session`, and then open a program (`Session::run`) or SFTP (`Session::sftp`) on it. The crate does not depend on `daemun-server` or `daemun-web`. The programs are only in the zip, not in the MSI, the deb and rpm, or the Docker image. On Linux and macOS they can be built from source.
+
+### 27.1 Commands
+
+```
+daemun-ssh  [options] [user@]host [command...]
+daemun-sftp [options] [user@]host[:folder]
+```
+
+| Option | Meaning |
+|---|---|
+| `-p`, `--port` (also `-P`) | The port. The default is 22, so Daemun usually needs `-p 2222` |
+| `-i`, `--identity <file>` | Private key to log in with. May be repeated. Without it, whichever of `~/.ssh/id_ed25519` and `id_rsa` exist |
+| `--password-stdin` | Reads the password from the first line of stdin. The lines after it are input for the remote command or the batch |
+| `--host-key ask\|accept-new\|strict` | What to do with an unknown server (§27.2). Default `ask` |
+| `daemun-ssh -t`, `-T` | Always / never give the remote program a terminal. By default it gets one only when there is no command and this side is a terminal |
+| `daemun-sftp -b <file>` | Reads commands from a file, one a line. `-` is stdin |
+
+- **`daemun-ssh`**: runs the command if there is one, otherwise opens a shell. It connects stdin, stdout and stderr as they are and ends with the remote exit code. For a shell it puts the terminal in raw mode (and back at the end) and passes on window size changes. On Windows the console modes and the UTF-8 output code page are changed and restored in the same way.
+- **`daemun-sftp`**: `ls`, `cd`, `pwd`, `get [-r]`, `put [-r]`, `mkdir`, `rmdir`, `rm`, `rename`, `lls`, `lcd`, `lpwd`, `help`, `exit`. Names with spaces go in quotes. `\` is an ordinary character, because Windows paths use it. There are no wildcards such as `*`.
+- With `-b`, or when stdin is not a terminal, it is a batch. It stops at the first line that fails, says the line number and the reason, and ends with 1. Lines that begin with `#` are skipped. The file must be UTF-8.
+- Exit code 255 means that the program could not start its work, because connecting, the host key or the login failed, or that the connection was lost.
+- `get` and `put` overwrite existing files, and an interrupted transfer leaves what it had copied. Times and permissions are not carried over.
+
+### 27.2 Host keys and login
+
+- Server keys are kept in `~/.ssh/known_hosts`, in OpenSSH's format. Hashed lines are read too. Wildcard hosts and `@revoked` and `@cert-authority` lines are not interpreted.
+- An unknown server: `ask` shows the SHA-256 fingerprint and records the key only after `yes`. It refuses when stdin is not a terminal. `accept-new` records it without asking, and `strict` refuses.
+- **A key other than the recorded one is refused under every policy.** A key of another type counts as another key. There is no option that turns the check off. If the server's key was really replaced, delete its line from `known_hosts` by hand.
+- Login tries public keys, then the password, then the questions the server asks (keyboard-interactive). The passphrase of a locked key in OpenSSH's format is asked for only after the server has said that it takes that key.
+- Passwords are never taken as command arguments, only at the prompt or with `--password-stdin`.
+- Names and messages from the server are shown with control characters replaced by `?`. The output of a remote shell or command is passed through as it is.
+- **`get -r` does not trust the names the server gives.** Names with `/`, `\`, `..` or control characters are refused, and on Windows also drive letters, `:` streams and device names such as `CON`. Links to folders and anything that is not a regular file are left out as well. The rest is still downloaded, but if anything was left out, the reason is shown and the command fails at the end.
+
+### 27.3 Algorithms
+
+To reach older Linux systems and devices, the clients offer more than the Daemun server does, but nothing with SHA-1 or CBC. A server that takes only those cannot be reached.
+
+| | Offered |
+|---|---|
+| Key exchange | `curve25519-sha256`, `ecdh-sha2-nistp256/384/521`, `diffie-hellman-group-exchange-sha256` (2048 bits and up), `group16` and `group18-sha512`, `group14-sha256` |
+| Host keys, login keys | Ed25519, ECDSA (nistp256/384/521), RSA (SHA-2 signatures only) |
+| Ciphers, MACs | `chacha20-poly1305`, `aes256` and `aes128-gcm`, `aes256/192/128-ctr`, HMAC-SHA2 |
+
+For this the crate turns on russh's features `kex-dh`, `key-ecdsa`, `key-encryption` and `hash-sha1` (used only to read hashed `known_hosts` lines). Cargo merges the features of crates that are built together, so a server built with `cargo build --workspace` has them too. What the server offers is a fixed list (§5) and does not change.
+
+### 27.4 Left out
+
+Port forwarding, the SSH agent and agent forwarding, `~/.ssh/config`, connection sharing, wildcards and resuming transfers. Use OpenSSH or WinSCP for those. These programs only cover connecting and moving files on a PC that has neither.

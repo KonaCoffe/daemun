@@ -40,6 +40,21 @@ pub async fn dispatch(admin: &AdminService, req: Request) -> Response {
         Request::SessionKick { id } => done(admin.kick_session(id)),
         Request::SetPort { port, firewall } => done(admin.change_port(port, firewall).await),
         Request::FirewallSync => done(admin.sync_firewall().await.map(|_| ())),
+        Request::FirewallSet { patch } => done(admin.set_firewall(patch).await.map(|_| ())),
+        Request::WebTerminal { set } => {
+            if let Some(on) = set
+                && let Err(e) = admin.set_web_terminal(on).await
+            {
+                return Response::Error(e);
+            }
+            Response::WebTerminal(admin.config().web.terminal)
+        }
+        Request::AdminList => admin
+            .list_admins()
+            .map_or_else(Response::Error, Response::Admins),
+        Request::AdminAdd { admin: new } => done(admin.add_admin(new).await),
+        Request::AdminUpdate { name, patch } => done(admin.update_admin(&name, patch).await),
+        Request::AdminDel { name } => done(admin.remove_admin(&name).await),
         Request::SetGate { open } => done(admin.set_gate(open).await),
         Request::ConfigReload => done(admin.reload().await),
         Request::Audit { query } => admin
@@ -159,7 +174,7 @@ where
     let mut lines = BufReader::new(read).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let resp = match serde_json::from_str::<Request>(&line) {
-            Ok(req) => dispatch(&admin, req).await,
+            Ok(req) => crate::audit::acting("command line".into(), dispatch(&admin, req)).await,
             Err(e) => Response::Error(AdminError::Invalid(format!("bad request: {e}").into())),
         };
         let mut out = serde_json::to_vec(&resp).expect("responses serialize");

@@ -18,7 +18,7 @@ docker run -d --name daemun -p 2222:2222 -p 8022:8022 \
 ```bash
 docker exec daemun mkdir -p /srv/sftp/alice
 docker exec -it daemun daemun user add alice --home /srv/sftp/alice
-docker exec -it daemun daemun admin add admin     # web console admin
+docker exec daemun daemun admin setup-code          # one-time code for the first web console login
 docker exec daemun daemun hostkey                  # compare with the fingerprint your client shows
 ```
 

@@ -4,24 +4,35 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordVerifier};
 use serde::{Deserialize, Serialize};
 
 use crate::fsutil::write_atomic;
-use crate::users::{hash_password, validate_name};
-
-pub const MIN_PASSWORD_LEN: usize = 8;
+use crate::reason::Reason;
+use crate::users::{hash_password, validate_name, validate_password};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Admin {
     pub name: String,
     pub hash: String,
-    /// May open the web console terminal (docs/DESIGN.md §24). Off unless granted: the
-    /// shell runs as the service account, so this is a server administrator's right.
+    /// May hand out rights as wide as the service account (LocalSystem): home folders,
+    /// shells, administrators, the firewall, the console's own address (§12.4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server: bool,
+    /// May open the web console terminal (docs/DESIGN.md §24), once `[web].terminal` turns it
+    /// on. Off unless granted: the shell runs as the service account.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal: bool,
+}
+
+impl Admin {
+    /// A terminal reaches as far, so whoever may open one counts too. Files written before
+    /// `server` existed have only `terminal`.
+    pub fn is_server_admin(&self) -> bool {
+        self.server || self.terminal
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -41,13 +52,6 @@ fn verify_hash(hash: &str, password: &str) -> bool {
             .verify_password(password.as_bytes(), &parsed)
             .is_ok()
     })
-}
-
-pub fn validate_password(password: &str) -> anyhow::Result<()> {
-    if password.chars().count() < MIN_PASSWORD_LEN {
-        bail!("password must be at least {MIN_PASSWORD_LEN} characters");
-    }
-    Ok(())
 }
 
 impl AdminDb {
@@ -81,35 +85,53 @@ impl AdminDb {
 
     pub fn add(&mut self, name: &str, password: &str) -> anyhow::Result<()> {
         validate_name(name)?;
-        validate_password(password)?;
+        validate_password(name, password)?;
         if self.get(name).is_some() {
-            bail!("admin '{name}' already exists");
+            return Err(Reason::AdminExists { name: name.into() }.into());
         }
         self.admins.push(Admin {
             name: name.to_string(),
             hash: hash_password(password)?,
+            server: false,
             terminal: false,
         });
         Ok(())
     }
 
-    pub fn set_terminal(&mut self, name: &str, allowed: bool) -> anyhow::Result<()> {
+    fn get_mut(&mut self, name: &str) -> anyhow::Result<&mut Admin> {
         self.admins
             .iter_mut()
             .find(|a| a.name.eq_ignore_ascii_case(name))
-            .with_context(|| format!("no such admin '{name}'"))?
-            .terminal = allowed;
+            .ok_or_else(|| Reason::AdminNotFound { name: name.into() }.into())
+    }
+
+    pub fn set_terminal(&mut self, name: &str, allowed: bool) -> anyhow::Result<()> {
+        self.set_rights(name, None, Some(allowed))
+    }
+
+    /// Changes the rights given. The terminal right makes a server administrator, so it
+    /// brings that right along, and goes when that right is taken away.
+    pub fn set_rights(
+        &mut self,
+        name: &str,
+        server: Option<bool>,
+        terminal: Option<bool>,
+    ) -> anyhow::Result<()> {
+        let admin = self.get_mut(name)?;
+        // Stays a server administrator when only the terminal is taken away.
+        admin.server = server.unwrap_or(admin.is_server_admin());
+        admin.terminal = match terminal {
+            Some(t) => t,
+            None => admin.terminal && admin.server,
+        };
+        admin.server |= admin.terminal;
         Ok(())
     }
 
     pub fn set_password(&mut self, name: &str, password: &str) -> anyhow::Result<()> {
-        validate_password(password)?;
+        validate_password(name, password)?;
         let hash = hash_password(password)?;
-        self.admins
-            .iter_mut()
-            .find(|a| a.name.eq_ignore_ascii_case(name))
-            .with_context(|| format!("no such admin '{name}'"))?
-            .hash = hash;
+        self.get_mut(name)?.hash = hash;
         Ok(())
     }
 
@@ -117,7 +139,7 @@ impl AdminDb {
         let before = self.admins.len();
         self.admins.retain(|a| !a.name.eq_ignore_ascii_case(name));
         if self.admins.len() == before {
-            bail!("no such admin '{name}'");
+            return Err(Reason::AdminNotFound { name: name.into() }.into());
         }
         Ok(())
     }
@@ -178,6 +200,24 @@ mod tests {
         db.save(&path).unwrap();
         assert!(AdminDb::load(&path).unwrap().get("root").unwrap().terminal);
         assert!(db.set_terminal("nobody", true).is_err());
+    }
+
+    #[test]
+    fn the_terminal_right_goes_with_the_server_right() {
+        let mut db = AdminDb::default();
+        db.add("root", "correct horse").unwrap();
+        let rights = |db: &AdminDb| {
+            let a = db.get("root").unwrap();
+            (a.is_server_admin(), a.terminal)
+        };
+        assert_eq!(rights(&db), (false, false));
+        db.set_rights("root", None, Some(true)).unwrap();
+        assert_eq!(rights(&db), (true, true));
+        db.set_rights("root", None, Some(false)).unwrap();
+        assert_eq!(rights(&db), (true, false));
+        db.set_rights("root", Some(true), Some(true)).unwrap();
+        db.set_rights("root", Some(false), None).unwrap();
+        assert_eq!(rights(&db), (false, false));
     }
 
     #[test]
