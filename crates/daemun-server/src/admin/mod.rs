@@ -4,6 +4,7 @@
 //! Methods are split by owner: `users.rs` and `sessions.rs` (M3), `port.rs` (M4),
 //! `audit.rs` (M2). This file holds the shared state and startup.
 
+mod admins;
 mod agents;
 mod audit;
 mod port;
@@ -11,13 +12,14 @@ mod sessions;
 mod shares;
 mod update;
 mod users;
+mod web;
 
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use daemun_core::agents::AgentDb;
 use daemun_core::api::{Event, FirewallState, RunMode, Status};
-use daemun_core::config::{Config, DataDir};
+use daemun_core::config::{Config, DataDir, remote_is_any};
 use daemun_core::firewall::{self, Firewall, NoFirewall};
 use daemun_core::shares::ShareDb;
 use daemun_core::users::UserDb;
@@ -40,18 +42,29 @@ pub struct AdminService {
     pub(crate) config: RwLock<Config>,
     pub(crate) state: Arc<State>,
     pub(crate) listeners: ListenerManager,
-    pub(crate) firewall: Arc<dyn Firewall>,
+    /// Swapped when `[firewall].manage` changes.
+    pub(crate) firewall: RwLock<Arc<dyn Firewall>>,
     pub(crate) audit: AuditLog,
     /// Last known rule state. Reading it from Windows walks every rule over COM, so
     /// `status()` uses this and it is refreshed after each sync or port change.
     pub(crate) firewall_state: RwLock<FirewallState>,
     /// Serializes account changes: read, change, save, swap in.
     pub(crate) users_lock: tokio::sync::Mutex<()>,
+    /// The same for administrators.
+    pub(crate) admins_lock: tokio::sync::Mutex<()>,
     /// Held for the whole of a port change so two never interleave.
     pub(crate) port_change: tokio::sync::Mutex<()>,
     started: Instant,
     fingerprint: String,
     run_mode: RunMode,
+}
+
+pub(crate) fn firewall_for(manage: bool) -> Arc<dyn Firewall> {
+    if manage {
+        firewall::system().into()
+    } else {
+        Arc::new(NoFirewall)
+    }
 }
 
 /// Recounts quota usage once a day, to catch changes made outside Daemun.
@@ -112,11 +125,13 @@ impl AdminService {
         state.rescan(state.quota.all());
         spawn_daily_rescan(&state);
         spawn_health_checks(&state);
-        let firewall: Arc<dyn Firewall> = if cfg.firewall.manage {
-            firewall::system().into()
-        } else {
-            Arc::new(NoFirewall)
-        };
+        let firewall = RwLock::new(firewall_for(cfg.firewall.manage));
+        if cfg!(windows) && cfg.firewall.manage && remote_is_any(&cfg.firewall.remote) {
+            tracing::warn!(
+                "the firewall rule lets every address in: limit it with \
+                 `daemun firewall set --remote <addresses>`"
+            );
+        }
 
         let listeners = ListenerManager::new(ssh, state.clone());
         let addr = listeners
@@ -132,6 +147,7 @@ impl AdminService {
             listeners,
             firewall,
             users_lock: tokio::sync::Mutex::new(()),
+            admins_lock: tokio::sync::Mutex::new(()),
             port_change: tokio::sync::Mutex::new(()),
             firewall_state: RwLock::new(FirewallState::Unmanaged),
             started: Instant::now(),
@@ -180,6 +196,7 @@ impl AdminService {
                 .read()
                 .expect("firewall state lock poisoned")
                 .clone(),
+            firewall_remote: cfg.firewall.remote.clone(),
             run_mode: self.run_mode,
             last_update: self.last_update(),
             platform: daemun_core::api::Platform::current(),

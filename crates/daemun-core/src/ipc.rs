@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::api::{
-    AdminError, AuditEntry, AuditQuery, NewShare, NewUser, SessionInfo, ShareInfo, SharePatch,
-    ShareTestReport, Status, UserInfo, UserPatch,
+    AdminError, AdminInfo, AdminPatch, AuditEntry, AuditQuery, FirewallPatch, NewAdmin, NewShare,
+    NewUser, SessionInfo, ShareInfo, SharePatch, ShareTestReport, Status, UserInfo, UserPatch,
 };
 use crate::users::Mount;
 
@@ -49,6 +49,26 @@ pub enum Request {
         firewall: bool,
     },
     FirewallSync,
+    /// Changes `[firewall]` and brings the rule in step.
+    FirewallSet {
+        patch: FirewallPatch,
+    },
+    /// Shows `[web].terminal`, or sets it.
+    WebTerminal {
+        #[serde(default)]
+        set: Option<bool>,
+    },
+    AdminList,
+    AdminAdd {
+        admin: NewAdmin,
+    },
+    AdminUpdate {
+        name: String,
+        patch: AdminPatch,
+    },
+    AdminDel {
+        name: String,
+    },
     SetGate {
         open: bool,
     },
@@ -71,7 +91,8 @@ pub enum Request {
     ShareTest {
         name: String,
     },
-    /// Trusts an SFTP share's host key (`SHA256:...`).
+    /// Trusts an SFTP share's host key (`SHA256:...`), or an FTPS share's certificate
+    /// (`AB:CD:...`) in the same field.
     ShareTrust {
         name: String,
         host_key: String,
@@ -169,6 +190,8 @@ pub enum Response {
     Ok,
     Status(Status),
     Users(Vec<UserInfo>),
+    Admins(Vec<AdminInfo>),
+    WebTerminal(bool),
     Sessions(Vec<SessionInfo>),
     Audit(Vec<AuditEntry>),
     Shares(Vec<ShareInfo>),

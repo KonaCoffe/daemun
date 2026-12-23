@@ -10,6 +10,7 @@
   import Port from "./pages/Port.svelte";
   import Users from "./pages/Users.svelte";
   import Shares from "./pages/Shares.svelte";
+  import Agents from "./pages/Agents.svelte";
   import Sessions from "./pages/Sessions.svelte";
   import Audit from "./pages/Audit.svelte";
   import Logs from "./pages/Logs.svelte";
@@ -25,6 +26,7 @@
     { path: "/port", icon: "port", label: "포트", page: Port },
     { path: "/users", icon: "users", label: "계정", page: Users },
     { path: "/shares", icon: "shares", label: "공유 폴더", page: Shares },
+    { path: "/agents", icon: "agents", label: "에이전트", page: Agents },
     { path: "/sessions", icon: "sessions", label: "접속 중", page: Sessions },
     { path: "/audit", icon: "audit", label: "감사 기록", page: Audit },
     { path: "/logs", icon: "log", label: "서버 로그", page: Logs },
@@ -32,7 +34,7 @@
     { path: "/settings", icon: "settings", label: "설정", page: Settings },
   ];
 
-  /** The terminal shows only for admins with the right. */
+  /** The terminal shows only while it is on, for admins with the right. */
   const shown = $derived(nav.filter((n) => !n.terminal || app.terminal));
   const current = $derived(shown.find((n) => n.path === route.path));
 

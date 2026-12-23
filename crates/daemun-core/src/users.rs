@@ -11,6 +11,7 @@ use crate::fsutil::write_atomic;
 use crate::perm::Perm;
 use crate::reason::Reason;
 use crate::size::ByteSize;
+use crate::sshkey::{self, SshKey};
 use crate::vfs;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,9 +36,24 @@ pub struct User {
     /// Agents this account may reach with `ssh -J` (names or `*` patterns, §18.5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<String>,
+    /// Public keys the account may log in with, as `authorized_keys` lines (§7.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+    /// The password does not log in; only a key does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_only: bool,
     /// Shared folders mounted into this user's tree, besides the home at `/`.
     #[serde(default, rename = "mount", skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<Mount>,
+}
+
+impl User {
+    /// Whether `blob` (a public key as SSH sends it) is one of the account's.
+    pub fn has_key(&self, blob: &[u8]) -> bool {
+        self.keys
+            .iter()
+            .any(|line| SshKey::parse(line).is_ok_and(|k| k.blob == blob))
+    }
 }
 
 /// A shared folder placed at `path` in one user's tree (docs/DESIGN.md §16.2).
@@ -132,14 +148,33 @@ fn verify_hash(hash: &str, password: &str) -> bool {
     })
 }
 
-pub const MIN_PASSWORD_LEN: usize = 8;
+pub const MIN_PASSWORD_LEN: usize = 10;
+/// Fewer different characters than this are a pattern, not a password.
+const MIN_DIFFERENT: usize = 5;
 
-pub fn validate_password(password: &str) -> anyhow::Result<()> {
+/// The rule for new passwords of accounts and console administrators (§7.2): at least 10
+/// characters of two kinds (upper case, lower case, digits, others), not a repeated pattern,
+/// and without the name. Checked when a password is set, never at login, so older ones go on.
+pub fn validate_password(name: &str, password: &str) -> anyhow::Result<()> {
     if password.chars().count() < MIN_PASSWORD_LEN {
         return Err(Reason::PasswordTooShort {
             min: MIN_PASSWORD_LEN,
         }
         .into());
+    }
+    let kinds = [
+        password.chars().any(|c| c.is_ascii_uppercase()),
+        password.chars().any(|c| c.is_ascii_lowercase()),
+        password.chars().any(|c| c.is_ascii_digit()),
+        password.chars().any(|c| !c.is_ascii_alphanumeric()),
+    ];
+    let different: std::collections::HashSet<char> = password.chars().collect();
+    if kinds.iter().filter(|k| **k).count() < 2 || different.len() < MIN_DIFFERENT {
+        return Err(Reason::PasswordTooSimple.into());
+    }
+    let (name, lower) = (name.to_ascii_lowercase(), password.to_ascii_lowercase());
+    if name.len() >= 3 && lower.contains(&name) {
+        return Err(Reason::PasswordHasName.into());
     }
     Ok(())
 }
@@ -228,6 +263,8 @@ impl UserDb {
             enabled: true,
             shell: false,
             agents: Vec::new(),
+            keys: Vec::new(),
+            key_only: false,
             home_perm: None,
             quota: None,
             mounts: Vec::new(),
@@ -254,6 +291,26 @@ impl UserDb {
 
     pub fn set_shell(&mut self, name: &str, shell: bool) -> anyhow::Result<()> {
         self.get_mut(name)?.shell = shell;
+        Ok(())
+    }
+
+    /// Replaces the account's public keys. One that logs in with keys only needs one.
+    pub fn set_keys(&mut self, name: &str, lines: &[String]) -> anyhow::Result<()> {
+        let keys = sshkey::normalize(lines)?;
+        let user = self.get_mut(name)?;
+        if user.key_only && keys.is_empty() {
+            return Err(Reason::KeyOnlyNeedsKey.into());
+        }
+        user.keys = keys;
+        Ok(())
+    }
+
+    pub fn set_key_only(&mut self, name: &str, key_only: bool) -> anyhow::Result<()> {
+        let user = self.get_mut(name)?;
+        if key_only && user.keys.is_empty() {
+            return Err(Reason::KeyOnlyNeedsKey.into());
+        }
+        user.key_only = key_only;
         Ok(())
     }
 
@@ -310,11 +367,12 @@ impl UserDb {
             .with_context(|| format!("no such user '{name}'"))
     }
 
-    /// Returns the user if the password matches and the account is enabled.
+    /// Returns the user if the password matches, the account is enabled and may use one.
     /// CPU-heavy (Argon2): call from a blocking thread.
     pub fn verify(&self, name: &str, password: &str) -> Option<&User> {
         match self.get(name) {
-            Some(user) => (verify_hash(&user.hash, password) && user.enabled).then_some(user),
+            Some(user) => (verify_hash(&user.hash, password) && user.enabled && !user.key_only)
+                .then_some(user),
             None => {
                 verify_hash(&DUMMY_HASH, password);
                 None
@@ -357,6 +415,45 @@ mod tests {
             .unwrap();
         db.set_enabled("alice", false).unwrap();
         assert!(db.verify("alice", "pw").is_none());
+    }
+
+    #[test]
+    fn new_passwords_need_length_kinds_and_no_name() {
+        let ok = |p: &str| validate_password("alice", p).is_ok();
+        for good in ["correct horse", "Tr0ub4dor&3x", "비밀번호는열글자넘게a"] {
+            assert!(ok(good), "{good}");
+        }
+        for bad in [
+            "short-1",
+            "alllowercase",
+            "1234567890",
+            "a1a1a1a1a1a1",
+            "my-ALICE-2026",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
+        assert!(validate_password("al", "always-2026").is_ok());
+    }
+
+    #[test]
+    fn an_account_with_keys_only_refuses_its_password() {
+        const KEY: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
+        let mut db = UserDb::default();
+        db.add("alice", "pw", PathBuf::from("."), Perm::ALL)
+            .unwrap();
+        assert!(db.set_key_only("alice", true).is_err(), "no key yet");
+        db.set_keys("alice", &[KEY.into()]).unwrap();
+        assert!(db.verify("alice", "pw").is_some());
+        db.set_key_only("alice", true).unwrap();
+        assert!(db.verify("alice", "pw").is_none());
+        assert!(
+            db.set_keys("alice", &[]).is_err(),
+            "it would lock itself out"
+        );
+        let blob = SshKey::parse(KEY).unwrap().blob;
+        assert!(db.get("alice").unwrap().has_key(&blob));
+        assert!(!db.get("alice").unwrap().has_key(&blob[1..]));
     }
 
     #[test]

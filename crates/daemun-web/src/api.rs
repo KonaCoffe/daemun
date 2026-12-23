@@ -1,25 +1,26 @@
 //! `/api/v1`: thin adapters over `AdminService` (docs/DESIGN.md §12.2).
 
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::time::Instant;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, FromRequest, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Json, Router, middleware};
 use daemun_core::api::{
-    AdminError, AuditQuery, FirewallState, LogKind, LogStorage, NewShare, NewUser, PruneResult,
-    SharePatch, Status, UserPatch,
+    AdminError, AdminPatch, AuditQuery, FirewallPatch, FirewallState, LogKind, LogStorage,
+    NewAdmin, NewShare, NewUser, PruneResult, SharePatch, Status, UserPatch,
 };
-use daemun_core::config::RetentionConfig;
+use daemun_core::config::{RetentionConfig, WebConfig, check_remote, remote_allows};
 use daemun_core::reason::{Privilege, Reason};
 use daemun_core::shares::ShareKind;
 use daemun_core::users::Mount;
 use futures_util::{Stream, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
@@ -107,7 +108,11 @@ pub fn routes(state: AppState) -> Router {
         .route("/auth/logout", post(auth::logout))
         .route("/status", get(status))
         .route("/port", put(change_port))
+        .route("/firewall", put(set_firewall))
         .route("/firewall/sync", post(sync_firewall))
+        .route("/admins", get(list_admins).post(add_admin))
+        .route("/admins/{name}", patch(update_admin).delete(remove_admin))
+        .route("/auth/password", post(auth::change_password))
         .route("/gate", put(set_gate))
         .route("/users", get(list_users).post(add_user))
         .route("/users/{name}", patch(update_user).delete(remove_user))
@@ -123,6 +128,7 @@ pub fn routes(state: AppState) -> Router {
         .route("/agents", get(list_agents).post(add_agent))
         .route("/agents/{name}", delete(remove_agent))
         .route("/agents/{name}/rekey", post(rekey_agent))
+        .route("/agent-update", post(update_agents))
         .route("/sessions", get(list_sessions))
         .route("/sessions/{id}", delete(kick_session))
         .route("/audit", get(query_audit))
@@ -132,6 +138,8 @@ pub fn routes(state: AppState) -> Router {
         .route("/logs/storage", get(log_storage))
         .route("/logs/retention", get(get_retention).put(set_retention))
         .route("/logs/prune", post(prune_logs))
+        .route("/web", get(get_web).put(set_web))
+        .route("/web/terminal", get(get_terminal).put(set_terminal))
         .route("/terminal", get(crate::terminal::open))
         .route("/terminal/targets", get(crate::terminal::targets))
         .route_layer(middleware::from_fn_with_state(
@@ -141,6 +149,7 @@ pub fn routes(state: AppState) -> Router {
     Router::new()
         .route("/auth/session", get(auth::session))
         .route("/auth/login", post(auth::login))
+        .route("/auth/setup", post(auth::setup))
         .merge(protected)
         .fallback(not_found)
         .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
@@ -187,6 +196,121 @@ async fn sync_firewall(State(s): State<AppState>) -> ApiResult<Json<FirewallStat
     Ok(Json(s.admin.sync_firewall().await?))
 }
 
+/// Who may connect at all, so it takes a server administrator. A rule that would shut out
+/// the browser asking for it is refused: nobody could take it back from here.
+async fn set_firewall(
+    State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    JsonBody(patch): JsonBody<FirewallPatch>,
+) -> ApiResult<Json<Status>> {
+    server_admin(&s, &admin, Privilege::Firewall)?;
+    let current = s.admin.config().firewall;
+    if patch.manage.unwrap_or(current.manage) {
+        let remote = match &patch.remote {
+            Some(r) => check_remote(r).map_err(AdminError::from)?,
+            None => current.remote,
+        };
+        if remote_allows(&remote, peer.ip()) == Some(false) {
+            let peer = peer.ip().to_canonical().to_string();
+            return Err(AdminError::from(Reason::FirewallShutsYouOut { peer }).into());
+        }
+    }
+    s.admin.set_firewall(patch).await?;
+    Ok(Json(s.admin.status()))
+}
+
+async fn list_admins(
+    State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+) -> ApiResult<impl IntoResponse> {
+    server_admin(&s, &admin, Privilege::Administrators)?;
+    Ok(Json(s.admin.list_admins()?))
+}
+
+/// A change to administrators, with the password of whoever makes it.
+#[derive(Deserialize)]
+struct Confirmed<T> {
+    confirm: String,
+    #[serde(flatten)]
+    change: T,
+}
+
+async fn add_admin(
+    State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    JsonBody(b): JsonBody<Confirmed<NewAdmin>>,
+) -> ApiResult<StatusCode> {
+    server_admin(&s, &admin, Privilege::Administrators)?;
+    auth::confirm(&s, &admin, peer.ip(), b.confirm).await?;
+    s.admin.add_admin(b.change).await?;
+    Ok(StatusCode::CREATED)
+}
+
+async fn update_admin(
+    State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(name): Path<String>,
+    JsonBody(b): JsonBody<Confirmed<AdminPatch>>,
+) -> ApiResult<StatusCode> {
+    server_admin(&s, &admin, Privilege::Administrators)?;
+    let own = name.eq_ignore_ascii_case(&admin);
+    // Someone else has to do it, so the console never loses its last server administrator.
+    if own && b.change.server == Some(false) {
+        return Err(AdminError::from(Reason::OwnRights).into());
+    }
+    auth::confirm(&s, &admin, peer.ip(), b.confirm).await?;
+    s.admin.update_admin(&name, b.change).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct Nothing {}
+
+async fn remove_admin(
+    State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(name): Path<String>,
+    JsonBody(b): JsonBody<Confirmed<Nothing>>,
+) -> ApiResult<StatusCode> {
+    server_admin(&s, &admin, Privilege::Administrators)?;
+    if name.eq_ignore_ascii_case(&admin) {
+        return Err(AdminError::from(Reason::OwnRights).into());
+    }
+    let Nothing {} = b.change;
+    auth::confirm(&s, &admin, peer.ip(), b.confirm).await?;
+    s.admin.remove_admin(&name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Switch {
+    on: bool,
+}
+
+async fn get_terminal(State(s): State<AppState>) -> Json<Switch> {
+    Json(Switch {
+        on: crate::terminal::turned_on(&s),
+    })
+}
+
+/// Turns the web terminal on or off. On needs the password too: it opens a way to a shell
+/// as the service account.
+async fn set_terminal(
+    State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    JsonBody(b): JsonBody<Confirmed<Switch>>,
+) -> ApiResult<Json<Switch>> {
+    server_admin(&s, &admin, Privilege::WebTerminal)?;
+    auth::confirm(&s, &admin, peer.ip(), b.confirm).await?;
+    s.admin.set_web_terminal(b.change.on).await?;
+    Ok(get_terminal(State(s)).await)
+}
+
 #[derive(Deserialize)]
 struct Gate {
     open: bool,
@@ -205,14 +329,14 @@ async fn list_users(State(s): State<AppState>) -> impl IntoResponse {
 }
 
 /// Rights that reach as far as the service account (LocalSystem): a folder of the server's
-/// choosing as a home or share, a shell, `ssh -J` to agents. Only an administrator with the
-/// terminal right, itself a server administrator's right, may hand them out (§24).
+/// choosing as a home or share, a shell, `ssh -J` to agents. Only a server administrator may
+/// hand them out (§12.4).
 fn server_admin(s: &AppState, admin: &str, what: Privilege) -> ApiResult<()> {
     let admins = s.admins.load().map_err(AdminError::from)?;
-    if admins.get(admin).is_some_and(|a| a.terminal) {
+    if admins.get(admin).is_some_and(|a| a.is_server_admin()) {
         Ok(())
     } else {
-        Err(AdminError::from(Reason::NeedsTerminalRight { what }).into())
+        Err(AdminError::from(Reason::NeedsServerRight { what }).into())
     }
 }
 
@@ -241,14 +365,19 @@ async fn update_user(
     if patch.agents.as_ref().is_some_and(|a| !a.is_empty()) {
         server_admin(&s, &admin, Privilege::Agents)?;
     }
-    // Setting the password of, or turning on, an account that already has such rights
-    // would hand them to whoever sets it.
+    // Setting a way into, or turning on, an account that already has such rights would hand
+    // them to whoever sets it.
     let wide = s
         .admin
         .list_users()
         .into_iter()
         .any(|u| u.name.eq_ignore_ascii_case(&name) && (u.shell || !u.agents.is_empty()));
-    if wide && (patch.password.is_some() || patch.enabled == Some(true)) {
+    if wide
+        && (patch.password.is_some()
+            || patch.keys.is_some()
+            || patch.key_only.is_some()
+            || patch.enabled == Some(true))
+    {
         server_admin(&s, &admin, Privilege::WideAccount)?;
     }
     s.admin.update_user(&name, patch).await?;
@@ -419,6 +548,34 @@ async fn remove_agent(
 ) -> ApiResult<StatusCode> {
     s.admin.remove_agent(&name).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct AgentsUpdate {
+    /// None for every enrolled agent.
+    #[serde(default)]
+    names: Vec<String>,
+    /// The new daemun-agent.exe, a path on this server.
+    exe: std::path::PathBuf,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    allow_downgrade: bool,
+}
+
+/// Puts a program of this server on the agents' servers, run as their service account.
+async fn update_agents(
+    State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+    JsonBody(u): JsonBody<AgentsUpdate>,
+) -> ApiResult<impl IntoResponse> {
+    server_admin(&s, &admin, Privilege::AgentUpdate)?;
+    let sha256 = u.sha256.filter(|h| !h.trim().is_empty());
+    let done = s
+        .admin
+        .update_agents(u.names, &u.exe, sha256, u.allow_downgrade)
+        .await?;
+    Ok(Json(done))
 }
 
 #[derive(Deserialize)]
@@ -611,6 +768,49 @@ async fn set_retention(
 ) -> ApiResult<Json<RetentionConfig>> {
     server_admin(&s, &admin, Privilege::Retention)?;
     Ok(Json(s.admin.set_retention(r, &admin).await?))
+}
+
+/// How the console is reached: the part of `[web]` it can change itself (§12.4).
+#[derive(Serialize, Deserialize)]
+struct WebAccess {
+    listen: String,
+    tls_cert: Option<std::path::PathBuf>,
+    tls_key: Option<std::path::PathBuf>,
+    allow_http: bool,
+}
+
+impl From<WebConfig> for WebAccess {
+    fn from(c: WebConfig) -> Self {
+        Self {
+            listen: c.listen,
+            tls_cert: c.tls_cert,
+            tls_key: c.tls_key,
+            allow_http: c.allow_http,
+        }
+    }
+}
+
+async fn get_web(State(s): State<AppState>) -> Json<WebAccess> {
+    Json(s.admin.config().web.into())
+}
+
+/// Moves the console, and answers over the old connection. It names files of the server and
+/// can open the console to the network, so it takes a server administrator.
+async fn set_web(
+    State(s): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+    JsonBody(w): JsonBody<WebAccess>,
+) -> ApiResult<Json<WebAccess>> {
+    server_admin(&s, &admin, Privilege::WebAccess)?;
+    let cfg = WebConfig {
+        listen: w.listen.trim().to_string(),
+        tls_cert: w.tls_cert,
+        tls_key: w.tls_key,
+        allow_http: w.allow_http,
+        ..s.admin.config().web
+    };
+    s.shared.change(cfg, admin).await?;
+    Ok(Json(s.admin.config().web.into()))
 }
 
 async fn log_level() -> impl IntoResponse {

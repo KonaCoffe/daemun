@@ -76,7 +76,7 @@
           <tr>
             <td>{u.name}</td>
             <td class="mono">{u.home}</td>
-            <td>{#each PERMS as p (p.key)}<span class="tag" class:on={u.perm.includes(p.key)}>{p.label}</span>{/each}{#if u.shell}<span class="tag warn" title={t("SSH 셸과 명령 실행 허용")}>{t("셸")}</span>{/if}</td>
+            <td>{#each PERMS as p (p.key)}<span class="tag" class:on={u.perm.includes(p.key)}>{p.label}</span>{/each}{#if u.shell}<span class="tag warn" title={t("SSH 셸과 명령 실행 허용")}>{t("셸")}</span>{/if}{#if u.keys.length}<span class="tag on" title={u.keys.map((k) => k.fingerprint).join("\n")}>{u.key_only ? t("키만") : t("키")}</span>{/if}{#if u.agents.length}<span class="tag warn" title={u.agents.join(", ")}>{t("에이전트")}</span>{/if}</td>
             <td><Meter used={u.used} quota={u.quota} /></td>
             <td>{#each u.mounts as m (m.path)}<div class="mono" title={m.share}>{m.path}</div>{:else}<span class="muted">—</span>{/each}</td>
             <td><span class="state" class:off={!u.enabled}>{u.enabled ? t("사용") : t("사용 안 함")}</span></td>

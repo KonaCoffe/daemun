@@ -86,7 +86,12 @@ fn allowed(s: &AppState, admin: &str, token: Option<&str>) -> Result<bool, ApiEr
         return Ok(false);
     }
     let admins = s.admins.load().map_err(AdminError::from)?;
-    Ok(admins.get(admin).is_some_and(|a| a.terminal))
+    Ok(turned_on(s) && admins.get(admin).is_some_and(|a| a.terminal))
+}
+
+/// `[web].terminal`: off unless someone turned it on.
+pub(crate) fn turned_on(s: &AppState) -> bool {
+    s.admin.config().web.terminal
 }
 
 pub async fn targets(
@@ -94,13 +99,17 @@ pub async fn targets(
     Extension(AdminName(admin)): Extension<AdminName>,
 ) -> Result<Json<Vec<TargetInfo>>, ApiError> {
     if !allowed(&s, &admin, None)? {
-        return Err(no_right().into());
+        return Err(refusal(&s).into());
     }
     Ok(Json(s.terminals.targets()))
 }
 
-fn no_right() -> AdminError {
-    Reason::TerminalNotAllowed.into()
+fn refusal(s: &AppState) -> AdminError {
+    if turned_on(s) {
+        Reason::TerminalNotAllowed.into()
+    } else {
+        Reason::WebTerminalOff.into()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -120,7 +129,7 @@ pub async fn open(
     }
     if !allowed(&s, &admin, Some(&token))? {
         tracing::warn!(target: "audit", op = "web-terminal-denied", user = %admin, peer = %peer.ip(), path = %q.target);
-        return Err(no_right().into());
+        return Err(refusal(&s).into());
     }
     let target = Target::parse(&q.target).ok_or_else(|| {
         AdminError::from(Reason::TerminalTargetNotFound {
@@ -159,7 +168,7 @@ enum End {
     /// The browser closed or went away.
     Closed,
     Idle,
-    /// Logged out, admin removed, or the right taken away.
+    /// Logged out, admin removed, the right taken away, or web terminals turned off.
     Revoked,
     Shutdown,
     Failed,

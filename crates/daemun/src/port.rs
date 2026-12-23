@@ -6,8 +6,8 @@
 
 use anyhow::{Context, bail};
 use clap::Subcommand;
-use daemun_core::api::{AdminError, FirewallState, Status};
-use daemun_core::config::{Config, DataDir};
+use daemun_core::api::{AdminError, FirewallPatch, FirewallState, Status};
+use daemun_core::config::{Config, DataDir, PRIVATE_NETWORKS, check_remote};
 use daemun_core::firewall::{self, FirewallRule, SyncOutcome};
 use daemun_core::ipc::{Request, Response};
 
@@ -29,6 +29,16 @@ pub enum PortCmd {
 pub enum FirewallCmd {
     /// Make the rule match the current port (idempotent)
     Sync,
+    /// Change who may connect, or whether Daemun keeps a rule at all
+    Set {
+        /// `any`, or addresses, prefixes (10.0.0.0/8) and ranges (10.0.0.1-10.0.0.9),
+        /// comma-separated; `private` for the private networks (the default)
+        #[arg(long)]
+        remote: Option<String>,
+        /// Keep the rule in step with the settings; false removes it
+        #[arg(long, action = clap::ArgAction::Set)]
+        manage: Option<bool>,
+    },
     Remove,
 }
 
@@ -76,6 +86,42 @@ pub fn run_firewall(dir: &DataDir, cmd: FirewallCmd) -> anyhow::Result<()> {
                     println!("firewall rule synced by the server");
                 }
                 None => sync_locally(dir, None)?,
+            }
+            print_state(dir)?;
+        }
+        FirewallCmd::Set { remote, manage } => {
+            if remote.is_none() && manage.is_none() {
+                bail!("nothing to change: give --remote or --manage");
+            }
+            let remote = match remote.as_deref() {
+                Some("private") => Some(PRIVATE_NETWORKS.to_string()),
+                Some(r) => Some(check_remote(r)?),
+                None => None,
+            };
+            let patch = FirewallPatch { manage, remote };
+            if let Some(resp) = ctl::call(Request::FirewallSet {
+                patch: patch.clone(),
+            })? {
+                expect_ok(resp)?;
+            } else {
+                let mut cfg = Config::load_or_init(dir)?;
+                cfg.firewall.remote = patch.remote.unwrap_or(cfg.firewall.remote);
+                cfg.firewall.manage = manage.unwrap_or(cfg.firewall.manage);
+                cfg.save(dir)?;
+                if cfg.firewall.manage {
+                    sync_rule(&cfg, cfg.server.port)?;
+                } else if manage == Some(false) {
+                    firewall::system().remove(&cfg.firewall.rule_name)?;
+                }
+            }
+            let cfg = Config::load_or_init(dir)?;
+            if cfg.firewall.manage {
+                println!("connections are let in from: {}", cfg.firewall.remote);
+            } else {
+                println!(
+                    "Daemun keeps no firewall rule; with --manage true it would let in: {}",
+                    cfg.firewall.remote
+                );
             }
             print_state(dir)?;
         }

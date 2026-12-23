@@ -1,14 +1,16 @@
 //! Runtime port change, firewall rule and the gate (docs/DESIGN.md §9, §10).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
-use daemun_core::api::{AdminError, AdminResult, Event, FirewallState, PortStep};
-use daemun_core::firewall::{FirewallRule, NoPermission, SyncOutcome};
+use daemun_core::api::{AdminError, AdminResult, Event, FirewallPatch, FirewallState, PortStep};
+use daemun_core::config::check_remote;
+use daemun_core::firewall::{Firewall, FirewallRule, NoPermission, SyncOutcome};
 use daemun_core::reason::Reason;
 use tokio::io::AsyncReadExt;
 
-use super::AdminService;
+use super::{AdminService, firewall_for};
 
 const SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -110,6 +112,42 @@ impl AdminService {
         Ok(self.refresh_firewall_state().await)
     }
 
+    /// Changes who the rule lets in, or whether Daemun keeps one at all. Turned off, its
+    /// rule is removed, so nothing stale stays open.
+    pub async fn set_firewall(&self, patch: FirewallPatch) -> AdminResult<FirewallState> {
+        let _guard = self.port_change.lock().await;
+        let mut cfg = self.config();
+        if let Some(remote) = &patch.remote {
+            cfg.firewall.remote = check_remote(remote)?;
+        }
+        let managed = cfg.firewall.manage;
+        cfg.firewall.manage = patch.manage.unwrap_or(managed);
+        cfg.save(&self.dir)
+            .map_err(|e| AdminError::Internal(format!("saving config.toml: {e:#}").into()))?;
+        let (manage, remote) = (cfg.firewall.manage, cfg.firewall.remote.clone());
+        let name = cfg.firewall.rule_name.clone();
+        *self.config.write().expect("config lock poisoned") = cfg;
+        tracing::info!(target: "audit", user = "", peer = "admin", op = "firewall-set", path = %remote, detail = %format!("manage={manage}"));
+        let done = if manage {
+            if !managed {
+                *self.firewall.write().expect("firewall lock poisoned") = firewall_for(true);
+            }
+            self.fw_sync().await.map(|_| ())
+        } else {
+            let old = std::mem::replace(
+                &mut *self.firewall.write().expect("firewall lock poisoned"),
+                firewall_for(false),
+            );
+            blocking(move || old.remove(&name)).await
+        };
+        match done {
+            // Saved; the state says what an administrator still has to do.
+            // A rule that could not be removed still lets connections in: say so.
+            Err(e) if !manage || !e.is::<NoPermission>() => Err(e.into()),
+            _ => Ok(self.refresh_firewall_state().await),
+        }
+    }
+
     /// Closes or opens the gate: stop or resume accepting new connections. Running
     /// sessions are not touched, and the port stays bound while closed.
     pub async fn set_gate(&self, open: bool) -> AdminResult<()> {
@@ -125,6 +163,13 @@ impl AdminService {
         Ok(())
     }
 
+    fn firewall(&self) -> Arc<dyn Firewall> {
+        self.firewall
+            .read()
+            .expect("firewall lock poisoned")
+            .clone()
+    }
+
     pub(crate) fn firewall_rule(&self) -> FirewallRule {
         FirewallRule::for_config(&self.config().firewall)
     }
@@ -138,7 +183,7 @@ impl AdminService {
 
     /// Reads the rule's state from Windows and caches it for `status()`.
     pub(crate) async fn refresh_firewall_state(&self) -> FirewallState {
-        let (fw, rule) = (self.firewall.clone(), self.firewall_rule());
+        let (fw, rule) = (self.firewall(), self.firewall_rule());
         let state = blocking(move || fw.state(&rule)).await;
         *self
             .firewall_state
@@ -148,7 +193,7 @@ impl AdminService {
     }
 
     async fn fw_sync(&self) -> anyhow::Result<SyncOutcome> {
-        let (fw, rule) = (self.firewall.clone(), self.firewall_rule());
+        let (fw, rule) = (self.firewall(), self.firewall_rule());
         blocking(move || fw.sync(&rule)).await
     }
 

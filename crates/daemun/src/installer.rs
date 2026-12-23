@@ -2,7 +2,7 @@
 //! values setup.exe asked for (docs/DESIGN.md §14.3).
 //!
 //! Values come as `key=value`, so an installer can pass every key and leave some empty:
-//! `port=2222 web=127.0.0.1:8022 cert=C:\x\web.crt| key=C:\x\web.key| update=1`. An empty
+//! `port=2222 web=127.0.0.1:8022 cert=C:\x\web.crt| key=C:\x\web.key| remote=10.0.0.0/8 update=1`. An empty
 //! value changes nothing, and one trailing `|` is dropped (in the MSI it keeps a path's last
 //! backslash from escaping the closing quote). An existing config.toml is left alone unless
 //! `update=1`, so repairs and upgrades keep what the administrator changed since.
@@ -27,6 +27,7 @@ fn parse(values: &[String]) -> anyhow::Result<(InstallSettings, bool)> {
             "web" => s.web = Some(value.to_string()),
             "cert" => s.tls_cert = Some(value.into()),
             "key" => s.tls_key = Some(value.into()),
+            "remote" => s.remote = Some(value.to_string()),
             "update" => update = value == "1",
             _ => bail!("unknown setting {key:?}"),
         }
@@ -64,7 +65,10 @@ mod tests {
 
     #[test]
     fn empty_values_change_nothing() {
-        let (s, update) = parse(&args(&["port=", "web=", "cert=|", "key=|", "update="])).unwrap();
+        let (s, update) = parse(&args(&[
+            "port=", "web=", "cert=|", "key=|", "remote=", "update=",
+        ]))
+        .unwrap();
         assert_eq!(s, InstallSettings::default());
         assert!(!update);
     }
@@ -80,8 +84,13 @@ mod tests {
     fn a_new_config_takes_the_values_and_an_old_one_only_on_update() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = DataDir::new(tmp.path());
-        run(&dir, &args(&["port=2022", "web=127.0.0.1:9022"])).unwrap();
+        run(
+            &dir,
+            &args(&["port=2022", "web=127.0.0.1:9022", "remote=10.1.0.0/16"]),
+        )
+        .unwrap();
         let cfg = Config::load(&dir).unwrap();
+        assert_eq!(cfg.firewall.remote, "10.1.0.0/16");
         assert_eq!(
             (cfg.server.port, cfg.web.listen.as_str()),
             (2022, "127.0.0.1:9022")
@@ -102,6 +111,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = DataDir::new(tmp.path());
         assert!(run(&dir, &args(&["web=0.0.0.0:8022"])).is_err());
+        assert!(run(&dir, &args(&["remote=office"])).is_err());
         assert!(!dir.config_file().exists());
         assert!(run(&dir, &args(&["colour=blue"])).is_err());
     }

@@ -317,6 +317,7 @@ impl Pool {
             .map_err(|e| FsError::Failure(format!("{e:#}")))?;
         let config = Arc::new(client::Config {
             inactivity_timeout: None,
+            preferred: crate::ALGORITHMS,
             ..Default::default()
         });
         let checker = Checker {
@@ -390,6 +391,7 @@ impl Pool {
         let config = Arc::new(client::Config {
             keepalive_interval: (!keepalive.is_zero()).then_some(keepalive),
             inactivity_timeout: None,
+            preferred: crate::ALGORITHMS,
             ..Default::default()
         });
         let checker = Checker {

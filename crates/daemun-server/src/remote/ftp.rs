@@ -179,6 +179,7 @@ struct Conn {
 pub struct Pool {
     cfg: FtpShare,
     tls: Option<Arc<ClientConfig>>,
+    refused: super::tls::Refused,
     encoding: &'static encoding_rs::Encoding,
     permits: Arc<Semaphore>,
     idle: Mutex<Vec<Conn>>,
@@ -286,8 +287,8 @@ impl Drop for Lease {
 
 impl Pool {
     pub fn new(cfg: FtpShare, health: Arc<super::health::Health>) -> FsResult<Self> {
-        let tls = match cfg.tls {
-            FtpTls::None => None,
+        let (tls, refused) = match cfg.tls {
+            FtpTls::None => (None, super::tls::Refused::default()),
             _ => {
                 let pin = cfg
                     .pin_sha256
@@ -295,10 +296,9 @@ impl Pool {
                     .map(daemun_core::remote::parse_pin)
                     .transpose()
                     .map_err(FsError::Failure)?;
-                Some(
-                    super::tls::client_config(cfg.tls_min, cfg.ca.as_deref(), pin)
-                        .map_err(|e| FsError::Failure(e.to_string()))?,
-                )
+                let (tls, refused) = super::tls::client_config(cfg.tls_min, cfg.ca.as_deref(), pin)
+                    .map_err(|e| FsError::Failure(e.to_string()))?;
+                (Some(tls), refused)
             }
         };
         let encoding = encoding_for(&cfg.encoding)?;
@@ -306,6 +306,7 @@ impl Pool {
             permits: Arc::new(Semaphore::new(cfg.max_connections.max(1) as usize)),
             epsv: AtomicBool::new(cfg.passive_cmd != PassiveCmd::Pasv),
             tls,
+            refused,
             encoding,
             idle: Mutex::new(Vec::new()),
             listings: Mutex::new(HashMap::new()),
@@ -314,6 +315,11 @@ impl Pool {
             health,
             cfg,
         })
+    }
+
+    /// SHA-256 of the certificate this pool last refused.
+    pub fn refused_certificate(&self) -> Option<String> {
+        self.refused.fingerprint()
     }
 
     pub fn health(&self) -> &Arc<super::health::Health> {

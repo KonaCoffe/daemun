@@ -8,6 +8,7 @@ import {
   type Event,
   type PortStep,
   type SessionInfo,
+  type SessionState,
   type ShareHealth,
   type Status,
 } from "./api";
@@ -15,7 +16,9 @@ import {
 export const app = $state({
   /** null until the first /auth/session answer. */
   admin: null as string | null,
-  /** Whether this admin may open the web terminal. */
+  /** Whether this admin is a server administrator. */
+  server: false,
+  /** Whether this admin may open the web terminal now. */
   terminal: false,
   adminsExist: true,
   ready: false,
@@ -28,6 +31,8 @@ export const app = $state({
   usersVersion: 0,
   /** Bumped when the shared folders changed elsewhere. */
   sharesVersion: 0,
+  /** Bumped when an agent came, went or changed. */
+  agentsVersion: 0,
   /** Bumped when the feed missed events, so pages refetch. */
   resync: 0,
   /** Remote share states as they change, by lower-case share name. */
@@ -55,7 +60,7 @@ export async function loadSession() {
   try {
     const s = await api.session();
     setOffline(false);
-    applySession(s.admin, s.csrf, s.admins_exist, s.terminal);
+    applySession(s);
   } catch (e) {
     if (e instanceof ApiError && e.code === "network") setOffline(true);
   } finally {
@@ -63,9 +68,10 @@ export async function loadSession() {
   }
 }
 
-export function applySession(admin: string | null, csrf: string | null, adminsExist = true, terminal = false) {
+export function applySession({ admin, csrf, admins_exist, server, terminal }: SessionState) {
   setCsrf(csrf);
-  app.adminsExist = adminsExist;
+  app.adminsExist = admins_exist;
+  app.server = !!admin && server;
   app.terminal = !!admin && terminal;
   const was = app.admin;
   app.admin = admin;
@@ -79,7 +85,7 @@ export async function logout() {
   } catch {
     // already gone: fall through to the login screen anyway
   }
-  applySession(null, null);
+  applySession({ admin: null, csrf: null, admins_exist: true, server: false, terminal: false });
 }
 
 export async function refreshStatus() {
@@ -162,6 +168,10 @@ function handle(e: Event) {
       // Changed settings start a new connection pool: the listing has its state now.
       app.shareHealth = {};
       app.sharesVersion++;
+      break;
+    case "agent_health":
+    case "agent_removed":
+      app.agentsVersion++;
       break;
     case "share_health":
       app.shareHealth[e.name.toLowerCase()] = e.health;

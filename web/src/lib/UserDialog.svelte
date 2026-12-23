@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type Mount, type ShareInfo, type UserInfo, type UserPatch } from "../api";
+  import { api, type AgentInfo, type Mount, type ShareInfo, type UserInfo, type UserPatch } from "../api";
   import { PERMS, limit } from "./format";
   import ErrorBox from "./ErrorBox.svelte";
   import { examplePath, shellAccount } from "./platform";
@@ -19,6 +19,12 @@
   /** Mount rows being edited; `perm` as a list of letters for the checkboxes. */
   let mounts = $state<{ path: string; share: string; sub: string; perm: string[] }[]>([]);
   let shares = $state<ShareInfo[]>([]);
+  /** Names or patterns, comma-separated as typed. */
+  let agents = $state("");
+  let known = $state<AgentInfo[]>([]);
+  /** authorized_keys lines, one a line. */
+  let keys = $state("");
+  let keyOnly = $state(false);
   let error: unknown = $state(null);
   let busy = $state(false);
 
@@ -31,6 +37,9 @@
     shell = false;
     quota = "";
     mounts = [];
+    agents = "";
+    keys = "";
+    keyOnly = false;
     show();
   }
 
@@ -43,6 +52,9 @@
     shell = u.shell;
     quota = limit(u.quota).replace(" ", "");
     mounts = u.mounts.map((m) => ({ path: m.path, share: m.share, sub: m.sub ?? "", perm: [...m.perm] }));
+    agents = u.agents.join(", ");
+    keys = u.keys.map((k) => k.line).join("\n");
+    keyOnly = u.key_only;
     show();
   }
 
@@ -53,6 +65,10 @@
     api.shares().then(
       (list) => (shares = list),
       () => (shares = []),
+    );
+    api.agents().then(
+      (list) => (known = list),
+      () => (known = []),
     );
   }
 
@@ -70,6 +86,15 @@
     JSON.stringify(a.map((m) => [m.path, m.share, m.sub ?? null, m.perm])) ===
     JSON.stringify(b.map((m) => [m.path, m.share, m.sub ?? null, m.perm]));
 
+  const agentList = () => agents.split(/[\s,]+/).filter(Boolean);
+  const keyList = () => keys.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+
+  async function pickKeys(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    for (const file of input.files ?? []) keys = [keys.trim(), (await file.text()).trim()].filter(Boolean).join("\n");
+    input.value = "";
+  }
+
   const permString = () => letters(perm);
 
   async function submit(e: SubmitEvent) {
@@ -85,12 +110,15 @@
         if (enabled !== editing.enabled) patch.enabled = enabled;
         if (shell !== editing.shell) patch.shell = shell;
         if (quota.trim() !== limit(editing.quota).replace(" ", "")) patch.quota = quota.trim() || "0";
+        if (agentList().join() !== editing.agents.join()) patch.agents = agentList();
+        if (keyList().join("\n") !== editing.keys.map((k) => k.line).join("\n")) patch.keys = keyList();
+        if (keyOnly !== editing.key_only) patch.key_only = keyOnly;
         if (Object.keys(patch).length) await api.updateUser(editing.name, patch);
         const list = mountList();
         if (!sameMounts(list, editing.mounts)) await api.setMounts(editing.name, list);
         onsaved(t("{name} 계정을 바꿨습니다", { name: editing.name }));
       } else {
-        await api.addUser({ name: name.trim(), password, home: home.trim(), perm: permString(), shell, quota: quota.trim() || null, mounts: mountList() });
+        await api.addUser({ name: name.trim(), password, home: home.trim(), perm: permString(), shell, quota: quota.trim() || null, mounts: mountList(), agents: agentList(), keys: keyList(), key_only: keyOnly });
         onsaved(t("{name} 계정을 추가했습니다", { name: name.trim() }));
       }
       dialog.close();
@@ -114,8 +142,22 @@
     {/if}
     <div class="field">
       <label for="upw">{editing ? t("새 비밀번호") : t("비밀번호")}</label>
-      <input id="upw" type="password" autocomplete="new-password" minlength="8" required={!editing} bind:value={password} />
-      <p class="hint">{editing ? t("바꾸지 않으려면 비워 두세요. 8자 이상") : t("8자 이상")}</p>
+      <input id="upw" type="password" autocomplete="new-password" minlength="10" required={!editing} bind:value={password} />
+      <p class="hint">{editing ? t("바꾸지 않으려면 비워 두세요.") : ""} {t("10자 이상, 대문자·소문자·숫자·기호 가운데 두 가지 이상")}</p>
+    </div>
+    <div class="field">
+      <label for="uk">{t("SSH 공개 키")}</label>
+      <textarea id="uk" class="mono" rows="3" spellcheck="false" placeholder="ssh-ed25519 AAAA… name" bind:value={keys}></textarea>
+      <p class="hint">
+        {t("한 줄에 하나씩, .pub 파일의 내용을 넣으세요. 개인 키를 넣으면 안 됩니다.")}
+        <label class="pick">{t(".pub 파일 고르기")}<input type="file" accept=".pub" multiple class="sr-only" onchange={pickKeys} /></label>
+      </p>
+      {#if editing?.keys.length}
+        <ul class="prints">
+          {#each editing.keys as k (k.line)}<li class="mono break">{k.fingerprint || t("읽을 수 없는 키")}</li>{/each}
+        </ul>
+      {/if}
+      <label class="row-check mt-s"><input type="checkbox" disabled={!keyOnly && keyList().length === 0} bind:checked={keyOnly} />{t("키로만 로그인 (비밀번호 로그인 거부)")}</label>
     </div>
     <div class="field">
       <label for="uh">{t("홈 폴더")}</label>
@@ -169,6 +211,12 @@
         {#if editing?.shell && !shell}{t("저장하면 이 계정의 접속이 모두 끊깁니다.")}{/if}
       </p>
     </div>
+    <div class="field">
+      <label for="ua">{t("닿을 수 있는 에이전트")}</label>
+      <input id="ua" type="text" class="mono" list="known-agents" autocomplete="off" spellcheck="false" placeholder="srv01, web-*" bind:value={agents} />
+      <datalist id="known-agents">{#each known as a (a.name)}<option value={a.name}></option>{/each}</datalist>
+      <p class="hint">{t("이 계정이 ssh -J로 거쳐 갈 에이전트의 이름이나 패턴을 쉼표로 나눠 적습니다. 비워 두면 허용하지 않습니다.")}</p>
+    </div>
     {#if editing}
       <div class="field">
         <label class="row-check"><input type="checkbox" bind:checked={enabled} />{t("이 계정으로 접속할 수 있음")}</label>
@@ -181,3 +229,9 @@
     </div>
   </form>
 </dialog>
+
+<style>
+  .pick { display: inline; color: var(--gunchung); text-decoration: underline; cursor: pointer; font-weight: 400; }
+  .pick:focus-within { outline: 2px solid var(--gunchung); outline-offset: 2px; }
+  .prints { margin: 6px 0 0; padding-left: 18px; color: var(--ink-soft); }
+</style>

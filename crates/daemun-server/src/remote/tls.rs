@@ -2,9 +2,10 @@
 //! Verification is never switched off.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use daemun_core::remote::TlsMin;
+use tokio_rustls::rustls::client::WebPkiServerVerifier;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
@@ -25,11 +26,23 @@ pub fn cert_fingerprint(der: &[u8]) -> String {
         .join(":")
 }
 
+/// The last certificate a connection refused, so `share test` can show it (§16.6).
+#[derive(Debug, Clone, Default)]
+pub struct Refused(Arc<Mutex<Option<String>>>);
+
+impl Refused {
+    /// Its SHA-256, as `AB:CD:...`.
+    pub fn fingerprint(&self) -> Option<String> {
+        self.0.lock().expect("refused lock").clone()
+    }
+}
+
+/// The TLS settings of a share, and where a refused certificate is noted.
 pub fn client_config(
     min: TlsMin,
     ca: Option<&Path>,
     pin: Option<[u8; 32]>,
-) -> anyhow::Result<Arc<ClientConfig>> {
+) -> anyhow::Result<(Arc<ClientConfig>, Refused)> {
     // ring, as in the web console (no CMake/NASM on Windows); rustls marks it deprecated
     // for lacking post-quantum key exchange.
     #[allow(deprecated)]
@@ -40,14 +53,11 @@ pub fn client_config(
     };
     let builder =
         ClientConfig::builder_with_provider(provider.clone()).with_protocol_versions(versions)?;
-    let config = if let Some(pin) = pin {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Pinned {
-                pin,
-                algs: provider.signature_verification_algorithms,
-            }))
-            .with_no_client_auth()
+    let inner: Arc<dyn ServerCertVerifier> = if let Some(pin) = pin {
+        Arc::new(Pinned {
+            pin,
+            algs: provider.signature_verification_algorithms,
+        })
     } else {
         let mut roots = RootCertStore::empty();
         match ca {
@@ -68,9 +78,64 @@ pub fn client_config(
         if roots.is_empty() {
             anyhow::bail!("no trusted root certificates found");
         }
-        builder.with_root_certificates(roots).with_no_client_auth()
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider).build()?
     };
-    Ok(Arc::new(config))
+    let refused = Refused::default();
+    let config = builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Noting {
+            inner,
+            refused: refused.clone(),
+        }))
+        .with_no_client_auth();
+    Ok((Arc::new(config), refused))
+}
+
+/// Decides exactly as `inner` does, and notes the certificate when `inner` refuses it.
+#[derive(Debug)]
+struct Noting {
+    inner: Arc<dyn ServerCertVerifier>,
+    refused: Refused,
+}
+
+impl ServerCertVerifier for Noting {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+            .inspect_err(|_| {
+                *self.refused.0.lock().expect("refused lock") =
+                    Some(cert_fingerprint(end_entity.as_ref()));
+            })
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 /// Accepts exactly one certificate, by its SHA-256, whatever its name or issuer. The
