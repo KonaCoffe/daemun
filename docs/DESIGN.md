@@ -293,6 +293,7 @@ TCP accept ─▶ 대문 확인(§15.1) ─▶ russh::server::run_stream
 - `auth_password`: 해시 세마포어를 얻은 뒤 `spawn_blocking`으로 검증한다. 없는 사용자도 더미 해시로 검증해 응답 시간을 같게 한다(계정 존재 여부 노출 방지). 거절할 때마다 russh가 1초 기다린다(`auth_rejection_time`).
 - `auth_publickey`: `agent:<이름>` 계정(에이전트 터널, §18)에만 받는다. 일반 계정은 비밀번호만 쓴다.
 - `subsystem_request("sftp")`: 인증된 계정의 마운트 테이블(`fs::UserFs`)로 SFTP 핸들러를 띄운다.
+- SFTP 채널의 요청은 4 MiB까지 미리 읽어 둔다(`read_ahead.rs`). russh는 연결 하나를 루프 하나로 읽으므로, 답을 보내려고 클라이언트의 창이 열리기를 기다리는 동안 요청 큐가 차면 창을 여는 메시지도 읽지 못해 전송이 멈춘다. 클라이언트가 EOF를 보내면 `exit-status` 0을 보내고 닫는다. 없으면 OpenSSH `scp`가 실패로 끝난다.
 - `shell_request` / `exec_request`: `shell` 권한이 있는 계정만 (§17).
 - SSH keepalive는 보내지 않는다. russh가 인증 전에도 보내면 비밀번호를 기다리는 OpenSSH 클라이언트가 연결을 끊기 때문이다. 죽은 연결은 TCP keepalive(60초)로 찾는다.
 

@@ -11,6 +11,7 @@ use russh::server::{Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Session, Verif
 use russh::{Channel, ChannelId};
 
 use crate::State;
+use crate::read_ahead::ReadAhead;
 use crate::sessions::SessionEntry;
 use crate::sftp::SftpHandler;
 use crate::shell::{self, PtySize};
@@ -34,6 +35,8 @@ pub struct SshHandler {
     ptys: HashMap<ChannelId, PtySize>,
     /// Channels running a shell or command: client EOF only ends the input.
     processes: HashSet<ChannelId>,
+    /// Channels serving SFTP, which end with an exit status as OpenSSH's do.
+    sftp: HashSet<ChannelId>,
     /// Set when an agent logged in (`agent:<name>`, §18.3) instead of an account.
     agent: Option<AgentLogin>,
     /// daemun-agent's inner server on a tunnel channel: the one name Daemun vouched for,
@@ -95,6 +98,7 @@ impl SshHandler {
             channels: HashMap::new(),
             ptys: HashMap::new(),
             processes: HashSet::new(),
+            sftp: HashSet::new(),
             agent: None,
             tunneled: None,
             service_exec: None,
@@ -417,8 +421,12 @@ impl russh::server::Handler for SshHandler {
             }
         };
         session.channel_success(id)?;
+        self.sftp.insert(id);
         let handler = SftpHandler::new(fs, self.peer, self.entry.clone());
-        tokio::spawn(russh_sftp::server::run(channel.into_stream(), handler));
+        tokio::spawn(russh_sftp::server::run(
+            ReadAhead::new(channel.into_stream()),
+            handler,
+        ));
         Ok(())
     }
 
@@ -585,6 +593,10 @@ impl russh::server::Handler for SshHandler {
     ) -> Result<(), Self::Error> {
         // A process channel gets the EOF as end of input and closes when it exits.
         if !self.processes.contains(&id) {
+            // `scp` reports a failed copy without one.
+            if self.sftp.contains(&id) {
+                session.exit_status_request(id, 0)?;
+            }
             session.close(id)?;
         }
         Ok(())
@@ -596,6 +608,7 @@ impl russh::server::Handler for SshHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.processes.remove(&id);
+        self.sftp.remove(&id);
         self.ptys.remove(&id);
         self.channels.remove(&id);
         Ok(())
