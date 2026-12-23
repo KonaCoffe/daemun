@@ -64,7 +64,7 @@ pub fn run(dir: &DataDir, cmd: Cmd) -> anyhow::Result<()> {
         _ => anyhow::bail!(
             "`daemun service` manages the Windows service. On Linux and macOS run `daemun run` \
              under systemd or launchd (packaging/linux/daemun.service, \
-             packaging/macos/io.github.konnacoffe.daemun.plist), install the .deb or .rpm \
+             packaging/macos/io.github.konacoffe.daemun.plist), install the .deb or .rpm \
              package, or use the Docker image"
         ),
     }

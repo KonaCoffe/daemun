@@ -25,7 +25,7 @@ It uses its own accounts instead of Windows accounts, jails each account inside 
 The name reads like the English word *daemon*, and it also means the main gate in front of a storehouse.
 
 > [!NOTE]
-> Download a zip from [Releases](https://github.com/KonnaCoffe/daemun/releases) or build from source.
+> Download a zip from [Releases](https://github.com/KonaCoffe/daemun/releases) or build from source.
 
 ## Why Daemun?
 
@@ -74,7 +74,7 @@ The name reads like the English word *daemon*, and it also means the main gate i
 You need Rust 1.89 or later and Node.js on Windows. Build the web console first, because the release build embeds it in the executable.
 
 ```powershell
-git clone https://github.com/KonnaCoffe/daemun.git
+git clone https://github.com/KonaCoffe/daemun.git
 cd daemun
 cd web; npm ci; npm run build; cd ..
 cargo build --release

@@ -7,7 +7,7 @@
 ## 취약점 알리기
 
 공개 이슈로 올리지 마세요. GitHub의
-[비공개 취약점 신고](https://github.com/KonnaCoffe/daemun/security/advisories/new)로 다음 내용을 보내 주세요.
+[비공개 취약점 신고](https://github.com/KonaCoffe/daemun/security/advisories/new)로 다음 내용을 보내 주세요.
 
 - 영향을 받는 버전이나 커밋
 - 재현 방법(예: 사용한 SFTP 경로나 클라이언트 명령)
