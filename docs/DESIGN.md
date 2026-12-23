@@ -810,11 +810,11 @@ perm  = "rw"
 - 빌릴 때 `NOOP`로 살아 있는지 확인하고, 끊겼으면 다시 로그인한다. 유휴 연결은 `idle_timeout` 뒤 닫는다.
 
 **모드**
-- passive만 지원한다. `EPSV`를 먼저 시도하고, 안 되면 `PASV`를 쓴다. `mode = "active"`는 저장할 때 거부한다.
+- passive만 지원한다. `EPSV`를 먼저 시도하고, 안 되면(500~504, 또는 `EPSV`에 답해 놓고 다음 명령에 425) `PASV`를 쓴다. `mode = "active"`는 저장할 때 거부한다.
 - `PASV` 응답의 IP가 제어 연결 주소와 다르면 기본으로 제어 연결 주소를 쓴다. NAT 뒤 장비에서 흔한 문제이고, FTP bounce도 막는다.
 
 **TLS**
-- 기본은 explicit(`AUTH TLS`)에 인증서 검증, 데이터 채널은 `PROT P`다. `data_protection = "clear"`는 거부한다(제어 연결이 보호되면 데이터 연결도 항상 보호).
+- 기본은 explicit(`AUTH TLS`)에 인증서 검증, 데이터 채널은 `PROT P`다. implicit에서도 로그인 뒤 `PBSZ 0`·`PROT P`를 보내고, 모르는 명령이라고 거부하면 그대로 TLS로 잇는다. `data_protection = "clear"`는 거부한다(제어 연결이 보호되면 데이터 연결도 항상 보호).
 - 장비의 자체 서명 인증서는 `ca` 파일이나 `pin_sha256` 지문 고정으로 허용한다(둘 중 하나만). 검증을 아예 끄는 옵션은 두지 않는다.
 - 인증서를 거부하면 `share test`가 `certificate` 단계 실패로 원인과 서버 인증서의 SHA-256 지문을 보여 준다. 로그인 전에 끊으므로 비밀번호는 보내지 않는다. 관리자가 장비 쪽 지문과 비교한 뒤 `daemun share trust <name> <AB:CD:...>` 또는 웹의 "이 인증서를 신뢰"로 확정하면 `pin_sha256`에 저장하고 `ca`는 지운다. 인증서가 바뀌면 다시 확인해야 한다. 상태는 `needs_trust`가 아니라 `failed`다(서버가 인증서를 갱신하면 저절로 다시 연결된다).
 - `tls = "none"`(평문 FTP)도 그대로 허용한다.

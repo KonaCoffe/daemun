@@ -532,6 +532,21 @@ impl Pool {
             Ok(Err(e)) => return Err(fail("login", e)),
             Ok(Ok(())) => {}
         }
+        if c.tls == FtpTls::Implicit {
+            // Explicit TLS asked for this on the way in. Without it many servers keep data
+            // connections in the clear or refuse them. One that knows neither command protects
+            // them anyway; either way this end only ever speaks TLS on them.
+            for line in ["PBSZ 0", "PROT P"] {
+                match tokio::time::timeout(cmd, ftp.custom_command(line, &positive())).await {
+                    Err(_) => return Err(timed_out(line)),
+                    Ok(Err(FtpError::UnexpectedResponse(r))) => {
+                        tracing::debug!(host = %c.host, "{line} refused: {}", r.status.code());
+                    }
+                    Ok(Err(e)) => return Err(fail(line, e)),
+                    Ok(Ok(_)) => {}
+                }
+            }
+        }
         let feats = Arc::new(ftp.feat().await.unwrap_or_default());
         let utf8 = self.encoding == encoding_rs::UTF_8;
         let send_utf8 = match c.utf8_opts {
@@ -564,10 +579,11 @@ impl Pool {
         })
     }
 
-    /// Whether `e` is the server refusing `EPSV`; from then on this pool uses `PASV`.
+    /// Whether `e` is the server refusing `EPSV`; from then on this pool uses `PASV`. Some
+    /// answer `EPSV` as if they took it and then say 425, "use PORT, PASV or EPSV first".
     fn epsv_refused(&self, e: &FtpError) -> bool {
         let refused = self.cfg.passive_cmd == PassiveCmd::Auto
-            && matches!(status_code(e), Some(500..=504))
+            && matches!(status_code(e), Some(425 | 500..=504))
             && self.epsv.swap(false, Ordering::Relaxed);
         if refused {
             tracing::info!(host = %self.cfg.host, "remote server refuses EPSV; using PASV");
