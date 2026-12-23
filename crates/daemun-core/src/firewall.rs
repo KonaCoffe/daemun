@@ -85,7 +85,8 @@ pub fn system() -> Box<dyn Firewall> {
 }
 
 /// `RemoteAddresses` reads back normalized: `any` as `*`, IPv4 prefixes as masks
-/// (`10.0.0.0/24` as `10.0.0.0/255.255.255.0`), single addresses with a full mask.
+/// (`10.0.0.0/24` as `10.0.0.0/255.255.255.0`), single addresses with a full mask or, for
+/// IPv6, as a range. So the addresses are compared, not the text.
 #[cfg(any(windows, test))]
 fn same_remote(current: &str, wanted: &str) -> bool {
     fn norm_one(a: &str) -> String {
@@ -93,22 +94,14 @@ fn same_remote(current: &str, wanted: &str) -> bool {
         if a == "any" {
             return "*".into();
         }
-        let Some((addr, len)) = a.split_once('/') else {
-            return a;
-        };
-        let bits = match len.parse::<std::net::Ipv4Addr>() {
-            Ok(mask) => u32::from(mask).count_ones(),
-            Err(_) => match len.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => return a,
+        let entry = match a.split_once('/') {
+            Some((addr, mask)) => match mask.parse::<std::net::Ipv4Addr>() {
+                Ok(mask) => format!("{addr}/{}", u32::from(mask).count_ones()),
+                Err(_) => a.clone(),
             },
+            None => a.clone(),
         };
-        let full = if addr.contains(':') { 128 } else { 32 };
-        if bits == full {
-            addr.to_string()
-        } else {
-            format!("{addr}/{bits}")
-        }
+        crate::config::remote_range(&entry).map_or(a, |(from, to)| format!("{from}-{to}"))
     }
     fn norm(s: &str) -> Vec<String> {
         let mut v: Vec<String> = s
@@ -434,7 +427,15 @@ mod windows_fw {
         #[test]
         fn applied_rule_reads_back_in_sync() {
             let fw = WindowsFirewall::new();
-            for remote in ["any", "10.0.0.0/24", "10.0.0.5,LocalSubnet", "*"] {
+            for remote in [
+                "any",
+                "10.0.0.0/24",
+                "10.0.0.5,LocalSubnet",
+                "10.0.0.5-10.0.0.9",
+                "*",
+                crate::config::PRIVATE_NETWORKS,
+                "192.168.0.5,2001:db8::1",
+            ] {
                 let want = FirewallRule {
                     name: "Daemun readback".into(),
                     program: std::env::current_exe().unwrap(),
@@ -479,6 +480,8 @@ mod tests {
             "localsubnet, 10.0.0.5"
         ));
         assert!(!same_remote("*", "10.0.0.5"));
+        assert!(same_remote("2001:db8::1-2001:db8::1", "2001:DB8:0::1"));
+        assert!(!same_remote("fc00::/7", "fc00::/8"));
     }
 
     /// Needs an elevated shell: creates, moves and removes a real rule.

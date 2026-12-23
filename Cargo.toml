@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/daemun-core", "crates/daemun-server", "crates/daemun-web", "crates/daemun", "crates/daemun-agent", "crates/daemun-setup"]
+members = ["crates/daemun-core", "crates/daemun-server", "crates/daemun-web", "crates/daemun", "crates/daemun-agent", "crates/daemun-client", "crates/daemun-setup"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/KonaCoffe/daemun"

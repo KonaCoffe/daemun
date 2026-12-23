@@ -70,6 +70,7 @@ fn inner_config(host_key: PrivateKey) -> russh::server::Config {
         auth_rejection_time_initial: Some(Duration::ZERO),
         inactivity_timeout: None,
         keepalive_interval: None,
+        preferred: daemun_server::ALGORITHMS,
         keys: vec![host_key],
         nodelay: true,
         ..Default::default()
@@ -146,6 +147,8 @@ impl Agent {
                 ..Perm::default()
             }),
             agents: Vec::new(),
+            keys: Vec::new(),
+            key_only: false,
             mounts: self
                 .cfg
                 .exports
@@ -286,6 +289,7 @@ impl Agent {
             keepalive_interval: Some(KEEPALIVE),
             keepalive_max: KEEPALIVE_MAX,
             inactivity_timeout: None,
+            preferred: daemun_server::ALGORITHMS,
             client_id: russh::SshId::Standard(
                 format!("SSH-2.0-DaemunAgent_{}", env!("CARGO_PKG_VERSION")).into(),
             ),

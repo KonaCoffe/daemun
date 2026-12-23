@@ -18,7 +18,7 @@ docker run -d --name daemun -p 2222:2222 -p 8022:8022 \
 ```bash
 docker exec daemun mkdir -p /srv/sftp/alice
 docker exec -it daemun daemun user add alice --home /srv/sftp/alice
-docker exec -it daemun daemun admin add admin     # 웹 콘솔 관리자
+docker exec daemun daemun admin setup-code          # 웹 콘솔 첫 로그인에 넣을 일회용 코드
 docker exec daemun daemun hostkey                  # 클라이언트가 보여 주는 지문과 비교
 ```
 

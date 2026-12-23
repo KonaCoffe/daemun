@@ -14,6 +14,7 @@ mod share;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod update;
 mod user;
+mod web;
 
 use std::path::PathBuf;
 
@@ -79,6 +80,9 @@ enum Command {
     /// Web console administrators
     #[command(subcommand)]
     Admin(admin::Cmd),
+    /// Web console features
+    #[command(subcommand)]
+    Web(web::Cmd),
     /// Show the host key fingerprint
     Hostkey,
     /// Agents on other servers: enroll, list, remove, update
@@ -87,7 +91,7 @@ enum Command {
     /// Writes config.toml for the Windows installer (docs/DESIGN.md §14.3)
     #[command(hide = true)]
     InstallConfig {
-        /// `key=value`: port, web, cert, key, update
+        /// `key=value`: port, web, cert, key, remote, update
         values: Vec<String>,
     },
 }
@@ -137,6 +141,7 @@ fn real_main() -> anyhow::Result<()> {
             | Command::Port(_)
             | Command::Firewall(_)
             | Command::Admin(_)
+            | Command::Web(_)
             | Command::Hostkey
             | Command::InstallConfig { .. }
     ) {
@@ -170,6 +175,7 @@ fn real_main() -> anyhow::Result<()> {
         Command::Firewall(cmd) => port::run_firewall(&dir, cmd),
         Command::Gate { state } => port::run_gate(state == "open"),
         Command::Admin(cmd) => admin::run(&dir, cmd),
+        Command::Web(cmd) => web::run(&dir, cmd),
         Command::Agent(cmd) => agent::run(cmd),
         Command::InstallConfig { values } => installer::run(&dir, &values),
         Command::Hostkey => {

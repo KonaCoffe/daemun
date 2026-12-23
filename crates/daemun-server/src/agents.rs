@@ -328,6 +328,7 @@ impl Hub {
         let channel = self.open(name, identity, grant).await?;
         let config = Arc::new(client::Config {
             inactivity_timeout: None,
+            preferred: crate::ALGORITHMS,
             ..Default::default()
         });
         let mut ssh = client::connect_stream(config, channel.into_stream(), PinnedKey(expected))

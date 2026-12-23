@@ -16,7 +16,7 @@ if [ -d /run/systemd/system ]; then
     if [ "$1" -eq 1 ]; then
         systemctl enable --now daemun.service >/dev/null 2>&1 || :
         echo "daemun: SFTP on port 2222, web console on http://127.0.0.1:8022 (this machine only)"
-        echo "daemun: add the first console administrator with: sudo -u daemun daemun admin add <name>"
+        echo "daemun: for the first console login, get a one-time code with: sudo -u daemun daemun admin setup-code"
         echo "daemun: data and config.toml: /var/lib/daemun, logs: journalctl -u daemun"
     elif systemctl is-enabled --quiet daemun.service; then
         # Upgrade: the old package's %postun restarts a running service only.

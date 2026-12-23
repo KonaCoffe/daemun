@@ -39,6 +39,7 @@ async fn fixture_with(with_admin: bool, tweak: impl FnOnce(&mut crate::Inner)) -
     let mut cfg = Config::default();
     cfg.server.listen_addr = "127.0.0.1".into();
     cfg.firewall.manage = false;
+    cfg.web.terminal = true;
     cfg.save(&data).unwrap();
     if with_admin {
         let mut db = AdminDb::default();
@@ -59,6 +60,7 @@ async fn fixture_with(with_admin: bool, tweak: impl FnOnce(&mut crate::Inner)) -
         false,
         Duration::ZERO,
         cancel.clone(),
+        crate::Shared::new().0,
     );
     tweak(std::sync::Arc::get_mut(&mut state).expect("state not shared yet"));
     let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
@@ -394,7 +396,7 @@ async fn a_new_admin_password_ends_the_old_sessions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rights_as_wide_as_the_service_need_the_terminal_right() {
+async fn rights_as_wide_as_the_service_need_a_server_administrator() {
     let f = fixture(true).await;
     let (cookie, csrf) = login(&f.app).await;
     let (c, t) = (Some(cookie.as_str()), Some(csrf.as_str()));
@@ -411,10 +413,10 @@ async fn rights_as_wide_as_the_service_need_the_terminal_right() {
     for (method, path, body) in attempts {
         let r = send(&f.app, json_req(method, path, body, c, t)).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}");
-        assert_eq!(r.json()["reason"], "needs_terminal_right", "{path}");
+        assert_eq!(r.json()["reason"], "needs_server_right", "{path}");
     }
     let mut db = AdminDb::load(&f.data.admins_file()).unwrap();
-    db.set_terminal("root", true).unwrap();
+    db.set_rights("root", Some(true), None).unwrap();
     db.save(&f.data.admins_file()).unwrap();
     for (method, path, body) in attempts {
         let r = send(&f.app, json_req(method, path, body, c, t)).await;
@@ -426,13 +428,15 @@ async fn rights_as_wide_as_the_service_need_the_terminal_right() {
         );
     }
     // A shell, a home folder or agents for an existing account: the same right.
-    db.set_terminal("root", false).unwrap();
+    db.set_rights("root", Some(false), None).unwrap();
     db.save(&f.data.admins_file()).unwrap();
     for body in [
         r#"{"shell":true}"#,
         r#"{"agents":["*"]}"#,
         // bob has a shell: his password is as good as one.
         r#"{"password":"taken-over-pw"}"#,
+        r#"{"keys":[]}"#,
+        r#"{"key_only":false}"#,
     ] {
         let r = send(&f.app, json_req("PATCH", "/api/v1/users/bob", body, c, t)).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}");
@@ -602,6 +606,13 @@ fn listen_address_rules() {
         ..WebConfig::default()
     };
     assert!(crate::check_listen(&half).is_err());
+    // Plain HTTP beyond loopback only on request, and never to paper over half a TLS pair.
+    let http = |cfg: WebConfig| WebConfig {
+        allow_http: true,
+        ..cfg
+    };
+    assert!(crate::check_listen(&http(cfg("0.0.0.0:8022", false))).is_ok());
+    assert!(crate::check_listen(&http(half)).is_err());
 }
 
 #[tokio::test]
@@ -985,4 +996,451 @@ mod terminal {
         assert_eq!(close_of(&mut ws).await.0, 4003);
         l.f.cancel.cancel();
     }
+}
+
+/// One request on a connection of its own; returns the status line and headers, and the body.
+async fn over_tcp(
+    port: u16,
+    method: &str,
+    path: &str,
+    extra: &str,
+    body: &str,
+) -> (String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n{body}",
+        body.len()
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tcp.read_to_end(&mut buf).await;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    (head.to_string(), body.to_string())
+}
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_console_moves_without_a_restart() {
+    let f = fixture(true).await;
+    let mut db = AdminDb::load(&f.data.admins_file()).unwrap();
+    db.set_terminal("root", true).unwrap();
+    db.save(&f.data.admins_file()).unwrap();
+    let admin = AdminService::start(StartOptions {
+        dir: f.data.clone(),
+        port: Some(0),
+        run_mode: RunMode::Foreground,
+    })
+    .await
+    .unwrap();
+    let (first, second) = (free_port(), free_port());
+    let cancel = CancellationToken::new();
+    let cfg = WebConfig {
+        listen: format!("127.0.0.1:{first}"),
+        ..WebConfig::default()
+    };
+    let console = tokio::spawn(crate::serve(admin.clone(), cfg, cancel.clone()));
+    for _ in 0..50 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", first))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let creds = format!(r#"{{"name":"root","password":"{PASSWORD}"}}"#);
+    let (head, body) = over_tcp(first, "POST", "/api/v1/auth/login", "", &creds).await;
+    let cookie = head
+        .lines()
+        .find_map(|l| l.strip_prefix("set-cookie: "))
+        .and_then(|c| c.split(';').next())
+        .unwrap()
+        .to_string();
+    let csrf = serde_json::from_str::<Value>(&body).unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let auth = format!("Cookie: {cookie}\r\nX-Daemun-CSRF: {csrf}\r\n");
+    let put = async |port: u16, listen: String, tls: Option<(&str, &str)>| {
+        let body = serde_json::json!({
+            "listen": listen,
+            "tls_cert": tls.map(|t| t.0),
+            "tls_key": tls.map(|t| t.1),
+            "allow_http": listen.starts_with("192.0.2."),
+        });
+        over_tcp(port, "PUT", "/api/v1/web", &auth, &body.to_string()).await
+    };
+    let saved = || Config::load(&f.data).unwrap().web;
+
+    // Refusals leave the console where it is: a taken port, the network without TLS or
+    // consent, the SFTP port, a certificate that is not there.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let missing = f.data.path().join("none.pem");
+    let missing = missing.to_str().unwrap();
+    for (listen, tls, reason) in [
+        (taken.local_addr().unwrap().to_string(), None, "port_in_use"),
+        (format!("0.0.0.0:{second}"), None, "web_needs_tls"),
+        (
+            format!("127.0.0.1:{}", admin.status().port),
+            None,
+            "web_port_is_sftp",
+        ),
+        (
+            format!("127.0.0.1:{first}"),
+            Some((missing, missing)),
+            "web_tls_files",
+        ),
+        (
+            format!("127.0.0.1:{first}"),
+            Some(("c.pem", "k.pem")),
+            "web_tls_files",
+        ),
+        // Same port, so the old listener has already closed when this one fails.
+        (format!("192.0.2.1:{first}"), None, "web_address_missing"),
+    ] {
+        let (_, body) = put(first, listen.clone(), tls).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["reason"], reason, "{listen}: {body}");
+    }
+    assert_eq!(saved().listen, WebConfig::default().listen);
+
+    // Another port: the login goes along, and the old port closes.
+    let (head, _) = put(first, format!("127.0.0.1:{second}"), None).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(saved().listen, format!("127.0.0.1:{second}"));
+    let (head, _) = over_tcp(second, "GET", "/api/v1/status", &auth, "").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", first))
+            .await
+            .is_err()
+    );
+
+    // The same port, from HTTP to HTTPS, with a live feed open: it ends, HTTP goes.
+    let feed_auth = auth.clone();
+    let feed =
+        tokio::spawn(
+            async move { over_tcp(second, "GET", "/api/v1/events", &feed_auth, "").await },
+        );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let (c, k) = (f.data.path().join("c.pem"), f.data.path().join("k.pem"));
+    std::fs::write(&c, cert.cert.pem()).unwrap();
+    std::fs::write(&k, cert.signing_key.serialize_pem()).unwrap();
+    let files = Some((c.to_str().unwrap(), k.to_str().unwrap()));
+    let (head, body) = put(second, format!("127.0.0.1:{second}"), files).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head} {body}");
+    assert_eq!(saved().tls_cert.as_deref(), Some(c.as_path()));
+    tokio::time::timeout(Duration::from_secs(5), feed)
+        .await
+        .expect("the live feed ends")
+        .unwrap();
+    let (head, _) = over_tcp(second, "GET", "/api/v1/status", &auth, "").await;
+    assert!(
+        !head.starts_with("HTTP/1.1"),
+        "plain HTTP still answered: {head}"
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), console)
+        .await
+        .expect("the console stops")
+        .unwrap()
+        .unwrap();
+    f.cancel.cancel();
+}
+
+#[tokio::test]
+async fn moving_the_console_takes_a_server_administrator() {
+    let f = fixture(true).await;
+    let (cookie, csrf) = login(&f.app).await;
+    let body = r#"{"listen":"0.0.0.0:8022","tls_cert":null,"tls_key":null,"allow_http":true}"#;
+    let r = send(
+        &f.app,
+        json_req("PUT", "/api/v1/web", body, Some(&cookie), Some(&csrf)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["params"]["what"], "web_access");
+    f.cancel.cancel();
+}
+
+fn make_server_admin(f: &Fixture, name: &str, server: bool, terminal: bool) {
+    let path = f.data.admins_file();
+    let mut db = AdminDb::load(&path).unwrap();
+    db.set_rights(name, Some(server), Some(terminal)).unwrap();
+    db.save(&path).unwrap();
+}
+
+#[tokio::test]
+async fn the_first_administrator_needs_the_setup_code() {
+    let f = fixture(false).await;
+    let setup = |code: &str, pw: &str| {
+        let body = serde_json::json!({ "code": code, "name": "boss", "password": pw }).to_string();
+        json_req("POST", "/api/v1/auth/setup", &body, None, None)
+    };
+    // No code was made yet, so nothing matches.
+    let r = send(&f.app, setup("AAAA-AAAA-AAAA-AAAA", PASSWORD)).await;
+    assert_eq!(r.json()["reason"], "setup_code_wrong");
+    let code = daemun_core::setup::issue(&f.data).unwrap();
+    let r = send(&f.app, setup("AAAA-AAAA-AAAA-AAAA", PASSWORD)).await;
+    assert_eq!(r.json()["reason"], "setup_code_wrong");
+    // A refused password does not use the code up.
+    let r = send(&f.app, setup(&code, "short")).await;
+    assert_eq!(r.json()["reason"], "password_too_short");
+    let r = send(&f.app, setup(&code, PASSWORD)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.headers.contains_key(header::SET_COOKIE));
+    assert_eq!(r.json()["admin"], "boss");
+    assert_eq!(r.json()["server"], true);
+    assert_eq!(r.json()["terminal"], false, "no terminal by default");
+    // Once only, and never next to an administrator.
+    let r = send(&f.app, setup(&code, PASSWORD)).await;
+    assert_eq!(r.json()["reason"], "admins_exist");
+    assert!(!f.data.setup_file().exists());
+}
+
+#[tokio::test]
+async fn guessing_the_setup_code_locks_out() {
+    let f = fixture(false).await;
+    let code = daemun_core::setup::issue(&f.data).unwrap();
+    let body = |code: &str| {
+        serde_json::json!({ "code": code, "name": "boss", "password": PASSWORD }).to_string()
+    };
+    let wrong = body("AAAA-AAAA-AAAA-AAAA");
+    for _ in 0..5 {
+        send(
+            &f.app,
+            json_req("POST", "/api/v1/auth/setup", &wrong, None, None),
+        )
+        .await;
+    }
+    let right = body(&code);
+    let r = send(
+        &f.app,
+        json_req("POST", "/api/v1/auth/setup", &right, None, None),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(AdminDb::load(&f.data.admins_file()).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn administrators_are_managed_with_the_password_again() {
+    let f = fixture(true).await;
+    let (cookie, csrf) = login(&f.app).await;
+    let (c, t) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let new = |confirm: &str| {
+        serde_json::json!({
+            "name": "eve", "password": "long-enough-pw", "server": false, "terminal": false,
+            "confirm": confirm,
+        })
+        .to_string()
+    };
+    let r = send(&f.app, get("/api/v1/admins", c)).await;
+    assert_eq!(r.json()["reason"], "needs_server_right");
+    let r = send(
+        &f.app,
+        json_req("POST", "/api/v1/admins", &new(PASSWORD), c, t),
+    )
+    .await;
+    assert_eq!(r.json()["reason"], "needs_server_right");
+
+    make_server_admin(&f, "root", true, false);
+    let r = send(
+        &f.app,
+        json_req("POST", "/api/v1/admins", &new("guess"), c, t),
+    )
+    .await;
+    assert_eq!(r.json()["reason"], "wrong_password");
+    let r = send(
+        &f.app,
+        json_req("POST", "/api/v1/admins", &new(PASSWORD), c, t),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let r = send(
+        &f.app,
+        json_req("POST", "/api/v1/admins", &new(PASSWORD), c, t),
+    )
+    .await;
+    assert_eq!(r.json()["reason"], "admin_exists");
+
+    // Right passwords do not add up to a lockout.
+    for on in [true, false, true, false, true, false, true] {
+        let body = serde_json::json!({ "server": on, "confirm": PASSWORD }).to_string();
+        let r = send(&f.app, json_req("PATCH", "/api/v1/admins/eve", &body, c, t)).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT);
+    }
+    let list = send(&f.app, get("/api/v1/admins", c)).await.json();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert!(!list.to_string().contains("argon2"), "no hashes");
+
+    // Nobody shuts themselves out.
+    let body = serde_json::json!({ "server": false, "confirm": PASSWORD }).to_string();
+    let r = send(
+        &f.app,
+        json_req("PATCH", "/api/v1/admins/root", &body, c, t),
+    )
+    .await;
+    assert_eq!(r.json()["reason"], "own_rights");
+    let body = serde_json::json!({ "confirm": PASSWORD }).to_string();
+    let r = send(
+        &f.app,
+        json_req("DELETE", "/api/v1/admins/ROOT", &body, c, t),
+    )
+    .await;
+    assert_eq!(r.json()["reason"], "own_rights");
+    let r = send(
+        &f.app,
+        json_req("DELETE", "/api/v1/admins/eve", &body, c, t),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn ones_own_password_changes_and_starts_a_new_session() {
+    let f = fixture(true).await;
+    let (cookie, csrf) = login(&f.app).await;
+    let (c, t) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let body = |current: &str, new: &str| {
+        serde_json::json!({ "current": current, "password": new }).to_string()
+    };
+    let path = "/api/v1/auth/password";
+    let r = send(
+        &f.app,
+        json_req("POST", path, &body("guess", "another-good-1"), c, t),
+    )
+    .await;
+    assert_eq!(r.json()["reason"], "wrong_password");
+    let r = send(
+        &f.app,
+        json_req("POST", path, &body(PASSWORD, "aaaaaaaaaaaa"), c, t),
+    )
+    .await;
+    assert_eq!(r.json()["reason"], "password_too_simple");
+    let r = send(
+        &f.app,
+        json_req("POST", path, &body(PASSWORD, "another-good-1"), c, t),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let set = r.headers[header::SET_COOKIE].to_str().unwrap().to_string();
+    let r = send(&f.app, get("/api/v1/status", c)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "the old session ended");
+    let r = send(&f.app, get("/api/v1/status", set.split(';').next())).await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_web_terminal_is_off_until_turned_on() {
+    assert!(!WebConfig::default().terminal);
+    let f = fixture(true).await;
+    make_server_admin(&f, "root", true, true);
+    let (cookie, csrf) = login(&f.app).await;
+    let (c, t) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let set = |on: bool, confirm: &str| {
+        let body = serde_json::json!({ "on": on, "confirm": confirm }).to_string();
+        json_req("PUT", "/api/v1/web/terminal", &body, c, t)
+    };
+    assert_eq!(send(&f.app, set(false, PASSWORD)).await.json()["on"], false);
+    let r = send(&f.app, get("/api/v1/auth/session", c)).await;
+    assert_eq!(r.json()["terminal"], false, "the right alone is not enough");
+    let r = send(&f.app, get("/api/v1/terminal/targets", c)).await;
+    assert_eq!(r.json()["reason"], "web_terminal_off");
+    assert_eq!(
+        send(&f.app, set(true, "guess")).await.json()["reason"],
+        "wrong_password"
+    );
+    assert_eq!(send(&f.app, set(true, PASSWORD)).await.json()["on"], true);
+    assert!(Config::load(&f.data).unwrap().web.terminal, "saved");
+    make_server_admin(&f, "root", false, false);
+    let r = send(&f.app, set(false, PASSWORD)).await;
+    assert_eq!(r.json()["reason"], "needs_server_right");
+}
+
+/// `manage` stays off in every accepted request: tests must not touch this computer's firewall.
+#[tokio::test]
+async fn the_firewall_cannot_shut_out_who_changes_it() {
+    let f = fixture(true).await;
+    let (cookie, csrf) = login(&f.app).await;
+    let put = |body: &str| {
+        let mut req = json_req("PUT", "/api/v1/firewall", body, Some(&cookie), Some(&csrf));
+        let peer: SocketAddr = "203.0.113.7:50000".parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        req
+    };
+    let r = send(&f.app, put(r#"{"remote":"10.0.0.0/8"}"#)).await;
+    assert_eq!(r.json()["reason"], "needs_server_right");
+    make_server_admin(&f, "root", true, false);
+    let r = send(&f.app, put(r#"{"manage":true,"remote":"10.0.0.0/8"}"#)).await;
+    assert_eq!(r.json()["reason"], "firewall_shuts_you_out");
+    assert_eq!(r.json()["params"]["peer"], "203.0.113.7");
+    let r = send(&f.app, put(r#"{"remote":"not an address"}"#)).await;
+    assert_eq!(r.json()["reason"], "firewall_remote");
+    // Unmanaged, the list is only kept for later.
+    let r = send(&f.app, put(r#"{"remote":"10.0.0.0/8, 192.168.0.5"}"#)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["firewall_remote"], "10.0.0.0/8,192.168.0.5");
+    assert_eq!(
+        Config::load(&f.data).unwrap().firewall.remote,
+        "10.0.0.0/8,192.168.0.5"
+    );
+}
+
+#[tokio::test]
+async fn updating_agents_takes_a_server_administrator() {
+    let f = fixture(true).await;
+    let (cookie, csrf) = login(&f.app).await;
+    let body = r#"{"names":[],"exe":"C:\\x\\daemun-agent.exe","sha256":null}"#;
+    let send_it = || {
+        json_req(
+            "POST",
+            "/api/v1/agent-update",
+            body,
+            Some(&cookie),
+            Some(&csrf),
+        )
+    };
+    let r = send(&f.app, send_it()).await;
+    assert_eq!(r.json()["reason"], "needs_server_right");
+    make_server_admin(&f, "root", true, false);
+    let r = send(&f.app, send_it()).await;
+    assert_ne!(r.status, StatusCode::FORBIDDEN);
+    assert!(!r.status.is_success(), "no such file, no agents");
+}
+
+/// Before 0.2.0 admins.toml had only `terminal`. Giving that up keeps the server right, so the
+/// last server administrator does not shut themselves out.
+#[tokio::test]
+async fn an_older_administrator_gives_up_the_terminal_and_stays() {
+    let f = fixture(true).await;
+    let path = f.data.admins_file();
+    let old = std::fs::read_to_string(&path).unwrap() + "terminal = true\n";
+    std::fs::write(&path, old).unwrap();
+    let (cookie, csrf) = login(&f.app).await;
+    let (c, t) = (Some(cookie.as_str()), Some(csrf.as_str()));
+    let body = serde_json::json!({ "terminal": false, "confirm": PASSWORD }).to_string();
+    let r = send(
+        &f.app,
+        json_req("PATCH", "/api/v1/admins/root", &body, c, t),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = send(&f.app, get("/api/v1/admins", c)).await;
+    assert_eq!(r.json()[0]["server"], true);
+    assert_eq!(r.json()[0]["terminal"], false);
 }

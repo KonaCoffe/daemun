@@ -68,7 +68,7 @@ fn packaged_units_match_the_hand_install_units() {
 }
 
 /// The unit's data folder is the Linux default the CLI uses without flags, so
-/// `sudo -u daemun daemun admin add ...` reaches the packaged server.
+/// `sudo -u daemun daemun admin setup-code` reaches the packaged server.
 #[test]
 fn packaged_unit_uses_the_default_data_folder() {
     let unit = read("packaging/linux/package/daemun.service");
@@ -146,7 +146,7 @@ fn msi_service_matches_service_install() {
         format!("Remove-NetFirewallRule -Group {}", firewall::GROUP),
         // installer.rs reads these keys.
         "install-config \"port=[DAEMUN_PORT]\" \"web=[DAEMUN_WEB]\" \"cert=[DAEMUN_WEB_CERT]|\" \
-         \"key=[DAEMUN_WEB_KEY]|\" \"update=[DAEMUN_UPDATE]\""
+         \"key=[DAEMUN_WEB_KEY]|\" \"remote=[DAEMUN_REMOTE]\" \"update=[DAEMUN_UPDATE]\""
             .to_string(),
     ];
     for e in &expect {
@@ -164,6 +164,7 @@ fn setup_passes_the_msi_properties() {
         "DAEMUN_WEB",
         "DAEMUN_WEB_CERT",
         "DAEMUN_WEB_KEY",
+        "DAEMUN_REMOTE",
         "DAEMUN_UPDATE",
     ] {
         assert!(

@@ -30,7 +30,8 @@ pub enum ShareCmd {
         /// The agent's export to mount
         #[arg(long, requires = "agent")]
         export: Option<String>,
-        /// An FTP server, host[:port]. FTPS (explicit TLS) unless --opt tls=implicit or none
+        /// An FTP server, host[:port]. FTPS (explicit TLS) unless --opt tls=implicit,
+        /// explicit_if_available (plain FTP when the server has no TLS) or none
         #[arg(long, conflicts_with = "sftp", requires = "user")]
         ftp: Option<String>,
         /// An SFTP server, host[:port]
@@ -78,8 +79,9 @@ pub enum ShareCmd {
     List,
     /// Check that the server can reach, list and write the share's folder
     Test { name: String },
-    /// Trust an SFTP share's host key, as `share test` showed it (SHA256:...)
-    Trust { name: String, host_key: String },
+    /// Trust an SFTP share's host key (SHA256:...) or an FTPS share's certificate
+    /// (AB:CD:...), as `share test` showed it
+    Trust { name: String, fingerprint: String },
     /// Connection state of remote shares: connected, failed (and why), next try
     Status {
         /// Only this share
@@ -286,12 +288,12 @@ pub fn run(dir: &DataDir, cmd: ShareCmd) -> anyhow::Result<()> {
             },
             format!("updated share '{name}'"),
         ),
-        ShareCmd::Trust { name, host_key } => (
+        ShareCmd::Trust { name, fingerprint } => (
             Request::ShareTrust {
                 name: name.clone(),
-                host_key,
+                host_key: fingerprint,
             },
-            format!("share '{name}' now trusts that host key"),
+            format!("share '{name}' now trusts that fingerprint"),
         ),
         ShareCmd::Del { name, force } => (
             Request::ShareDel {
@@ -318,6 +320,11 @@ pub fn run(dir: &DataDir, cmd: ShareCmd) -> anyhow::Result<()> {
             {
                 println!(
                     "\nIf {key} is the server's key (ask its administrator), trust it with:\n  daemun share trust {name} {key}"
+                );
+            }
+            if let Some(cert) = &report.certificate {
+                println!(
+                    "\nIf {cert} is the server's certificate (ask its administrator), trust it with:\n  daemun share trust {name} {cert}"
                 );
             }
             if !report.ok {

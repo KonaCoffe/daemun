@@ -5,12 +5,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
-use daemun_core::admins::validate_password;
-use daemun_core::config::{Config, InstallSettings, WEB_OFF, check_port, check_web_listen};
-use daemun_core::users::validate_name;
+use daemun_core::config::{
+    Config, InstallSettings, WEB_OFF, check_port, check_remote, check_web_listen, remote_is_any,
+};
 use egui::{Color32, FontFamily, RichText, Ui, vec2};
 
-use crate::install::{self, Action, Found, NewAdmin, Outcome, Stage, VERSION};
+use crate::install::{self, Action, FirstAdmin, Found, Outcome, Stage, VERSION};
 use crate::text::{EN, KO, Text};
 use crate::window;
 
@@ -32,7 +32,6 @@ enum Page {
     Choose,
     Server,
     Console,
-    Admin,
     Review,
     Installing,
     Done,
@@ -53,6 +52,8 @@ enum Choice {
 #[derive(Clone, PartialEq)]
 struct Form {
     port: String,
+    /// `[firewall].remote`: who may connect.
+    remote: String,
     web_on: bool,
     web_port: String,
     web_open: bool,
@@ -73,6 +74,7 @@ impl Form {
         };
         Self {
             port: cfg.server.port.to_string(),
+            remote: cfg.firewall.remote.clone(),
             web_on: cfg.web.enabled,
             web_port: web.port().to_string(),
             web_open: !web.ip().is_loopback(),
@@ -123,6 +125,7 @@ impl Form {
             web: Some(self.web()),
             tls_cert: tls.then(|| self.cert.trim().into()),
             tls_key: tls.then(|| self.key.trim().into()),
+            remote: Some(self.remote.clone()),
         }
     }
 }
@@ -140,12 +143,7 @@ struct App {
     /// The form as the settings stand: a change writes only what differs.
     start: Form,
     choice: Choice,
-    admins: Vec<String>,
-    add_admin: bool,
-    admin_name: String,
-    password: String,
-    password_again: String,
-    terminal: bool,
+    first_admin: FirstAdmin,
     /// The port last tried, and whether it was taken.
     port_busy: (String, bool),
     result: Option<Receiver<Result<Outcome, String>>>,
@@ -300,7 +298,6 @@ impl App {
             Found::Newer(v) => Page::Newer(v.clone()),
             Found::Manual => Page::Manual,
         };
-        let admins = install::admins();
         let korean = ui_language() == 0x12; // LANG_KOREAN
         #[allow(unused_mut)]
         let mut app = Self {
@@ -313,12 +310,7 @@ impl App {
             start: form.clone(),
             form,
             choice: Choice::Keep,
-            add_admin: admins.is_empty(),
-            admins,
-            admin_name: "admin".into(),
-            password: String::new(),
-            password_again: String::new(),
-            terminal: false,
+            first_admin: FirstAdmin::NotNeeded,
             port_busy: Default::default(),
             result: None,
             mark: {
@@ -354,8 +346,9 @@ impl App {
     }
 
     fn server_ok(&mut self) -> bool {
+        let remote = !self.config.firewall.manage || check_remote(&self.form.remote).is_ok();
         match self.form.port() {
-            Some(p) => !self.taken(p, self.config.server.port),
+            Some(p) => remote && !self.taken(p, self.config.server.port),
             None => false,
         }
     }
@@ -377,22 +370,6 @@ impl App {
         f.web_port().is_some() && f.web_port() != f.port() && tls && self.result_config().is_ok()
     }
 
-    fn admin_ok(&self) -> bool {
-        if !self.add_admin {
-            return true;
-        }
-        let name = self.admin_name.trim();
-        validate_name(name).is_ok()
-            && !self.admins.iter().any(|a| a.eq_ignore_ascii_case(name))
-            && validate_password(&self.password).is_ok()
-            && self.password == self.password_again
-    }
-
-    /// The admin page comes only with the console on.
-    fn asks_admin(&self) -> bool {
-        self.form.web_on
-    }
-
     /// The MSI's public properties for this run.
     fn properties(&self) -> Vec<(&'static str, String)> {
         let mut p = Vec::new();
@@ -404,6 +381,11 @@ impl App {
         let (f, s) = (&self.form, &self.start);
         if new || f.port != s.port {
             p.push(("DAEMUN_PORT", f.port.trim().to_string()));
+        }
+        if (new || f.remote != s.remote)
+            && let Ok(remote) = check_remote(&f.remote)
+        {
+            p.push(("DAEMUN_REMOTE", remote));
         }
         if new || f.web() != s.web() {
             p.push(("DAEMUN_WEB", f.web()));
@@ -418,20 +400,12 @@ impl App {
         p
     }
 
-    fn new_admin(&self) -> Option<NewAdmin> {
-        (self.choice != Choice::Remove && self.asks_admin() && self.add_admin).then(|| NewAdmin {
-            name: self.admin_name.trim().to_string(),
-            password: self.password.clone(),
-            terminal: self.terminal,
-        })
-    }
-
     fn start_install(&mut self, ctx: &egui::Context) {
         let action = match self.choice {
             Choice::Remove => Action::Remove,
             _ => Action::Install {
                 properties: self.properties(),
-                admin: self.new_admin(),
+                console: self.config_after().web.enabled,
             },
         };
         let (tx, rx) = channel();
@@ -506,6 +480,16 @@ impl App {
         }
         ui.add_space(12.0);
         if self.config.firewall.manage {
+            field(ui, t.remote);
+            let width = ui.available_width();
+            input(ui, &mut self.form.remote, width, false);
+            if check_remote(&self.form.remote).is_err() {
+                bad(ui, t.remote_bad);
+            } else if remote_is_any(&self.form.remote) {
+                bad(ui, t.remote_any);
+            }
+            note(ui, t.remote_note, INK_SOFT);
+            ui.add_space(8.0);
             note(ui, t.firewall_note, INK_SOFT);
         }
     }
@@ -534,42 +518,6 @@ impl App {
         file(ui, t, t.key, &mut self.form.key);
     }
 
-    fn admin(&mut self, ui: &mut Ui) {
-        let t = self.t;
-        title(ui, t.admin);
-        if !self.admins.is_empty() {
-            note(
-                ui,
-                &format!("{} ({})", t.admins_kept, self.admins.join(", ")),
-                INK_SOFT,
-            );
-            ui.checkbox(&mut self.add_admin, t.add_admin);
-            if !self.add_admin {
-                return;
-            }
-        }
-        field(ui, t.admin_name);
-        input(ui, &mut self.admin_name, 240.0, false);
-        let name = self.admin_name.trim();
-        if validate_name(name).is_err() {
-            bad(ui, t.admin_name_bad);
-        } else if self.admins.iter().any(|a| a.eq_ignore_ascii_case(name)) {
-            bad(ui, t.admin_exists);
-        }
-        field(ui, t.password);
-        input(ui, &mut self.password, 240.0, true);
-        if !self.password.is_empty() && validate_password(&self.password).is_err() {
-            bad(ui, t.password_short);
-        }
-        field(ui, t.password_again);
-        input(ui, &mut self.password_again, 240.0, true);
-        if !self.password_again.is_empty() && self.password != self.password_again {
-            bad(ui, t.password_differs);
-        }
-        ui.add_space(8.0);
-        ui.checkbox(&mut self.terminal, t.terminal);
-    }
-
     fn review(&mut self, ui: &mut Ui) {
         let t = self.t;
         title(ui, t.review);
@@ -580,10 +528,6 @@ impl App {
         } else {
             cfg.web.listen.clone()
         };
-        let admin = match self.new_admin() {
-            Some(a) => a.name,
-            None => t.admin_none.into(),
-        };
         let mut rows = vec![
             (t.program, install::program_dir().display().to_string()),
             (t.data, install::data_dir().path().display().to_string()),
@@ -593,9 +537,11 @@ impl App {
             rows.push((t.port, t.keep_config.into()));
         } else {
             rows.push((t.port, cfg.server.port.to_string()));
+            if cfg.firewall.manage {
+                rows.push((t.remote, cfg.firewall.remote.replace(',', ", ")));
+            }
             rows.push((t.console, web));
         }
-        rows.push((t.admin, admin));
         for (name, value) in rows {
             field(ui, name);
             note(ui, &value, INK_SOFT);
@@ -611,11 +557,11 @@ impl App {
         });
         ui.add_space(28.0);
         let t = self.t;
-        let mut steps = vec![(Page::Server, t.server), (Page::Console, t.console)];
-        if self.asks_admin() {
-            steps.push((Page::Admin, t.admin));
-        }
-        steps.push((Page::Review, t.review));
+        let steps = [
+            (Page::Server, t.server),
+            (Page::Console, t.console),
+            (Page::Review, t.review),
+        ];
         if self.choice != Choice::Keep || self.found == Found::Nothing {
             for (page, name) in steps {
                 let color = if page == self.page {
@@ -657,7 +603,6 @@ impl App {
             Page::Choose => self.choose(ui),
             Page::Server => self.server(ui),
             Page::Console => self.console(ui),
-            Page::Admin => self.admin(ui),
             Page::Review => self.review(ui),
             Page::Installing => {
                 ui.add_space(90.0);
@@ -667,15 +612,13 @@ impl App {
                     match now.stage {
                         Stage::Installing => t.installing,
                         Stage::Removing => t.removing,
-                        Stage::Admin => t.adding_admin,
                         Stage::Starting => t.starting,
                     },
                 );
                 let (from, to) = match now.stage {
                     Stage::Installing => (0.0, 0.8),
                     Stage::Removing => (0.0, 1.0),
-                    Stage::Admin => (0.8, 0.85),
-                    Stage::Starting => (0.85, 1.0),
+                    Stage::Starting => (0.8, 1.0),
                 };
                 progress_bar(ui, from + (to - from) * now.done);
                 ui.ctx()
@@ -692,7 +635,7 @@ impl App {
                 );
             }
             Page::Done => {
-                ui.add_space(50.0);
+                ui.add_space(24.0);
                 title(ui, t.done);
                 let cfg = self.config_after();
                 if cfg.web.enabled {
@@ -702,6 +645,20 @@ impl App {
                             .monospace()
                             .color(GUNCHUNG),
                     );
+                }
+                match &self.first_admin {
+                    FirstAdmin::Code(code) => {
+                        field(ui, t.done_code);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(code).monospace().size(20.0).color(INK));
+                            if ui.button(t.copy).clicked() {
+                                ui.ctx().copy_text(code.clone());
+                            }
+                        });
+                        note(ui, t.done_code_note, INK_SOFT);
+                    }
+                    FirstAdmin::NoCode => note(ui, t.done_no_code, SEOKGANJU),
+                    FirstAdmin::NotNeeded => {}
                 }
                 field(ui, t.done_sftp);
                 ui.label(
@@ -720,15 +677,6 @@ impl App {
         }
     }
 
-    /// The page after the console settings.
-    fn after_console(&self) -> Page {
-        if self.asks_admin() {
-            Page::Admin
-        } else {
-            Page::Review
-        }
-    }
-
     fn footer(&mut self, ui: &mut Ui) {
         let t = self.t;
         let ctx = ui.ctx().clone();
@@ -736,12 +684,7 @@ impl App {
         ui.horizontal_centered(|ui| {
             let cancellable = matches!(
                 self.page,
-                Page::Welcome
-                    | Page::Choose
-                    | Page::Server
-                    | Page::Console
-                    | Page::Admin
-                    | Page::Review
+                Page::Welcome | Page::Choose | Page::Server | Page::Console | Page::Review
             );
             let cancel = egui::Button::new(RichText::new(t.cancel).color(INK_SOFT)).frame(false);
             if cancellable && ui.add(cancel).clicked() {
@@ -763,8 +706,6 @@ impl App {
                                 _ => t.install,
                             };
                             if primary(ui, label, true) {
-                                // Existing settings, and no admin unless none exists.
-                                self.add_admin = false;
                                 self.start_install(&ctx);
                             }
                         }
@@ -796,18 +737,10 @@ impl App {
                     }
                     Page::Console => {
                         if primary(ui, t.next, self.console_ok()) {
-                            self.page = self.after_console();
-                        }
-                        if plain(ui, t.back) {
-                            self.page = Page::Server;
-                        }
-                    }
-                    Page::Admin => {
-                        if primary(ui, t.next, self.admin_ok()) {
                             self.page = Page::Review;
                         }
                         if plain(ui, t.back) {
-                            self.page = Page::Console;
+                            self.page = Page::Server;
                         }
                     }
                     Page::Review => {
@@ -815,11 +748,7 @@ impl App {
                             self.start_install(&ctx);
                         }
                         if plain(ui, t.back) {
-                            self.page = if self.asks_admin() {
-                                Page::Admin
-                            } else {
-                                Page::Console
-                            };
+                            self.page = Page::Console;
                         }
                     }
                     Page::Installing => {}
@@ -868,15 +797,12 @@ impl App {
         let ctx = ui.ctx().clone();
         if let Some(result) = self.result.as_ref().and_then(|r| r.try_recv().ok()) {
             self.result = None;
-            // The password is not needed any more.
-            self.password.clear();
-            self.password_again.clear();
             self.page = match result {
-                Ok(Outcome::Installed) => Page::Done,
-                Ok(Outcome::NotStarted) => Page::Failed(self.t.not_started.into()),
-                Ok(Outcome::NoAdmin(why)) => {
-                    Page::Failed(format!("{}\n\n{why}", self.t.admin_failed))
+                Ok(Outcome::Installed(first)) => {
+                    self.first_admin = first;
+                    Page::Done
                 }
+                Ok(Outcome::NotStarted) => Page::Failed(self.t.not_started.into()),
                 Ok(Outcome::Removed) => Page::Removed,
                 Err(why) => Page::Failed(why),
             };
@@ -925,7 +851,6 @@ impl App {
         self.page = match std::env::var("DAEMUN_SETUP_PAGE").as_deref() {
             Ok("server") => Page::Server,
             Ok("console") => Page::Console,
-            Ok("admin") => Page::Admin,
             Ok("review") => Page::Review,
             Ok("choose") => {
                 self.found = Found::Same;
@@ -933,7 +858,10 @@ impl App {
             }
             Ok("manual") => Page::Manual,
             Ok("installing") => Page::Installing,
-            Ok("done") => Page::Done,
+            Ok("done") => {
+                self.first_admin = FirstAdmin::Code("7K3M-Q9TD-2XWB-HN5R".into());
+                Page::Done
+            }
             _ => return,
         };
     }

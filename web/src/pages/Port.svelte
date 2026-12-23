@@ -3,6 +3,7 @@
   import { app, onPortStep } from "../state.svelte";
   import { firewallText } from "../lib/firewall";
   import { say } from "../lib/toast.svelte";
+  import FirewallForm from "../lib/FirewallForm.svelte";
   import ErrorBox from "../lib/ErrorBox.svelte";
   import Icon from "../lib/Icon.svelte";
   import { isWindows, port22Hint } from "../lib/platform";
@@ -123,6 +124,7 @@
     <p class="mt-m">
       <button type="button" class="btn btn-quiet" disabled={fwBusy} onclick={sync}><Icon name="firewall" />{t("규칙 다시 맞추기")}</button>
     </p>
+    <FirewallForm onchanged={() => (fwOverride = null)} />
   {/if}
   <ErrorBox error={fwError} />
 </section>

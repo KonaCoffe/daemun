@@ -31,7 +31,7 @@ impl ShareKind {
             ShareKind::Local { path } => path.display().to_string(),
             ShareKind::Ftp(f) => {
                 let scheme = match f.tls {
-                    FtpTls::None => "ftp",
+                    FtpTls::None | FtpTls::ExplicitIfAvailable => "ftp",
                     FtpTls::Explicit => "ftpes",
                     FtpTls::Implicit => "ftps",
                 };
@@ -101,17 +101,26 @@ impl ShareKind {
         }
     }
 
-    /// Sets the trusted host key of an SFTP share.
+    /// Trusts a fingerprint: the host key of an SFTP share, or the certificate of an FTPS
+    /// share, which replaces its `ca` (a share has one or the other).
     pub fn trust(&mut self, fingerprint: &str) -> anyhow::Result<()> {
-        let ShareKind::Sftp(f) = self else {
-            bail!("only SFTP shares have a host key");
-        };
+        let fingerprint = fingerprint.trim();
+        if fingerprint.is_empty() {
+            bail!("give the fingerprint `share test` showed");
+        }
         let mut table = toml::Table::new();
-        table.insert(
-            "host_key".into(),
-            toml::Value::String(fingerprint.trim().into()),
-        );
-        f.0 = f.with(&table).map_err(anyhow::Error::msg)?.0;
+        match self {
+            ShareKind::Sftp(f) => {
+                table.insert("host_key".into(), fingerprint.into());
+                f.0 = f.with(&table).map_err(anyhow::Error::msg)?.0;
+            }
+            ShareKind::Ftp(f) => {
+                table.insert("pin_sha256".into(), fingerprint.into());
+                table.insert("ca".into(), "".into());
+                f.0 = f.with(&table).map_err(anyhow::Error::msg)?.0;
+            }
+            _ => bail!("only SFTP and FTPS shares have a key or certificate to trust"),
+        }
         Ok(())
     }
 

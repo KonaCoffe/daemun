@@ -14,7 +14,7 @@
 |---|---|
 | 제품명 | **Daemun** — '대문'(집과 곳간으로 들어가는 정문)이면서 영어로는 *daemon*으로 읽힘. 인증을 거쳐야 들어오는 SSH 서버이자 백그라운드 서비스라는 두 뜻을 함께 담음 |
 | 곳간 | `goatgan` — 파일이 쌓이는 창고, Daemun은 그 창고의 정문 |
-| 실행 파일 | `daemun.exe` 하나 (서버 + CLI + 서비스 + 내장 웹 UI). 다른 서버에 두는 `daemun-agent.exe`(§18) |
+| 실행 파일 | `daemun.exe` 하나 (서버 + CLI + 서비스 + 내장 웹 UI). 다른 서버에 두는 `daemun-agent.exe`(§18), 단독 클라이언트 `daemun-ssh.exe`·`daemun-sftp.exe`(§27) |
 | 웹 관리 UI | `http://127.0.0.1:8022/` (SPA, 실행 파일에 내장) |
 | Windows 서비스 이름 | `Daemun` (표시 이름: `Daemun SSH/SFTP Server`) |
 | 서비스 계정 | `LocalSystem` 하나 (선택지 없음, §3) |
@@ -80,7 +80,7 @@
 - **실행 파일은 하나**다. 웹 UI 정적 파일(HTML/JS/CSS)은 빌드할 때 `daemun.exe` 안에 넣는다. 설치나 외부 런타임(Node, IIS)이 필요 없다.
 - 관리 기능은 **`AdminService` 한 곳**에만 구현한다. 웹 API(`/api/v1`)와 CLI용 파이프는 이 서비스를 부르는 얇은 어댑터다. 그래서 웹과 CLI가 할 수 있는 일이 대부분 같다.
 - 설정과 계정 파일의 **쓰기 주체는 하나**(실행 중인 서버)다. 서버가 꺼져 있을 때만 CLI가 파일을 직접 고친다(오프라인 모드).
-- 서비스 계정은 **LocalSystem 하나**다. 웹 UI에서 포트를 바꿀 때 방화벽까지 처리하려면 관리자 권한이 필요하기 때문이다. Windows 가상 계정(`NT SERVICE\Daemun`) 옵션은 두지 않는다. SFTP 계정은 Windows 계정이 아니므로 계정별 접근 제어(홈 감옥, `rwdm` 권한)는 Daemun이 직접 하고, 경로 방어는 Vfs 검사(§8.3)에 달려 있다.
+- 서비스 계정은 **LocalSystem 하나**다. 까닭과 줄인 권한은 §6에 있다. SFTP 계정은 Windows 계정이 아니므로 계정별 접근 제어(홈 감옥, `rwdm` 권한)는 Daemun이 직접 하고, 경로 방어는 Vfs 검사(§8.3)에 달려 있다.
 
 ---
 
@@ -98,7 +98,8 @@ daemun/                       # 저장소 루트
 │  ├─ daemun-server/         # russh / russh-sftp 핸들러, ListenerManager, AdminService, ControlServer, fs, remote, shell, terminal
 │  ├─ daemun-web/            # axum 웹 서버: /api/v1, SSE, WebSocket 터미널, 관리자 로그인, 내장 SPA 제공
 │  ├─ daemun/                # bin: daemun.exe (CLI + run + service + update)
-│  └─ daemun-agent/          # bin: daemun-agent.exe (§18)
+│  ├─ daemun-agent/          # bin: daemun-agent.exe (§18)
+│  └─ daemun-client/         # bin: daemun-ssh.exe, daemun-sftp.exe (§27)
 ├─ web/                      # SPA 소스 (Svelte + Vite) → web/dist 를 daemun-web이 내장
 └─ packaging/
    ├─ about.toml, about.hbs  # cargo-about 고지 템플릿
@@ -135,8 +136,9 @@ daemun/                       # 저장소 루트
 
 | 영역 | 결정 |
 |---|---|
-| 암호 | russh 기본 우선순위: `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes*-ctr`. MAC은 HMAC-SHA2. 모두 CPU 연산 |
-| 키 교환 | `curve25519-sha256` 우선, ECDH(nistp) 호환용 |
+| 암호 | 우선순위: `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes*-ctr`. MAC은 HMAC-SHA2. 모두 CPU 연산 |
+| 키 교환 | `curve25519-sha256`만 |
+| 제안 목록 | 서버, SFTP 중계, 에이전트가 모두 `daemun_server::ALGORITHMS`를 쓴다. russh의 기본 목록은 함께 빌드한 크레이트가 켠 feature(단독 클라이언트, §27.3)에 따라 달라지므로 쓰지 않는다. `daemun-client/tests/server_offers.rs`가 목록을 지킨다 |
 | 호스트 키 | Ed25519 하나 |
 | 비밀번호 해시 | Argon2id `m=19 MiB, t=2, p=1` (OWASP 권장선). **동시 해시 연산 수를 세마포어로 제한**(기본 `코어 수 / 2`) — 로그인 폭주가 CPU를 다 먹지 않게 |
 | 파일 I/O | `tokio::fs` (내부적으로 blocking pool). 요청당 읽기 최대 256 KiB, SFTP 패킷 최대 크기는 russh-sftp 기본값 사용 |
@@ -158,12 +160,14 @@ daemun service update <exe> --sha256 <hex> [--allow-downgrade] | --rollback | --
 daemun status                                         # 포트, 세션 수, 대문, 버전, 마지막 업데이트
 daemun port get
 daemun port set <PORT>    [--no-firewall]             # 런타임 포트 변경 + 방화벽 확인
+daemun firewall set [--remote <LIST|any|private>] [--manage true|false]   # §10
 daemun firewall sync|remove                           # 규칙을 현재 설정에 맞춤 (멱등) / 제거
 daemun gate open|close                                # §15.1
 
-daemun user add <NAME>    --home <DIR> [--perm rwdm] [--quota <크기>] [--shell] [--password-stdin]
-daemun user set <NAME>    [--home ..] [--perm ..] [--quota ..] [--shell true|false] [--agents a,b]
+daemun user add <NAME>    --home <DIR> [--perm rwdm] [--quota <크기>] [--shell] [--key <FILE>] [--key-only] [--password-stdin]
+daemun user set <NAME>    [--home ..] [--perm ..] [--quota ..] [--shell true|false] [--agents a,b] [--key-only true|false]
 daemun user passwd|del|enable|disable <NAME>
+daemun user key list|add|del <NAME> ...               # SSH 공개 키 (§8.2)
 daemun user list
 daemun user mount list|add|set|del|import|export ...  # §16.11, §23
 
@@ -174,10 +178,13 @@ daemun log tail [-f] ... | daemun log level ...       # §21
 daemun session list
 daemun session kick <ID>
 
-daemun admin add <NAME>   [--terminal] [--password-stdin]   # 웹 UI 관리자 계정
-daemun admin set|passwd|del <NAME>
+daemun admin setup-code                               # 첫 관리자를 만들 일회용 코드 (§12.4)
+daemun admin add <NAME>   [--server] [--terminal] [--password-stdin]   # 웹 UI 관리자 계정
+daemun admin set <NAME>   [--server true|false] [--terminal true|false]
+daemun admin passwd|del <NAME>
 daemun admin list
 daemun admin url                                      # 웹 UI 주소 출력
+daemun web terminal       [on|off]                    # 웹 터미널 (§24, 기본 꺼짐)
 
 daemun hostkey                                        # SHA256 지문 출력
 daemun agent add|list|del|rekey|update ...            # §18
@@ -186,6 +193,15 @@ daemun agent add|list|del|rekey|update ...            # §18
 - 모든 관리 명령은 먼저 파이프로 실행 중인 서버에 요청한다. 파이프가 없으면(서버 꺼짐) 설정 파일을 직접 고치는 **오프라인 모드**로 처리하고 그 사실을 출력한다.
 - 비밀번호는 인자로 받지 않는다(명령 기록·프로세스 목록 노출 방지). 대화형 입력(`rpassword`) 또는 `--password-stdin`.
 - 관리자 권한이 필요한 명령(`service *`, `port set`, `firewall *`, `user add --home`의 ACL 부여)은 권한 상승 여부를 확인하고, 없으면 명확한 오류를 낸다.
+- 웹 콘솔에서 할 수 없는 것은 둘이다: `run`과 `service *`(콘솔을 제공하는 서비스 자신을 설치·중지·교체한다), `admin setup-code`(서버를 관리할 수 있음을 증명하는 코드라 서버에서만 만든다). 나머지는 CLI와 콘솔이 모두 한다.
+
+**서비스 계정이 LocalSystem인 까닭**: 다음이 모두 되려면 관리자 수준의 계정이 있어야 한다.
+- 실행 중에 Windows 방화벽 규칙을 만들고 고친다(§10).
+- 서비스 자신을 멈추고 `Program Files`의 exe를 바꾼다(셀프 업데이트, §22).
+- 관리자가 고른 어느 폴더든 홈이나 공유 폴더로 쓴다. 가상 계정(`NT SERVICE\Daemun`)이면 폴더마다 ACL을 고쳐야 하고, 이미 설치한 서버의 홈이 열리지 않는다.
+- 도메인에서는 컴퓨터 계정으로 SMB 공유에 붙는다(§16.5).
+
+그래서 계정은 그대로 두고 토큰을 줄인다. 서비스(에이전트도)는 시작하면 쓰지 않는 특권을 토큰에서 **지운다**(`daemun-core/src/privileges.rs`, `SE_PRIVILEGE_REMOVED`라 되살릴 수 없다). 남기는 것은 `SeChangeNotify`, `SeCreateGlobal`, `SeCreateSymbolicLink`, `SeImpersonate`, `SeShutdown`뿐이고, `SeDebug`, `SeLoadDriver`, `SeTcb`, `SeBackup`, `SeRestore`, `SeTakeOwnership` 등은 없다. 셸, 웹 터미널, 업데이트 도우미도 이 토큰을 물려받는다. 지우지 못하면 경고를 남기고 계속 뜬다. **남는 위험**: LocalSystem은 여전히 `Administrators`에 속해 서비스를 등록하거나 고칠 수 있으므로, 이것은 피해를 줄이는 조치이지 `shell`·웹 터미널 권한을 안전하게 만드는 경계가 아니다(§13).
 
 ---
 
@@ -210,9 +226,9 @@ ACL: `SYSTEM`, `Administrators` 모든 권한 / 그 외 접근 없음(`D:P(A;OIC
 
 **보관** (`daemun-server/src/retention.rs`): 감사 기록은 `audit/audit-YYYY-MM-DD.jsonl`, UTC 하루에 한 파일이다. 서버 로그는 `logs/daemun.YYYY-MM-DD.log`로 시작해, 파일이 `log_file_max_mb`를 넘으려 하면 같은 날의 `daemun.YYYY-MM-DD.1.log`, `.2.log` …로 이어 쓴다. 한 줄(이벤트 하나)은 나뉘지 않는다. 다시 시작하면 오늘의 마지막 파일에 이어 쓴다. 이 이름 꼴만 다루고 `restart.log`·`update.log`는 건드리지 않는다.
 - 자동: 서버가 시작할 때, 그 뒤 매시간, 보관 설정을 바꿨을 때 `[retention]`대로 정리한다. 먼저 `*_days`보다 오래된 날의 파일을 지우고(오늘 파일은 남긴다), 이어서 모두 합친 크기가 `*_max_mb`를 넘으면 가장 오래된 파일부터 지운다. 크기 기준에서는 가장 새 파일(지금 쓰는 파일)만 남기므로, 디버그 수준으로 하루 만에 많이 쌓여도 오늘의 앞쪽 파일부터 지워져 전체가 `log_max_mb` 안에 머문다. 0은 제한 없음. 실제로 지운 것이 있을 때만 감사 기록 `log-prune`(peer `retention`)을 남긴다.
-- 실행 중 변경: CLI `daemun log retention [--audit-days N] [--audit-max-mb N] [--log-days N] [--log-max-mb N] [--log-file-max-mb N]`, 웹 `GET/PUT /api/v1/logs/retention`과 **설정 › 로그 보관**. `config.toml`에 저장하고, 파일 크기는 다음 줄부터, 정리는 바로 새 기준을 따른다. 서버가 멈춰 있으면 CLI가 파일만 고친다. `log_file_max_mb`는 `log_max_mb`보다 클 수 없다. 보관을 줄이면 감사 기록이 지워질 수 있으므로 웹에서는 터미널 권한 관리자만 바꿀 수 있고, 감사 기록 `retention-set`이 남는다.
+- 실행 중 변경: CLI `daemun log retention [--audit-days N] [--audit-max-mb N] [--log-days N] [--log-max-mb N] [--log-file-max-mb N]`, 웹 `GET/PUT /api/v1/logs/retention`과 **설정 › 로그 보관**. `config.toml`에 저장하고, 파일 크기는 다음 줄부터, 정리는 바로 새 기준을 따른다. 서버가 멈춰 있으면 CLI가 파일만 고친다. `log_file_max_mb`는 `log_max_mb`보다 클 수 없다. 보관을 줄이면 감사 기록이 지워질 수 있으므로 웹에서는 서버 관리자(§12.4)만 바꿀 수 있고, 감사 기록 `retention-set`이 남는다.
 - 감사 기록 항목의 `target`·`detail`은 4KB, `action`은 128바이트에서 자른다.
-- 수동: CLI `daemun log usage`, `daemun log prune {audit|server} --keep-days N`(서버가 멈춰 있으면 파일을 직접 다룬다), 웹 `GET /api/v1/logs/storage`, `POST /api/v1/logs/prune {kind, keep_days}`와 감사 기록·서버 로그 화면의 "보관" 영역. `keep_days`는 1 이상(오늘 포함 N일 남김). 감사 기록을 지우는 것은 흔적을 지우는 일이므로 웹에서는 터미널 권한 관리자만 할 수 있고, 언제나 감사 기록 `log-prune`이 오늘 파일에 남는다.
+- 수동: CLI `daemun log usage`, `daemun log prune {audit|server} --keep-days N`(서버가 멈춰 있으면 파일을 직접 다룬다), 웹 `GET /api/v1/logs/storage`, `POST /api/v1/logs/prune {kind, keep_days}`와 감사 기록·서버 로그 화면의 "보관" 영역. `keep_days`는 1 이상(오늘 포함 N일 남김). 감사 기록을 지우는 것은 흔적을 지우는 일이므로 웹에서는 서버 관리자(§12.4)만 할 수 있고, 언제나 감사 기록 `log-prune`이 오늘 파일에 남는다.
 - 조회: 감사 기록 조회(`AuditLog::query`)는 날짜 파일을 뒤에서부터 64KB씩 읽어 최신 항목부터 돌려주고, `limit`(기본 500, 최대 5,000)에 차거나 `from`보다 이른 항목을 만나면 멈춘다. 메모리는 돌려주는 항목만큼만 쓰고, 64KB가 넘는 줄은 읽지 않고 건너뛴다.
 
 - 서비스 설치 때만이 아니라 **폴더에 무언가를 쓰는 모든 경로가 쓰기 전에** 잠근다(`acl::secure_data_dir`): `daemun run`, `user`·`share`·`port`·`firewall`·`admin`(서버가 없으면 파일을 직접 고친다), `hostkey`, 서비스 시작, 에이전트의 `enroll`·`run`·서비스 시작. 없으면 만든다. `ProgramData`는 `Users`에게 읽기와 만들기를 물려주므로, 잠그기 전에 쓰면 호스트 키와 계정 파일을 다른 사용자가 읽을 수 있다.
@@ -231,7 +247,7 @@ max_connections_per_ip = 32     # 한 주소의 동시 연결, 0이면 제한 �
 login_timeout_secs     = 60     # 이 안에 로그인하지 않으면 끊음
 
 [auth]
-max_attempts_per_conn = 3
+max_attempts_per_conn = 3       # 연결 하나가 틀릴 수 있는 비밀번호 수 (§15.2)
 max_failures_per_ip   = 20      # 창 안에 이만큼 실패한 주소는 창이 지날 때까지 거부, 0이면 끔
 failure_window_secs   = 600
 hash_concurrency      = 0       # 0 = 코어 수 / 2
@@ -239,14 +255,16 @@ hash_concurrency      = 0       # 0 = 코어 수 / 2
 [firewall]
 manage    = true
 rule_name = "Daemun SSH"
-remote    = "any"               # 예: "10.0.0.0/8,192.168.0.0/16"
+remote    = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10"   # 기본은 사설 IP 대역. 모두 허용은 "any" (§10)
 
 [web]
 enabled  = true
-listen   = "127.0.0.1:8022"     # 기본은 로컬만. 외부에 열려면 tls_cert, tls_key 필수
+listen   = "127.0.0.1:8022"     # 기본은 로컬만. 외부에 열려면 tls_cert, tls_key 또는 allow_http 필요
 # tls_cert = 'C:\certs\web.pem'
 # tls_key  = 'C:\certs\web.key'
+allow_http = false              # true면 인증서 없이 HTTP로 외부에 여는 것을 허용 (§12.4)
 session_ttl_secs = 28800
+terminal = false                # 웹 터미널 (§24)
 
 [retention]                     # §7.1 보관. 0이면 제한 없음
 audit_days     = 365
@@ -268,6 +286,8 @@ enabled   = true
 shell     = true          # 선택, §17
 quota     = "10GB"        # 선택, §16.10
 agents    = ["srv01"]     # 선택, §18.5
+keys      = ["ssh-ed25519 AAAA... alice@pc"]   # 선택, SSH 공개 키 (§8.2)
+key_only  = true          # 선택, 비밀번호 로그인을 받지 않음
 
 [[user.mount]]            # 선택, §16.2
 path  = "/공용"
@@ -276,6 +296,8 @@ perm  = "r"
 ```
 쓰기는 **임시 파일에 쓴 뒤 이름 바꾸기로 원자적 교체**. 서버는 메모리에 `RwLock<Arc<UserDb>>`로 들고 있다가 변경 시 통째로 교체한다.
 
+**비밀번호 규칙** (SFTP 계정과 웹 관리자, `users::validate_password`): 10자 이상, 대문자·소문자·숫자·그 밖의 글자 가운데 두 가지 이상, 서로 다른 글자 5개 이상, 계정 이름(3자 이상일 때)을 포함하지 않음. 새로 정할 때만 본다. 이미 저장된 비밀번호는 그대로 쓸 수 있다. 정기 교체는 강제하지 않는다.
+
 ---
 
 ## 8. SSH / SFTP 계층
@@ -283,15 +305,16 @@ perm  = "r"
 ### 8.1 접속 흐름
 ```
 TCP accept ─▶ 대문 확인(§15.1) ─▶ russh::server::run_stream
-   ─▶ auth_password ─▶ (세마포어) Argon2id 검증
+   ─▶ auth_password ─▶ (세마포어) Argon2id 검증, 또는 auth_publickey
    ─▶ channel_open_session ─▶ subsystem_request("sftp")
    ─▶ russh_sftp::server::run(channel.into_stream(), SftpHandler{ fs })
 ```
 
 ### 8.2 SSH 핸들러
 - `auth_password`: 해시 세마포어를 얻은 뒤 `spawn_blocking`으로 검증한다. 없는 사용자도 더미 해시로 검증해 응답 시간을 같게 한다(계정 존재 여부 노출 방지). 거절할 때마다 russh가 1초 기다린다(`auth_rejection_time`).
-- `auth_publickey`: `agent:<이름>` 계정(에이전트 터널, §18)에만 받는다. 일반 계정은 비밀번호만 쓴다.
+- `auth_publickey`: 계정에 등록한 공개 키(`users.toml`의 `keys`)와 `agent:<이름>` 계정(에이전트 터널, §18)의 키를 받는다. Ed25519, ECDSA(P-256/384/521), 2048비트 이상 RSA만 등록할 수 있고 계정마다 64개까지다. `authorized_keys`의 옵션(`command=` 등)은 지원하지 않으므로 옵션이 있는 줄은 거부한다. `key_only`면 비밀번호를 틀린 것과 똑같이 거부하고, 키가 하나도 없으면 켤 수 없다. 키를 빼거나 `key_only`를 켜면 그 계정의 세션을 끊는다.
 - `subsystem_request("sftp")`: 인증된 계정의 마운트 테이블(`fs::UserFs`)로 SFTP 핸들러를 띄운다.
+- SFTP 채널의 요청은 4 MiB까지 미리 읽어 둔다(`read_ahead.rs`). russh는 연결 하나를 루프 하나로 읽으므로, 답을 보내려고 클라이언트의 창이 열리기를 기다리는 동안 요청 큐가 차면 창을 여는 메시지도 읽지 못해 전송이 멈춘다. 클라이언트가 EOF를 보내면 `exit-status` 0을 보내고 닫는다. 없으면 OpenSSH `scp`가 실패로 끝난다.
 - `shell_request` / `exec_request`: `shell` 권한이 있는 계정만 (§17).
 - SSH keepalive는 보내지 않는다. russh가 인증 전에도 보내면 비밀번호를 기다리는 OpenSSH 클라이언트가 연결을 끊기 때문이다. 죽은 연결은 TCP keepalive(60초)로 찾는다.
 
@@ -382,7 +405,7 @@ AdminService (서버 프로세스 안에서 순서대로 실행)
 | ServiceName | 서비스 모드일 때 `Daemun` (이 서비스 SID일 때만 허용) |
 | Protocol | TCP (6) |
 | LocalPorts | `*` (모든 포트: 프로세스가 듣는 포트만 의미가 있음). 포트를 지정한 옛 규칙은 다음 동기화 때 `*`로 넓힌다 |
-| RemoteAddresses | 설정값 (`any` 기본) |
+| RemoteAddresses | `[firewall].remote` (기본은 사설 IP 대역) |
 | Direction / Action | Inbound / Allow |
 | Profiles | 모든 프로필 |
 
@@ -393,6 +416,10 @@ AdminService (서버 프로세스 안에서 순서대로 실행)
 - 서비스 시작 시 규칙을 자동으로 맞춘다 (exe 경로가 바뀐 경우 포함).
 - 단독 실행(`daemun run`)을 관리자 권한 없이 하면 방화벽 권한이 없다. 이때는 방화벽 단계를 건너뛰고, 웹 UI에 "관리자 PowerShell에서 `daemun firewall sync` 실행 필요"를 표시한다.
 - 그룹 정책(GPO)이 로컬 규칙을 무시하는 환경이면 `INetFwPolicy2::LocalPolicyModifyState`로 감지해 경고한다.
+
+- **허용 주소**: 새로 설치하면 `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, `fe80::/10`에서만 들어올 수 있다. 규칙이 프로세스에 걸리므로 SFTP와 웹 콘솔에 함께 적용된다. 이 대역 밖의 클라이언트와 에이전트(§18)는 주소를 더해야 접속한다. 0.2.0 전에 만든 `config.toml`에는 `any`가 적혀 있고, 접속을 끊지 않으려고 그대로 두되 시작할 때 경고하고 포트 화면에도 알린다.
+- **바꾸기**: `daemun firewall set`, `PUT /api/v1/firewall {remote?, manage?}`, 웹 **포트** 화면(서버 관리자만). 저장하고 규칙에 바로 적용한다. 웹에서는 지금 접속한 주소가 막히는 값을 거부한다(`firewall_shuts_you_out`). `manage = false`로 바꾸면 Daemun이 만든 규칙을 지운다. 감사 기록 `firewall-set`.
+- Linux, macOS, Docker에서는 방화벽을 관리하지 않으므로 이 값은 효과가 없다. 접속 주소는 그 환경의 방화벽으로 좁힌다.
 
 ```rust
 pub trait Firewall {
@@ -411,7 +438,7 @@ pub trait Firewall {
 - **선점 방지**: 서버는 첫 인스턴스(`FILE_FLAG_FIRST_PIPE_INSTANCE`)를 만들지 못하면 시작하지 않는다. SSH 포트보다 먼저 만든다. 다른 Daemun이 이미 돌고 있거나 다른 프로그램이 이름을 먼저 차지한 경우다.
 - CLI는 연결한 뒤 `GetNamedPipeServerProcessId`로 파이프를 연 프로세스를 찾고, 그 토큰이 SYSTEM이거나 `Administrators`가 켜진(권한 상승) 토큰이거나 CLI와 같은 계정일 때만 요청을 보낸다. 아니면 아무것도 보내지 않고 오류를 낸다. 관리자가 아닌 사용자가 이름을 먼저 차지해 비밀번호가 담긴 요청을 받는 것을 막는다.
 - 프로토콜: 요청 하나에 응답 하나인 JSON (`serde_json`).
-- 요청(`daemun_core::ipc::Request`): `Status`, `UserList`, `UserAdd`, `UserUpdate`, `UserDel`, `SessionList`, `SessionKick`, `SetPort`, `FirewallSync`, `SetGate`, `ConfigReload`, `Audit`, `ShareList`, `ShareAdd`, `ShareUpdate`, `ShareDel`, `ShareTest`, `ShareTrust`, `ShareReconnect`, `UserMounts`, `QuotaRescan`, `MountImport`, `MountExport`, `LogSince`, `LogLevel`, 에이전트 관리(§18)와 업데이트 보고(§22).
+- 요청(`daemun_core::ipc::Request`): `Status`, `UserList`, `UserAdd`, `UserUpdate`, `UserDel`, `SessionList`, `SessionKick`, `SetPort`, `FirewallSync`, `FirewallSet`, `WebTerminal`, `AdminList`, `AdminAdd`, `AdminUpdate`, `AdminDel`, `SetGate`, `ConfigReload`, `Audit`, `ShareList`, `ShareAdd`, `ShareUpdate`, `ShareDel`, `ShareTest`, `ShareTrust`, `ShareReconnect`, `UserMounts`, `QuotaRescan`, `MountImport`, `MountExport`, `LogSince`, `LogLevel`, 에이전트 관리(§18)와 업데이트 보고(§22).
 
 비밀번호는 파이프 안에서만 평문으로 오가고(로컬 전용·관리자 전용), 서버가 받자마자 해시한다.
 
@@ -429,20 +456,25 @@ pub trait Firewall {
 ### 12.2 API (`/api/v1`, JSON)
 | 메서드 | 경로 | 내용 |
 |---|---|---|
-| GET | `/auth/session` | 로그인 여부, 관리자 이름, `terminal` 권한 |
+| GET | `/auth/session` | 로그인 여부, 관리자 이름, `server` 권한, `terminal`(권한이 있고 웹 터미널이 켜짐) |
 | POST | `/auth/login`, `/auth/logout` | 관리자 로그인 (Argon2id, 실패 횟수 제한) |
 | GET | `/status` | 포트, 세션 수, 가동 시간, 대문, 호스트 키 지문, 방화벽 상태, 버전 |
 | PUT | `/port` | 런타임 포트 변경 (§9.2), 진행은 SSE |
+| POST | `/auth/setup` | 설정 코드로 첫 관리자 만들기 `{code, name, password}` (§12.4) |
+| POST | `/auth/password` | 자기 비밀번호 바꾸기 `{current, password}` |
+| GET/POST, PATCH/DELETE | `/admins`, `/admins/{name}` | 관리자 (서버 관리자만, 본문에 자기 비밀번호 `confirm`) |
 | POST | `/firewall/sync` | 방화벽 규칙 다시 맞추기 |
+| PUT | `/firewall` | 허용 주소와 관리 여부 `{remote?, manage?}` (§10) |
 | PUT | `/gate` | 대문 열기/닫기 `{open: bool}` (§15.1) |
 | GET/POST | `/users` | SFTP 사용자 목록 / 추가 |
-| PATCH/DELETE | `/users/{name}` | 비밀번호·홈·권한·활성·셸·용량 변경 / 삭제 |
+| PATCH/DELETE | `/users/{name}` | 비밀번호·키·홈·권한·활성·셸·에이전트·용량 변경 / 삭제 |
 | PUT | `/users/{name}/mounts` | 계정의 마운트 전체 교체 (§16.11) |
 | POST / GET | `/mounts/import`, `/mounts/export` | CSV 가져오기·내보내기 (§23) |
 | GET/POST, PATCH/DELETE | `/shares`, `/shares/{name}` | 공유 폴더 (§16.11) |
-| POST | `/shares/{name}/test`, `/trust`, `/reconnect` | 접속 확인, 호스트 키 신뢰, 다시 연결 |
+| POST | `/shares/{name}/test`, `/trust`, `/reconnect` | 접속 확인, 호스트 키·FTPS 인증서 신뢰(둘 다 `host_key` 필드에 지문), 다시 연결 |
 | POST | `/quota/rescan` | 용량 다시 세기 |
 | GET/POST, DELETE, POST | `/agents`, `/agents/{name}`, `/agents/{name}/rekey` | 에이전트 (§18) |
+| POST | `/agent-update` | 에이전트 업데이트 `{names, exe, sha256, allow_downgrade}`. `exe`는 이 서버의 경로 (§18.7) |
 | GET | `/sessions` | 접속 중 세션 |
 | DELETE | `/sessions/{id}` | 세션 끊기 |
 | GET | `/events` | SSE: 세션 접속·종료, 로그인 실패, 포트 전환 단계, 대문, 계정·공유 폴더 변경, 원격·에이전트 상태 |
@@ -450,24 +482,30 @@ pub trait Firewall {
 | GET | `/logs/stream` | 실시간 로그 SSE (§21) |
 | GET/PUT | `/logs/level` | 실행 중 로그 수준 |
 | GET | `/terminal`, `/terminal/targets` | 웹 터미널 WebSocket과 대상 목록 (§24) |
+| GET/PUT | `/web/terminal` | 웹 터미널 켜고 끄기 `{on, confirm}` (§24) |
 
 ### 12.3 화면
 | 화면 | 내용 |
 |---|---|
 | 대시보드 | 서버 상태, 대문 열기/닫기, 현재 포트, 세션 수, 거부된 로그인, 방화벽 규칙 상태(정상/불일치/GPO가 무시) |
-| 포트 | 포트 입력 + [적용] → 5단계 진행 표시 / [방화벽 다시 맞추기] |
-| 사용자 | 목록(이름, 홈, 권한, 셸, 용량), 추가/편집/삭제, 마운트, CSV 가져오기 |
-| 공유 폴더 | local·FTP·SFTP 공유 폴더 추가·편집(기본/고급), 접속 확인, 호스트 키 신뢰, 상태, 다시 연결 |
+| 포트 | 포트 입력 + [적용] → 5단계 진행 표시 / [방화벽 다시 맞추기], 접속을 허용할 주소, 방화벽 관리 켜고 끄기 |
+| 사용자 | 목록(이름, 홈, 권한, 셸, 키, 용량), 추가/편집/삭제, SSH 키, 닿을 수 있는 에이전트, 마운트, CSV 가져오기 |
+| 공유 폴더 | local·FTP·SFTP·에이전트 공유 폴더 추가·편집(기본/고급), 접속 확인, 호스트 키 신뢰, 상태, 다시 연결 |
+| 에이전트 | 목록과 상태, 추가·새 토큰(등록 명령 표시), 삭제, 업데이트 (§18) |
 | 세션 | 실시간 목록(SSE), [끊기] |
 | 감사 로그 | 기간·사용자·동작 필터 |
 | 로그 | 실시간 로그 (§21) |
-| 터미널 | 웹 터미널 (§24, `terminal` 권한이 있을 때만) |
-| 설정 | SFTP 주소, 대문, 웹 주소와 HTTPS 여부, 호스트 키 지문 (읽기 전용. 바꾸려면 `config.toml`을 고치고 다시 시작) |
+| 터미널 | 웹 터미널 (§24, 켜져 있고 `terminal` 권한이 있을 때만) |
+| 설정 | SFTP 주소, 대문, 웹 관리 접속(§12.4)·웹 터미널(§24)·로그 보관(§7.1) 바꾸기, 자기 비밀번호, 관리자(§12.4), 호스트 키 지문 (나머지는 읽기 전용. 바꾸려면 `config.toml`을 고치고 다시 시작) |
 
 ### 12.4 웹 보안
 - 기본 리슨은 **`127.0.0.1:8022`** (서버에 RDP로 들어가 브라우저로 열거나 SSH 터널로 접근). 루프백이 아닌 주소로 열면 **TLS가 필수**(`tls_cert`, `tls_key` PEM 파일)이고, TLS 없이 설정하면 시작을 거부한다.
-- 관리자 계정(`admins.toml`)은 SFTP 사용자와 분리한다. 첫 관리자는 `daemun admin add`로 만든다. 관리자가 없으면 웹 UI는 "CLI로 관리자를 만드세요" 안내만 보여 준다.
-- 세션 쿠키: 무작위 256비트, `HttpOnly`, `SameSite=Strict`, TLS일 때 `Secure`. 서버 메모리에 보관하며 만료는 `session_ttl_secs`.
+- 예외는 `[web].allow_http = true`(기본 `false`)뿐이다. 이때만 인증서 없이 루프백이 아닌 주소를 HTTP로 연다. 관리자 비밀번호, 세션 쿠키, 웹 터미널 내용이 네트워크에서 그대로 보이므로 믿을 수 있는 내부망이나 TLS를 끝내 주는 프록시 뒤에서만 쓰고, `[firewall].remote`로 접속 주소를 좁힌다. 시작할 때 경고 로그를 남긴다. 인증서와 키가 둘 다 있으면 이 값과 관계없이 HTTPS로 열고, 하나만 있거나 읽을 수 없으면 HTTP로 넘어가지 않고 시작을 거부한다. setup.exe에는 이 선택이 없다.
+- **실행 중 변경**: 웹 설정 화면이나 `GET/PUT /api/v1/web`(`{listen, tls_cert, tls_key, allow_http}`)으로 주소, 포트, 인증서, HTTP 허용을 바꾼다. 서버 관리자만 할 수 있고 감사 기록 `web-set`이 남는다. 새 주소를 열고 `config.toml`에 저장한 뒤 옛 주소를 닫는다. 포트가 같으면 옛 리스너를 먼저 닫고 연다. 어느 단계든 실패하면 옛 주소로 되돌리고 저장하지 않는다. 요청의 응답은 옛 연결로 보낸다. 실시간 피드와 웹 터미널은 끊긴다. 로그인은 유지하되 HTTP와 HTTPS가 바뀌면 모든 세션을 끝낸다. SFTP 포트는 쓸 수 없다. HTTP로 외부에 열 때는 화면이 위험을 알리고 확인을 받는다. 코드는 `daemun-web/src/lib.rs`의 `Console`.
+- 관리자 계정(`admins.toml`)은 SFTP 사용자와 분리한다. 권한은 셋으로 나뉜다. **일반**, **서버 관리**(`server`: §13의 넓은 권한 나눠 주기, 관리자·방화벽·웹 접속 설정, 에이전트 업데이트, 감사 기록 정리), **터미널**(`terminal`: 웹 터미널, 서버 관리를 포함). 0.2.0 전에는 `terminal` 하나였으므로 그때 `terminal`이던 관리자는 그대로 서버 관리자이기도 하다.
+- **첫 관리자**: 설치할 때 만들지 않고, 콘솔에 처음 들어온 사람이 이름과 비밀번호를 정한다. 먼저 접속한 아무나 관리자가 되지 않도록 서버에서 관리자만 만들 수 있는 일회용 코드(`daemun admin setup-code`, 80비트, 1시간)를 요구한다. setup.exe는 마지막 화면에 이 코드를 보여 준다. 데이터 폴더에는 코드의 SHA-256만 둔다(`admin-setup.toml`). 관리자가 한 명이라도 있으면 코드는 쓸 수 없고, 틀린 코드는 로그인 실패로 센다. 이렇게 만든 관리자는 서버 관리자이고 `terminal` 권한은 없다. 무인 설치에는 `daemun admin add --password-stdin`을 쓴다.
+- **다시 확인**: 관리자 추가·변경·삭제와 웹 터미널 켜고 끄기는 요청한 관리자의 비밀번호를 한 번 더 받는다. 열린 브라우저나 훔친 세션만으로는 관리자를 바꾸거나 웹 터미널을 켜지 못한다. 다른 작업은 다시 묻지 않는다. 특히 서버 관리자의 세션이면 `shell` 계정을 만들거나 에이전트를 업데이트할 수 있으므로, 서버 관리자 세션을 뺏기면 서버를 뺏긴 것으로 본다. 자기 자신을 지우거나 자기 `server` 권한을 뺄 수 없으므로 콘솔에는 언제나 서버 관리자가 남는다.
+- 세션 쿠키: 무작위 256비트, `HttpOnly`, `SameSite=Strict`, TLS일 때 `Secure`. 이름은 HTTP `daemun_session`, HTTPS `daemun_session_tls`로 나눈다(브라우저에 남은 `Secure` 쿠키를 HTTP 페이지가 덮어쓸 수 없어, 이름이 같으면 HTTPS에서 HTTP로 바꾼 뒤 로그인이 안 된다). 서버 메모리에 보관하며 만료는 `session_ttl_secs`.
 - 세션은 로그인할 때의 관리자 비밀번호 해시를 기억한다. 관리자가 지워지거나 비밀번호가 바뀌면 그 세션은 끝난다(유출 뒤 비밀번호를 바꾸는 이유). 이벤트·로그 스트림(SSE)도 열린 터미널처럼 주기적으로 세션을 다시 확인해 끝난 세션이면 닫는다.
 - 루프백에서 들을 때는 `Host`가 `localhost`·`127.0.0.1`·`[::1]`인 요청만 받는다(421). 공격자 도메인을 127.0.0.1로 돌리는 DNS 리바인딩 페이지가 같은 출처처럼 콘솔에 말을 걸지 못하게 한다.
 - CSRF: `SameSite=Strict`에 더해 상태를 바꾸는 요청은 `X-Daemun-CSRF` 헤더(로그인 응답으로 받은 토큰)를 요구한다.
@@ -481,22 +519,26 @@ pub trait Firewall {
 
 | 위협 | 대응 |
 |---|---|
-| 무차별 대입 | 연결당 시도 3회, 거절마다 1초 지연, 해시 동시 실행 제한. 웹 로그인은 IP당 5회 실패 시 10분 잠금 (§15.2) |
+| 무차별 대입 | 연결당 틀린 비밀번호 3번, 거절마다 1초 지연, 비밀번호 규칙(§7.3), 키로만 로그인(§8.2), 방화벽 허용 주소(§10), 해시 동시 실행 제한. 웹 로그인은 IP당 5회 실패 시 10분 잠금 (§15.2) |
+| 첫 관리자 가로채기 | 서버에서만 만들 수 있는 일회용 설정 코드 (§12.4) |
+| 서비스 계정의 과한 권한 | 쓰지 않는 특권을 토큰에서 제거 (§6) |
 | 계정 존재 여부 노출 | 없는 사용자도 더미 해시 검증 |
 | 경로 탈출 | Vfs 검사(§8.3)가 유일한 방어선 — 탈출 시도 통합 테스트로 고정 |
 | 셸을 통한 권한 상승 | 셸/exec는 `shell` 권한 계정만(기본 꺼짐, 감사 기록, 회수 시 즉시 끊김), 포워딩 거부 (§17) |
 | 에이전트 경유 접근 | `direct-tcpip`은 등록된 에이전트 이름만, 계정별 허용 목록. 대상 서버 범위는 에이전트 설정(내보내기·`--shell`)이 최종 결정 (§18.4–18.5) |
-| 관리 채널 악용 | 파이프 ACL 관리자 전용·원격 거부, 첫 인스턴스 필수·CLI가 서버 프로세스 확인 (§11) / 웹은 기본 루프백, 외부 노출 시 TLS 필수, 관리자 계정 분리 |
+| 관리 채널 악용 | 파이프 ACL 관리자 전용·원격 거부, 첫 인스턴스 필수·CLI가 서버 프로세스 확인 (§11) / 웹은 기본 루프백, 외부 노출 시 TLS 필수(`allow_http`로 명시한 경우만 예외, §12.4), 관리자 계정 분리 |
 | 웹 공격 (CSRF, XSS, 클릭재킹) | SameSite=Strict + CSRF 헤더, 엄격한 CSP, `X-Frame-Options: DENY`, WebSocket은 `Origin` 검사 |
 | 설정 파일 탈취 | 모든 실행 방식에서 쓰기 전에 데이터 폴더 ACL 잠금 (§7.1), 해시만 저장, 원격 비밀은 DPAPI (§16.9) |
 | 업데이트 파일 바꿔치기 | `service update`는 릴리스의 SHA-256(`--sha256`)이 필수, 설치 폴더 사본을 검사 (§22) |
-| 약한 알고리즘 | SHA-1 키 교환, CBC, SHA-1 MAC 없음 (russh 기본 목록, §5) |
+| 약한 알고리즘 | SHA-1 키 교환, CBC, SHA-1 MAC 없음 (고정 목록, §5) |
 | 호스트 키 위조 | 첫 실행 시 생성, 지문을 CLI/웹 UI에서 확인 가능 |
 
 **관리자와 같은 권한**: 다음은 모두 사실상 서버 관리자(LocalSystem) 권한이다. 서버를 관리해도 되는 사람에게만 준다.
 - `shell` 권한이 있는 SSH 계정. 명령이 서비스 계정(LocalSystem)으로 돈다(§17).
-- `terminal` 권한이 있는 웹 콘솔 관리자(§24). 서비스 계정 셸을 열 뿐 아니라, 웹에서 서비스만큼 넓은 권한을 나눠 주는 일은 이 권한이 있어야 한다: 계정 만들기(홈 폴더를 고르므로), 홈 폴더 바꾸기, `shell` 켜기, 에이전트(`ssh -J`) 주기, 로컬 공유 폴더 만들기·경로 바꾸기, 그리고 `shell`이나 에이전트가 있는 계정의 비밀번호 바꾸기·다시 켜기. 권한이 없으면 403이다.
-- `terminal` 권한이 없는 웹 콘솔 관리자는 위 일을 못 하지만, 홈 폴더가 넓은 계정의 비밀번호를 바꿔 그 폴더만큼의 권한을 얻을 수는 있다. 관리자는 믿을 수 있는 사람만 만든다.
+- `server` 권한이 있는 웹 콘솔 관리자(§12.4, `terminal`은 이를 포함하고 웹 터미널이 켜져 있으면 서비스 계정 셸도 연다). 웹에서 서비스만큼 넓은 권한을 나눠 주는 일은 이 권한이 있어야 한다: 계정 만들기(홈 폴더를 고르므로), 홈 폴더 바꾸기, `shell` 켜기, 에이전트(`ssh -J`) 주기, 로컬 공유 폴더 만들기·경로 바꾸기, 그리고 `shell`이나 에이전트가 있는 계정의 비밀번호·키 바꾸기와 다시 켜기, 관리자·방화벽·웹 접속 설정, 에이전트 업데이트. 권한이 없으면 403이다.
+- `server` 권한이 없는 웹 콘솔 관리자는 위 일을 못 하지만, 홈 폴더가 넓은 계정의 비밀번호를 바꿔 그 폴더만큼의 권한을 얻을 수는 있다. 관리자는 믿을 수 있는 사람만 만든다.
+
+**감사 기록에 남는 것** (§7.1): 로그인과 실패(비밀번호인지 키인지, 키면 지문), 파일 쓰기·삭제·이름 변경, `exec` 명령문과 셸·터미널의 시작과 끝(`shell-end`에 걸린 시간과 종료 코드), 콘솔 로그인·실패·비밀번호 확인 실패, 모든 관리 작업. 관리 작업은 `detail`이 `by <관리자>`로 시작하고, CLI로 했으면 `by command line`이다. 계정 변경은 무엇을 바꿨는지 적고 비밀번호 값은 적지 않는다. **대화형 셸 안에서 친 명령은 남지 않는다**. 키 입력에는 비밀번호가 섞이고, 셸 안에서 스크립트를 돌리면 어차피 빠져나가기 때문이다. 명령까지 남겨야 하면 셸 대신 `exec`를 쓰게 하거나 Windows의 프로세스 만들기 감사(4688)를 켠다.
 
 ---
 
@@ -505,7 +547,7 @@ pub trait Firewall {
 - 대상: `x86_64-pc-windows-msvc`, `.cargo/config.toml`에 `rustflags = ["-C", "target-feature=+crt-static"]`(arm64 msvc도 같음) → VC++ 재배포 패키지 불필요. gnu 교차 빌드(`x86_64-pc-windows-gnu`)는 시험용이고 UCRT `api-ms-win-crt-*`와 시스템 DLL만 가져온다.
 - 릴리스 프로필: `lto = "thin"`, `codegen-units = 1`, `strip = true`. `panic`은 기본값(`unwind`)이라 세션 하나의 패닉이 전체를 죽이지 않는다.
 - 빌드 순서: `npm ci && npm run build` (web/) → `cargo build --release`. `web/dist`가 없으면 `daemun-web`의 `build.rs`가 안내 메시지와 함께 실패한다.
-- 배포 형태: zip(포터블: `daemun.exe`, `daemun-agent.exe`, LICENSE, THIRDPARTY.md)과 해시 파일, Windows MSI와 그것을 담은 setup.exe, Linux deb·rpm(§14.3).
+- 배포 형태: zip(포터블: `daemun.exe`, `daemun-agent.exe`, `daemun-ssh.exe`, `daemun-sftp.exe`, LICENSE, THIRDPARTY.md)과 해시 파일, Windows MSI와 그것을 담은 setup.exe, Linux deb·rpm(§14.3).
 - CI: GitHub Actions `ci.yml` 하나(`windows-latest`). 외부 액션은 커밋 SHA로 고정하고 주석에 태그를 적는다. 태그 이름 같은 `github.*` 값은 `run:` 스크립트에 직접 넣지 않고 `env:`로 넘긴다. 검사(`cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo deny check`, `svelte-check`, npm 라이선스 검사)는 PR에서만 돌고, 가능한 한 적게 돈다. `develop`으로 가는 PR은 Ubuntu에서만, `release`로 가는 PR은 Windows·Ubuntu·macOS와 Docker 이미지 빌드까지. `main`으로 가는 PR과 `main`에서 되돌리는 병합은 `release`에서 검사한 것이라 다시 돌지 않고, 브랜치 push에는 아무것도 돌지 않는다. 문서만 바꾼 PR(`*.md`, `docs/`, `design/`, `LICENSE`)도 돌지 않고, 같은 PR에 새로 푸시하면 앞의 실행은 취소된다. `v*` 태그는 검사 없이 패키징만 하고 GitHub 릴리스 **초안**을 만든다. 손으로 돌리면(`workflow_dispatch`) 전체 검사를 한다.
 - 통합 테스트: 테스트에서 서버를 임의 포트로 띄우고 russh 클라이언트 + russh-sftp 클라이언트로 업로드/다운로드/경로 탈출 시도(`..`, `\`, `:`, `CON`, 정션)를 검증.
 
@@ -545,11 +587,11 @@ pub trait Firewall {
 
 | 대상 | 형식 | 도구 | 하는 일 |
 |---|---|---|---|
-| Windows | `setup.exe` | `crates/daemun-setup` (egui, CPU 그리기) | 한국어(기본)/영어 화면에서 설정을 묻고, 안에 담은 MSI를 조용히 실행한 뒤 첫 웹 콘솔 관리자를 만든다 |
+| Windows | `setup.exe` | `crates/daemun-setup` (egui, CPU 그리기) | 한국어(기본)/영어 화면에서 설정을 묻고, 안에 담은 MSI를 조용히 실행한 뒤 첫 로그인용 설정 코드를 보여 준다 |
 | Windows | `.msi` | `cargo-wix` (WiX v3), `crates/daemun/wix/main.wxs` | Program Files 설치, 서비스 등록·시작. 제거 때 서비스와 Daemun 방화벽 규칙을 지우고 데이터 폴더는 남긴다 |
 | Debian/Ubuntu | `.deb` | `cargo-deb` | `daemun`·`daemun-agent` 계정과 데이터 폴더, 설치 때 `daemun` 활성화·시작, 업그레이드 때 재시작 |
 | RHEL/Rocky/Fedora | `.rpm` | `cargo-generate-rpm` | 위와 같음 |
-| 공통 | zip | `package.sh` | 지금처럼 포터블. `daemun service install`로 직접 등록 |
+| 공통 | zip | `package.sh` | 지금처럼 포터블. `daemun service install`로 직접 등록. 단독 클라이언트(§27)는 여기에만 있다 |
 
 ```
 crates/daemun/wix/main.wxs          MSI 정의
@@ -582,25 +624,25 @@ cargo deb -p daemun --no-build              # target/debian/daemun_<버전>-1_<a
 cargo generate-rpm -p crates/daemun         # target/generate-rpm/daemun-<버전>-1.<arch>.rpm
 ```
 
-- `DAEMUN_MSI` 없이 빌드한 setup.exe는 화면만 볼 수 있고 설치는 하지 않는다. MSI를 담은 빌드만 매니페스트로 관리자 권한을 요청한다. 디버그 빌드는 `DAEMUN_SETUP_PAGE`(`server`·`console`·`admin`·`review`·`choose`·`done` 등), `DAEMUN_SETUP_LANG`(`ko`·`en`), `DAEMUN_SETUP_SHOT`(PNG 경로)으로 화면 하나를 열거나 찍는다.
+- `DAEMUN_MSI` 없이 빌드한 setup.exe는 화면만 볼 수 있고 설치는 하지 않는다. MSI를 담은 빌드만 매니페스트로 관리자 권한을 요청한다. 디버그 빌드는 `DAEMUN_SETUP_PAGE`(`server`·`console`·`review`·`choose`·`done` 등), `DAEMUN_SETUP_LANG`(`ko`·`en`), `DAEMUN_SETUP_SHOT`(PNG 경로)으로 화면 하나를 열거나 찍는다.
 - `package.sh`는 `daemun-setup`을 zip에 넣지 않는다. `installer.sh`는 zip에 들어간(서명했다면 서명된) exe를 MSI에 담고, 서명 훅으로 msi와 setup.exe도 서명한다.
 - 릴리스 CI(§14): `release` 작업이 zip 다음에 msi·setup.exe를 만들어 초안에 올리고, `linux-packages` 작업이 ubuntu-latest에서 deb·rpm을 만들어 같은 초안에 더한다.
 
 **MSI** (`main.wxs`)
 - `C:\Program Files\Daemun\daemun.exe`, `daemun-agent.exe`(실행하지 않음, `daemun agent update`에 쓴다). 이 폴더를 시스템 PATH에 더한다.
 - 서비스는 `daemun service install`과 같다: 이름 `Daemun`, 표시 이름, 설명, 자동 시작, LocalSystem, 실패 시 5초·5초·60초 뒤 재시작(하루 뒤 횟수 초기화, 오류 코드로 끝나도 적용). 인자는 `service run`뿐이라 기본 데이터 폴더 `%ProgramData%\Daemun`을 쓰고, CLI도 플래그 없이 같은 폴더를 찾는다. 설치 폴더는 바꿀 수 없다.
-- `InstallFiles` 다음, 서비스 시작 전에 SYSTEM으로 `daemun install-config "port=…" "web=…" "cert=…|" "key=…|" "update=…"`를 실행한다. 이 명령은 먼저 `acl::secure_data_dir`로 데이터 폴더를 잠그고(일반 사용자가 미리 넣어 둔 파일이 있으면 거부해서 설치가 실패한다), config.toml이 없을 때만 쓴다. 있으면 `DAEMUN_UPDATE=1`일 때만 받은 값만 바꾼다. 그래서 복구와 업그레이드는 관리자가 고친 설정을 그대로 둔다. 빈 값은 바꾸지 않는다. 끝의 `|`는 경로 끝 `\`가 닫는 따옴표를 먹지 않게 하는 것이고 명령이 떼어 낸다.
-- 공개 속성: `DAEMUN_PORT`(SFTP 포트), `DAEMUN_WEB`(`주소:포트` 또는 `off`), `DAEMUN_WEB_CERT`·`DAEMUN_WEB_KEY`(PEM 경로), `DAEMUN_UPDATE`. 값 검사는 `daemun-core`의 `config::{check_port, check_web_listen, Config::apply_install}` 하나로 하고 setup.exe도 같은 함수를 쓴다: 포트 1~65535, SFTP와 웹 콘솔은 다른 포트, 루프백이 아닌 웹 콘솔은 인증서와 키가 둘 다 있어야 한다(§12).
+- `InstallFiles` 다음, 서비스 시작 전에 SYSTEM으로 `daemun install-config "port=…" "web=…" "cert=…|" "key=…|" "remote=…" "update=…"`를 실행한다. 이 명령은 먼저 `acl::secure_data_dir`로 데이터 폴더를 잠그고(일반 사용자가 미리 넣어 둔 파일이 있으면 거부해서 설치가 실패한다), config.toml이 없을 때만 쓴다. 있으면 `DAEMUN_UPDATE=1`일 때만 받은 값만 바꾼다. 그래서 복구와 업그레이드는 관리자가 고친 설정을 그대로 둔다. 빈 값은 바꾸지 않는다. 끝의 `|`는 경로 끝 `\`가 닫는 따옴표를 먹지 않게 하는 것이고 명령이 떼어 낸다.
+- 공개 속성: `DAEMUN_PORT`(SFTP 포트), `DAEMUN_WEB`(`주소:포트` 또는 `off`), `DAEMUN_WEB_CERT`·`DAEMUN_WEB_KEY`(PEM 경로), `DAEMUN_REMOTE`(접속을 허용할 주소, §10), `DAEMUN_UPDATE`. 값 검사는 `daemun-core`의 `config::{check_port, check_web_listen, check_remote, Config::apply_install}` 하나로 하고 setup.exe도 같은 함수를 쓴다: 포트 1~65535, SFTP와 웹 콘솔은 다른 포트, 루프백이 아닌 웹 콘솔은 인증서와 키가 둘 다 있어야 한다(§12).
 - 서비스 시작이 실패해도(포트 사용 중 등) 설치는 실패하지 않는다. setup.exe가 10초 동안 서비스 상태를 보고 알려 준다.
 - 제거: 서비스 중지·삭제, PowerShell `Remove-NetFirewallRule -Group Daemun`으로 서버가 만든 규칙(§10의 그룹)만 지운다. 업그레이드(`MajorUpgrade`)는 규칙을 남긴다. 데이터 폴더는 MSI가 만들지 않으므로 지우지도 않는다.
 
 **setup.exe** (`crates/daemun-setup`)
 - winit 창에 egui를 CPU로 그린다(softbuffer). 원격 데스크톱·VM처럼 그래픽 장치가 없어도 뜬다. 글꼴은 Windows의 Segoe UI·맑은 고딕·Consolas를 읽어 쓰고 egui 기본 글꼴은 넣지 않는다(라이선스 허용 목록, §4).
 - 언어는 Windows 표시 언어가 한국어면 한국어, 아니면 영어이고 창 오른쪽 위에서 바꾼다.
-- 화면: 시작 → SFTP 포트(사용 중인지 확인) → 웹 콘솔(사용 여부, 포트, "다른 컴퓨터에서도 접속 허용"이면 PEM 인증서·키 파일) → 첫 관리자(이름, 비밀번호 두 번, 웹 터미널 허용, §24) → 확인 → 설치.
+- 화면: 시작 → SFTP 포트(사용 중인지 확인)와 접속을 허용할 주소 → 웹 콘솔(사용 여부, 포트, "다른 컴퓨터에서도 접속 허용"이면 PEM 인증서·키 파일) → 확인 → 설치 → 완료(첫 로그인용 설정 코드).
 - 이미 설치돼 있거나 데이터 폴더에 config.toml이 있으면 "설정 유지하고 다시 설치/업데이트", "설정 바꾸고 설치"(바꾼 값만 `DAEMUN_UPDATE=1`로 넘긴다), "제거"(데이터는 남김) 중에서 고른다. 더 새 버전이 설치돼 있으면 멈춘다. `daemun service install`로 등록한 서비스가 있으면 `daemun service uninstall`을 먼저 하라고 안내한다.
 - 임시 폴더에 MSI를 쓰고 공유 읽기로만 열어 둔 채 다시 읽어 비교한 뒤 `MsiInstallProductW`로 설치한다(창 없음, 진행률은 외부 UI 콜백, 로그 `%TEMP%\daemun-setup.log`).
-- 관리자는 설치된 `daemun.exe admin add --password-stdin [--terminal] -- <이름>`으로 만든다. 비밀번호는 파이프로만 넘기고 명령줄에 두지 않는다. 관리자가 이미 있으면 그대로 두고, 한 명 더 추가할지 고를 수 있다.
+- 관리자를 만들지 않고 비밀번호도 묻지 않는다. 웹 콘솔을 켰고 관리자가 없으면 설치된 `daemun.exe admin setup-code`로 코드를 받아 마지막 화면에 보여 준다(§12.4). 코드는 로그에 남지 않는다.
 - `daemun.exe`는 파이프로 실행되면(stdin이 터미널이 아니면) 끝에 Enter를 기다리지 않는다. 설치 프로그램이 멈추지 않게 하려는 것이다.
 
 **Linux 패키지**
@@ -614,7 +656,7 @@ cargo generate-rpm -p crates/daemun         # target/generate-rpm/daemun-<버전
 
 - 바이너리는 `/usr/bin/daemun`, `/usr/bin/daemun-agent`, unit은 `/usr/lib/systemd/system/`. config.toml은 패키지에 없다. 서버가 첫 시작 때 기본값(SFTP 2222, 웹 콘솔 `127.0.0.1:8022`)으로 쓴다.
 - `daemun-agent` unit은 설치만 하고 켜지 않는다. `sudo -u daemun-agent daemun-agent enroll ...`(§18) 다음에 `systemctl enable --now daemun-agent`.
-- 첫 관리자: `sudo -u daemun daemun admin add <이름>`. 서버와 같은 계정으로 실행해야 파일 소유자가 맞고 제어 소켓(§11)에 닿는다.
+- 첫 관리자: `sudo -u daemun daemun admin setup-code`로 받은 코드를 콘솔에 넣는다(§12.4). 서버와 같은 계정으로 실행해야 파일 소유자가 맞고 제어 소켓(§11)에 닿는다.
 - 패키지로 설치하면(`/usr/lib/systemd/system/daemun.service`가 있으면) `daemun service ...`는 `systemctl`과 패키지 관리자를 쓰라고 안내한다. unit을 바꾸려면 `systemctl edit daemun`(drop-in).
 - 방화벽(firewalld, ufw)은 건드리지 않는다.
 
@@ -644,7 +686,7 @@ OpenSSH에는 이에 해당하는 스위치가 없다(부모 sshd를 멈추는 �
 
 ### 15.2 로그인 실패 제한
 
-- **SSH**: 연결당 인증 시도는 `max_attempts_per_conn`(기본 3)번이고, 거절할 때마다 1초 기다린다. 해시 동시 실행 수 제한(§5)이 로그인 폭주의 CPU 사용을 막는다. 실패는 감사 기록 `login-failed`와 이벤트 `LoginFailed`로 남고, 웹 대시보드의 "거부된 로그인"에 보인다. 연결당 제한만으로는 연결을 많이 여는 클라이언트를 막지 못하므로, 주소마다 `failure_window_secs` 안의 실패를 세어 `max_failures_per_ip`에 이르면 창이 지날 때까지 그 주소의 로그인을 해시 계산 없이 거부한다. 동시 연결은 전체 `max_connections`, 주소당 `max_connections_per_ip`까지 받고, 넘는 연결은 받자마자 닫는다. `login_timeout_secs` 안에 로그인하지 않은 연결(버전 줄조차 보내지 않는 연결 포함)도 끊는다. 방화벽 차단은 지원하지 않는다.
+- **SSH**: 연결 하나에서 틀린 비밀번호는 `max_attempts_per_conn`(기본 3, 0이면 제한 없음)번까지 받고, 거절할 때마다 1초 기다린다. 클라이언트는 가진 키를 차례로 내밀므로 모르는 키는 틀린 비밀번호로 세지 않되, 연결당 10개까지만 더 받는다. 해시 동시 실행 수 제한(§5)이 로그인 폭주의 CPU 사용을 막는다. 실패는 감사 기록 `login-failed`와 이벤트 `LoginFailed`로 남고, 웹 대시보드의 "거부된 로그인"에 보인다. 연결당 제한만으로는 연결을 많이 여는 클라이언트를 막지 못하므로, 주소마다 `failure_window_secs` 안의 실패를 세어 `max_failures_per_ip`에 이르면 창이 지날 때까지 그 주소의 로그인을 해시 계산 없이 거부한다. 동시 연결은 전체 `max_connections`, 주소당 `max_connections_per_ip`까지 받고, 넘는 연결은 받자마자 닫는다. `login_timeout_secs` 안에 로그인하지 않은 연결(버전 줄조차 보내지 않는 연결 포함)도 끊는다. 방화벽 차단은 지원하지 않는다.
 - **웹 관리자 로그인**: IP당 5번 실패하면 10분 동안 그 IP의 로그인을 받지 않는다(§12.4). 성공하면 그 IP의 카운터를 지운다. 감사 기록 `web-login`, `web-login-failed`.
 
 ---
@@ -681,7 +723,7 @@ name     = "equip-a"
 kind     = "ftp"
 host     = "10.0.5.20"
 port     = 21
-tls      = "explicit"         # explicit(AUTH TLS, 기본) | implicit(990) | none(평문)
+tls      = "explicit"         # explicit(AUTH TLS, 기본) | explicit_if_available | implicit(990) | none(평문)
 # ca         = 'C:\certs\equip-ca.pem'   # 자체 서명 장비: CA 파일 또는
 # pin_sha256 = "AB:CD:..."               # 인증서 지문 고정
 user     = "relay"
@@ -768,12 +810,14 @@ perm  = "rw"
 - 빌릴 때 `NOOP`로 살아 있는지 확인하고, 끊겼으면 다시 로그인한다. 유휴 연결은 `idle_timeout` 뒤 닫는다.
 
 **모드**
-- passive만 지원한다. `EPSV`를 먼저 시도하고, 안 되면 `PASV`를 쓴다. `mode = "active"`는 저장할 때 거부한다.
+- passive만 지원한다. `EPSV`를 먼저 시도하고, 안 되면(500~504, 또는 `EPSV`에 답해 놓고 다음 명령에 425) `PASV`를 쓴다. `mode = "active"`는 저장할 때 거부한다.
 - `PASV` 응답의 IP가 제어 연결 주소와 다르면 기본으로 제어 연결 주소를 쓴다. NAT 뒤 장비에서 흔한 문제이고, FTP bounce도 막는다.
 
 **TLS**
-- 기본은 explicit(`AUTH TLS`)에 인증서 검증, 데이터 채널은 `PROT P`다. `data_protection = "clear"`는 거부한다(제어 연결이 보호되면 데이터 연결도 항상 보호).
+- 기본은 explicit(`AUTH TLS`)에 인증서 검증, 데이터 채널은 `PROT P`다. implicit에서도 로그인 뒤 `PBSZ 0`·`PROT P`를 보내고, 모르는 명령이라고 거부하면 그대로 TLS로 잇는다. `data_protection = "clear"`는 거부한다(제어 연결이 보호되면 데이터 연결도 항상 보호).
+- `explicit_if_available`은 중간에서 `AUTH TLS`를 막으면 비밀번호가 평문으로 나가므로 기본값이 아니다. 평문으로 가는 것은 서버가 `AUTH TLS`를 거부할 때뿐이고 경고를 남긴다. 인증서나 `PROT P`가 문제면 실패하고, `ca`나 `pin_sha256`이 있는 공유(전에 TLS로 접속한 서버)는 거부해도 평문으로 가지 않는다.
 - 장비의 자체 서명 인증서는 `ca` 파일이나 `pin_sha256` 지문 고정으로 허용한다(둘 중 하나만). 검증을 아예 끄는 옵션은 두지 않는다.
+- 인증서를 거부하면 `share test`가 `certificate` 단계 실패로 원인과 서버 인증서의 SHA-256 지문을 보여 준다. 로그인 전에 끊으므로 비밀번호는 보내지 않는다. 관리자가 장비 쪽 지문과 비교한 뒤 `daemun share trust <name> <AB:CD:...>` 또는 웹의 "이 인증서를 신뢰"로 확정하면 `pin_sha256`에 저장하고 `ca`는 지운다. 인증서가 바뀌면 다시 확인해야 한다. 상태는 `needs_trust`가 아니라 `failed`다(서버가 인증서를 갱신하면 저절로 다시 연결된다). 웹 콘솔은 원격 공유 폴더를 저장한 직후(추가, 또는 옵션·비밀 변경) 같은 점검을 스스로 하고, 실패했을 때만 이 화면을 띄운다. 지문 확인 없이 신뢰하지는 않는다.
 - `tls = "none"`(평문 FTP)도 그대로 허용한다.
 - TLS 세션 캐시는 연결마다 따로 둔다. 데이터 연결은 자기 제어 연결의 세션을 재개해야 하고(vsftpd `require_ssl_reuse` 기본값 등이 확인), 풀이 함께 쓰는 캐시는 다른 연결의 세션을 줄 수 있다.
 
@@ -815,7 +859,7 @@ perm  = "rw"
 | 로그인 | `user`, `password` | anonymous, — | 비밀번호는 DPAPI 저장(§16.9) |
 | | `account` | 없음 | `ACCT` 명령이 필요한 서버 |
 | | `init_commands` | `[]` | 로그인 직후 차례로 보낼 명령(예: `SITE UMASK 002`). 응답이 2xx·3xx가 아니면 연결 실패 |
-| TLS | `tls` | `explicit` | `explicit`(AUTH TLS) \| `implicit` \| `none` |
+| TLS | `tls` | `explicit` | `explicit`(AUTH TLS) \| `explicit_if_available`(서버가 `AUTH TLS`를 5xx로 거부하면 평문) \| `implicit` \| `none` |
 | | `tls_min` | `1.2` | `1.2` \| `1.3` |
 | | `ca`, `pin_sha256` | 시스템 신뢰 저장소 | 자체 서명 장비: CA 파일 또는 인증서 지문 고정 |
 | | `server_name` | `host` | 인증서 이름 확인에 쓸 이름(IP로 접속할 때) |
@@ -978,7 +1022,7 @@ perm  = "rw"
 |---|---|---|
 | 공유 폴더 목록 | `daemun share list` | **공유 폴더** 메뉴 / `GET /shares` |
 | 추가 (local) | `daemun share add <name> --path <dir> [--quota 200GB] [--allow-symlink-create]` | `POST /shares` |
-| 추가 (FTP/FTPS) | `daemun share add <name> --ftp <host[:port]> --user <u> --password-stdin [--opt tls=implicit\|none] [--opt root=/out] [--opt encoding=cp949]` | `POST /shares` |
+| 추가 (FTP/FTPS) | `daemun share add <name> --ftp <host[:port]> --user <u> --password-stdin [--opt tls=implicit\|none] [--opt root=/out] [--opt encoding=cp949]`, 자체 서명이면 `daemun share trust <name> <AB:CD:...>` | `POST /shares`, `POST /shares/{name}/trust` |
 | 추가 (SFTP) | `daemun share add <name> --sftp <host[:port]> --user <u> (--password \| --password-stdin \| --key-file <file> [--key-passphrase])`, `daemun share trust <name> <SHA256:...>` | 같은 화면 / `POST /shares/{name}/trust` |
 | 추가 (에이전트) | `daemun share add <name> --agent <agent> --export <export> [--opt root=/sub]` | `POST /shares` (화면 없음) |
 | 변경 / 삭제 | `daemun share set <name> [--path ..] [--quota ..] [--opt 키=값 …]` / `daemun share del <name> [--force]` | 공유 폴더 편집의 **고급** / `PATCH`·`DELETE /shares/{name}` |
@@ -1005,7 +1049,7 @@ perm  = "rw"
 - 계정 설정 `shell`(기본 `false`). CLI `daemun user add <name> --shell`, `daemun user set <name> --shell true|false`, 웹 계정 편집의 "SSH 셸과 명령 실행 허용", API `shell` 필드.
 - 권한은 로그인 때가 아니라 **채널을 열 때마다** 현재 계정 정보로 확인한다. 꺼진 계정은 `channel_failure`와 감사 `shell-denied`.
 - 권한을 **켜져 있다가 끌 때만** 그 계정의 세션을 모두 끊는다(열린 셸 포함). 다른 항목만 바꾼 저장은 아무도 끊지 않는다.
-- 명령은 **서비스 계정(LocalSystem)으로** 실행된다. 이 권한은 사실상 서버 관리자 권한이라서 화면과 CLI 도움말에 그렇게 적는다. 이 권한을 줄 수 있는 웹 콘솔 관리자(`terminal` 권한)도 마찬가지다(§13).
+- 명령은 **서비스 계정(LocalSystem)으로** 실행된다. 이 권한은 사실상 서버 관리자 권한이라서 화면과 CLI 도움말에 그렇게 적는다. 이 권한을 줄 수 있는 웹 콘솔 관리자(`server` 권한)도 마찬가지다(§13).
 
 **실행**
 - `exec`: `%ComSpec% /d /s /c "<명령>"`. 명령은 받은 그대로 넘긴다(다시 따옴표로 감싸면 파이프·리디렉션이 깨짐). stdout은 데이터, stderr는 확장 데이터(1), 종료 코드는 `exit-status`.
@@ -1085,7 +1129,7 @@ perm  = "rw"
 - 같은 에이전트가 두 번 접속하면 새 연결이 이기고 옛 연결은 닫는다(서버 재시작 후 반쯤 죽은 연결 정리).
 
 ### 18.7 에이전트 업데이트
-- `daemun agent update <name|--all> <파일> [--sha256 <hex>] [--allow-downgrade]`. `--all`은 등록을 마친 모든 에이전트다. 이름을 주었는데 없는 에이전트가 있으면 아무 데도 보내지 않는다.
+- `daemun agent update <name|--all> <파일> [--sha256 <hex>] [--allow-downgrade]`. `--all`은 등록을 마친 모든 에이전트다. 이름을 주었는데 없는 에이전트가 있으면 아무 데도 보내지 않는다. 웹 **에이전트** 화면에서도 할 수 있다(서버 관리자만, 파일은 Daemun 서버의 경로로 준다).
 - Daemun이 신원 `@daemun`으로 안쪽 SFTP의 예약 경로 `/.daemun-update/daemun-agent.new.exe`(에이전트 데이터 폴더의 `update\upload\`)에 올리고 `exec update <sha256> [--allow-downgrade]`를 보낸다. 이 경로는 `@daemun` 계정에만 마운트되고, 내보내기 이름은 `.`으로 시작할 수 없어서 겹치지 않는다.
 - `@daemun`의 `exec`는 셸로 가지 않는다. 터널 모드 `SshHandler`에 에이전트가 넣은 훅(`with_service_exec`)이 받고, `update`만 안다. 계정이 같은 명령을 치면 여느 명령으로 실행될 뿐이다.
 - 검사: Daemun은 해시(`--sha256`이 있으면 대조)와 `MZ` 머리만 본다. PE 기계 형식, `--version`, 버전 순서는 에이전트가 셀프 업데이트(§22)와 같은 엔진(`daemun-core::update`)으로 자기 설치 폴더의 `daemun-agent.new.exe` 사본에 한다. 에이전트는 서비스로 등록된 exe가 자기 자신이고 이름이 `daemun-agent.exe`일 때만 받는다.
@@ -1229,7 +1273,8 @@ bob,/공용,pub,,r
 ## 24. 웹 콘솔 터미널
 
 - 웹 관리 화면에서 Daemun 서버 자신과 에이전트 서버의 셸을 연다. 프런트엔드는 xterm.js(`@xterm/xterm` + `@xterm/addon-fit`, MIT), 서버는 axum WebSocket.
-- **권한**: 웹 관리자는 SSH 계정이 아니다. 웹 관리자 계정마다 `terminal` 권한을 둔다(기본 꺼짐). `daemun admin add <name> --terminal`, `daemun admin set <name> --terminal true|false`, `admin list`에 표시. `admins.toml`에는 켜진 경우에만 `terminal = true`가 쓰인다. 웹에는 관리자 편집 화면이 없으므로 권한은 CLI로만 바꾼다. `/auth/session`이 `terminal`을 알려 SPA가 메뉴를 보일지 정한다.
+- **기본은 꺼짐**: `[web].terminal`(기본 `false`)이 켜져 있어야 한다. `daemun web terminal on|off`나 웹 설정 화면(서버 관리자, 비밀번호 다시 확인)으로 바꾸고 감사 기록 `web-terminal-set`이 남는다. 끄면 열린 터미널도 몇 초 안에 닫힌다. 0.2.0으로 올리면 이 값이 없으므로 꺼진 상태가 된다. 꺼져 있으면 권한이 있어도 403(`web_terminal_off`)이다.
+- **권한**: 웹 관리자는 SSH 계정이 아니다. 웹 관리자 계정마다 `terminal` 권한을 둔다(기본 꺼짐). `daemun admin add <name> --terminal`, `daemun admin set <name> --terminal true|false`, `admin list`에 표시. `admins.toml`에는 켜진 경우에만 `terminal = true`가 쓰인다. 웹 설정 화면의 관리자 목록에서도 바꾼다(§12.4). `/auth/session`이 `terminal`을 알려 SPA가 메뉴를 보일지 정한다.
 - 서버 자신의 셸은 §17과 같은 모델이다: `%ComSpec% /d`, ConPTY, 작업 개체, 상속 핸들 제한, 서비스 계정(LocalSystem). 그래서 `terminal` 권한은 `shell` 권한처럼 사실상 서버 관리자 권한이다(화면·CLI 도움말에 적는다). SSH 셸 경로(`shell::run`)와 같은 `sys::Child`를 쓰는 `shell::spawn_terminal`로 연다.
 - 작업 폴더는 데이터 폴더, 환경에 `DAEMUN_SSH_USER=web:<관리자>`를 더한다. 셸 안의 `daemun service restart`·`update`가 세션 안에서 돈다는 것을 알고(§17, §22), 감사에 누가 했는지 남는다.
 
@@ -1324,7 +1369,7 @@ API 오류는 `{code, message, reason?, params?}`다. `code`는 종류(`not_foun
 - 사유 코드는 `daemun-core/src/reason.rs`의 `Reason`이다. 영어 문장(`Display`)과 종류(`Reason::kind`)를 함께 정한다. 코어 함수는 `anyhow::Result`를 돌려주면서 `Err(Reason::X.into())`로 사유를 싣고, `AdminError::from(anyhow::Error)`와 `AdminError::invalid`가 `downcast_ref`로 다시 찾는다.
 - 콘솔은 `web/src/lib/errors.ts`의 `Record<Reason, 한국어 원문>`으로 문구를 고르고 `params`로 자리를 채운다. 모르는 사유(더 새 서버)나 사유 없는 오류는 종류별 안내 뒤에 서버의 영어 문장을 괄호로 붙인다.
 - 코드와 값 이름은 API다. 새로 더하는 것은 자유지만 이름을 바꾸거나 다른 뜻으로 다시 쓰지 않는다. 사유가 없는 옛 클라이언트도 `code`와 `message`만 읽으면 된다(제어 채널의 CLI 포함). 모르는 `reason`은 버리고 나머지를 읽는다.
-- `needs_terminal_right`의 `what`은 `Privilege` 값(`home_folder`, `shell`, `agents`, `wide_account`, `share_folder`, `audit_prune`, `retention`)이고 콘솔이 따로 번역한다.
+- `needs_terminal_right`는 0.2.0에서 없앴고 다시 쓰지 않는다. 필요한 권한이 달라져서 새 코드 `needs_server_right`를 더했다. 그 `what`은 `Privilege` 값(`home_folder`, `shell`, `agents`, `wide_account`, `share_folder`, `audit_prune`, `retention`, `web_access`, `web_terminal`, `administrators`, `firewall`, `agent_update`)이고 콘솔이 따로 번역한다.
 - 아직 사유가 없는 오류: 내부 오류, 원격 공유 설정·에이전트 토큰·업데이트 검증처럼 CLI에서 주로 보는 오류, CSV 가져오기의 줄별 오류, 포트 전환 단계 메시지. 이들은 영어 문장이 그대로 보인다.
 
 ### 26.4 빠뜨림 검사
@@ -1336,3 +1381,57 @@ API 오류는 `{code, message, reason?, params?}`다. `code`는 종류(`not_foun
 ### 26.5 문서
 
 사용자 문서는 한국어가 원본이고, 같은 이름에 `.en.md`를 붙인 영어판을 함께 둔다(`README`, `CONTRIBUTING`, `docs/DESIGN`, `docs/LOADTEST`, `docs/PERFORMANCE`, `packaging/docker/README`, `design/README`). 각 문서 맨 위에 언어 전환 줄이 있다. 한국어판을 고치면 영어판도 같은 커밋에서 고친다. 절 번호(§N)는 두 판이 같다.
+
+## 27. 단독 클라이언트
+
+`daemun-ssh`와 `daemun-sftp`는 설치 없이 파일 하나로 도는 SSH, SFTP 클라이언트다. OpenSSH 클라이언트가 없는 Windows PC가 아직 많아서 릴리스 zip에 `.exe`로 함께 넣는다. Daemun뿐 아니라 일반 SSH 서버에도 붙는다. 서버 쪽은 `daemun.exe`가 이미 파일 하나라 따로 만들지 않는다.
+
+코드는 `crates/daemun-client`다. 두 실행 파일은 라이브러리의 `connect(&Options) -> Session` 하나로 접속·호스트 키 확인·로그인을 하고, 그 위에서 프로그램(`Session::run`)이나 SFTP(`Session::sftp`)를 연다. `daemun-server`와 `daemun-web`에는 의존하지 않는다. zip에만 들어가고 MSI, deb·rpm, Docker 이미지에는 넣지 않는다. Linux와 macOS에서는 소스에서 빌드해 쓸 수 있다.
+
+### 27.1 명령
+
+```
+daemun-ssh  [옵션] [user@]host [명령...]
+daemun-sftp [옵션] [user@]host[:폴더]
+```
+
+| 옵션 | 뜻 |
+|---|---|
+| `-p`, `--port` (`-P`도 됨) | 포트. 기본 22이므로 Daemun에는 보통 `-p 2222` |
+| `-i`, `--identity <파일>` | 로그인할 개인 키. 여러 번 쓸 수 있다. 없으면 `~/.ssh/id_ed25519`, `id_rsa` 가운데 있는 것 |
+| `--password-stdin` | 비밀번호를 표준 입력의 첫 줄에서 읽는다. 그다음 줄부터는 원격 명령이나 배치의 입력이다 |
+| `--host-key ask\|accept-new\|strict` | 모르는 서버를 만났을 때(§27.2). 기본 `ask` |
+| `daemun-ssh -t`, `-T` | 원격 프로그램에 터미널을 항상 준다 / 주지 않는다. 기본은 명령 없이 터미널에서 실행했을 때만 준다 |
+| `daemun-sftp -b <파일>` | 명령을 파일에서 한 줄씩 읽는다. `-`는 표준 입력 |
+
+- **`daemun-ssh`**: 명령이 있으면 실행하고, 없으면 셸을 연다. 표준 입출력을 그대로 잇고 원격 종료 코드로 끝난다. 셸에서는 터미널을 raw 모드로 바꾸고(끝나면 되돌림) 창 크기 변경을 전한다. Windows에서는 콘솔 모드와 UTF-8 출력 코드 페이지를 같은 방식으로 바꿨다가 되돌린다.
+- **`daemun-sftp`**: `ls`, `cd`, `pwd`, `get [-r]`, `put [-r]`, `mkdir`, `rmdir`, `rm`, `rename`, `lls`, `lcd`, `lpwd`, `help`, `exit`. 빈칸이 있는 이름은 따옴표로 감싼다. `\`는 Windows 경로에 쓰므로 보통 글자다. `*` 같은 와일드카드는 없다.
+- `-b`를 주거나 표준 입력이 터미널이 아니면 배치다. 처음 실패한 줄에서 멈추고 줄 번호와 이유를 알린 뒤 1로 끝난다. `#`으로 시작하는 줄은 건너뛴다. 파일은 UTF-8이어야 한다.
+- 종료 코드 255는 접속, 호스트 키, 로그인 실패처럼 이 프로그램이 할 일을 시작하지 못했거나 연결이 끊겼다는 뜻이다.
+- `get`과 `put`은 있는 파일을 덮어쓰고, 끊긴 전송은 받은 데까지 남는다. 시각과 권한은 옮기지 않는다.
+
+### 27.2 호스트 키와 로그인
+
+- 서버 키는 `~/.ssh/known_hosts`에 OpenSSH와 같은 형식으로 적는다. 해시된 줄도 읽는다. 와일드카드 호스트와 `@revoked`, `@cert-authority` 줄은 해석하지 않는다.
+- 모르는 서버: `ask`는 SHA-256 지문을 보여 주고 `yes`를 받아야 적는다. 표준 입력이 터미널이 아니면 거부한다. `accept-new`는 묻지 않고 적고, `strict`는 거부한다.
+- **적힌 키와 다르면 어떤 정책에서도 거부한다.** 종류가 다른 키도 다른 키로 본다. 검증을 끄는 옵션은 없다. 서버 키를 정말로 바꿨다면 `known_hosts`에서 그 줄을 직접 지운다.
+- 로그인 순서는 공개키, 비밀번호, 서버가 묻는 질문(keyboard-interactive)이다. 암호가 걸린 OpenSSH 형식 키는 서버가 그 키를 받겠다고 한 다음에만 암호를 묻는다.
+- 비밀번호는 명령 인자로 받지 않는다. 프롬프트나 `--password-stdin`으로만 받는다.
+- 서버가 보낸 이름과 문구는 제어 문자를 `?`로 바꿔 보여 준다. 원격 셸과 명령의 출력은 그대로 내보낸다.
+- **`get -r`은 서버가 준 이름을 믿지 않는다.** `/`, `\`, `..`, 제어 문자가 있는 이름은 거부하고, Windows에서는 드라이브 문자, `:` 스트림, `CON` 같은 장치 이름도 거부한다. 폴더를 가리키는 링크와 일반 파일이 아닌 것도 건너뛴다. 나머지는 계속 받되, 하나라도 빠졌으면 이유를 알리고 실패로 끝난다.
+
+### 27.3 알고리즘
+
+옛 Linux와 장비에도 붙도록 Daemun 서버보다 넓게 제안하지만 SHA-1과 CBC는 넣지 않는다. 그것만 받는 서버에는 접속하지 못한다.
+
+| | 제안 |
+|---|---|
+| 키 교환 | `curve25519-sha256`, `ecdh-sha2-nistp256/384/521`, `diffie-hellman-group-exchange-sha256`(2048비트 이상), `group16`·`group18-sha512`, `group14-sha256` |
+| 호스트 키, 로그인 키 | Ed25519, ECDSA(nistp256/384/521), RSA(SHA-2 서명만) |
+| 암호, MAC | `chacha20-poly1305`, `aes256`·`aes128-gcm`, `aes256/192/128-ctr`, HMAC-SHA2 |
+
+이 때문에 russh의 feature `kex-dh`, `key-ecdsa`, `key-encryption`, `hash-sha1`(해시된 `known_hosts` 줄을 읽는 데만 씀)을 켠다. Cargo는 함께 빌드하는 크레이트의 feature를 합치므로 `cargo build --workspace`로 만든 서버에도 켜진다. 서버가 제안하는 목록은 §5처럼 고정돼 있어 달라지지 않는다.
+
+### 27.4 넣지 않은 것
+
+포트 포워딩, SSH agent와 agent forwarding, `~/.ssh/config`, 접속 공유, 와일드카드, 이어받기. 필요하면 OpenSSH나 WinSCP를 쓴다. 이 프로그램은 그것이 없는 PC에서 접속하고 파일을 옮기는 데까지만 맡는다.
