@@ -472,7 +472,10 @@ pub async fn test(remotes: &Remotes, kind: &ShareKind) -> TestOutcome {
             };
         }
     };
-    let listed = pool.list(&root).await.map(drop).map_err(|e| e.to_string());
+    let listed = pool.list(&root).await.map(drop).map_err(|e| match e {
+        FsError::NotFound => format!("the server has no folder '{root}'"),
+        e => e.to_string(),
+    });
     let ok = listed.is_ok();
     steps.push(("list", listed));
     if ok {
