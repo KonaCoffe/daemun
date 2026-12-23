@@ -25,12 +25,18 @@ pub enum Reason {
     AgentNotFound { name: String },
     #[error("no such session {id}")]
     SessionNotFound { id: String },
+    #[error("no such administrator '{name}'")]
+    AdminNotFound { name: String },
     #[error("no terminal target '{target}'")]
     TerminalTargetNotFound { target: String },
 
     // ---- conflict ----
     #[error("user '{name}' already exists")]
     UserExists { name: String },
+    #[error("administrator '{name}' already exists")]
+    AdminExists { name: String },
+    #[error("there is an administrator already: log in, or add another with `daemun admin add`")]
+    AdminsExist,
     #[error("share '{name}' already exists")]
     ShareExists { name: String },
     #[error("share '{name}' is mounted by {users}: remove those mounts first, or force")]
@@ -59,6 +65,26 @@ pub enum Reason {
     InvalidShareName,
     #[error("password must be at least {min} characters")]
     PasswordTooShort { min: usize },
+    #[error(
+        "password is too simple: mix at least two of upper case, lower case, digits and other \
+         characters, without repeating a few"
+    )]
+    PasswordTooSimple,
+    #[error("password must not contain the name")]
+    PasswordHasName,
+    #[error("not a usable public key: {detail}")]
+    InvalidSshKey { detail: String },
+    #[error("the key {fingerprint} is listed twice")]
+    DuplicateSshKey { fingerprint: String },
+    #[error("an account that logs in with keys only needs at least one key")]
+    KeyOnlyNeedsKey,
+    #[error(
+        "'{value}' is not an address the firewall takes: give `any`, or addresses, prefixes \
+         (10.0.0.0/8) and ranges (10.0.0.1-10.0.0.9), comma-separated"
+    )]
+    FirewallRemote { value: String },
+    #[error("that rule would shut out {peer}, the address you are connected from")]
+    FirewallShutsYouOut { peer: String },
     #[error("home directory {path} does not exist")]
     FolderMissing { path: String },
     #[error(
@@ -103,8 +129,19 @@ pub enum Reason {
     WebPortIsSftp { port: u16 },
 
     // ---- forbidden ----
-    #[error("{what} needs the terminal right: it reaches as far as the service account")]
-    NeedsTerminalRight { what: Privilege },
+    // `needs_terminal_right` was this until 0.1.1; the code is not free for another use.
+    #[error(
+        "{what} needs the server administrator right: it reaches as far as the service account"
+    )]
+    NeedsServerRight { what: Privilege },
+    #[error("wrong password")]
+    WrongPassword,
+    #[error("the setup code is wrong or has expired; get a new one with `daemun admin setup-code`")]
+    SetupCodeWrong,
+    #[error("administrators cannot remove themselves or their own rights here")]
+    OwnRights,
+    #[error("the web terminal is off (daemun web terminal on)")]
+    WebTerminalOff,
     #[error("missing or wrong X-Daemun-CSRF header")]
     CsrfMismatch,
     #[error("this admin may not open the terminal (daemun admin set <name> --terminal true)")]
@@ -120,7 +157,7 @@ pub enum Reason {
     AgentNoShell { name: String },
 }
 
-/// What needs the terminal right in `Reason::NeedsTerminalRight` (§24).
+/// What needs the server administrator right in `Reason::NeedsServerRight` (§12.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Privilege {
@@ -132,6 +169,10 @@ pub enum Privilege {
     AuditPrune,
     Retention,
     WebAccess,
+    WebTerminal,
+    Administrators,
+    Firewall,
+    AgentUpdate,
 }
 
 impl std::fmt::Display for Privilege {
@@ -147,6 +188,10 @@ impl std::fmt::Display for Privilege {
             Privilege::AuditPrune => "cleaning up the audit log",
             Privilege::Retention => "changing how long logs are kept",
             Privilege::WebAccess => "changing how the web console is reached",
+            Privilege::WebTerminal => "turning the web terminal on or off",
+            Privilege::Administrators => "managing administrators",
+            Privilege::Firewall => "changing who may connect",
+            Privilege::AgentUpdate => "updating agents",
         })
     }
 }
@@ -169,9 +214,12 @@ impl Reason {
             | ShareNotFound { .. }
             | AgentNotFound { .. }
             | SessionNotFound { .. }
+            | AdminNotFound { .. }
             | TerminalTargetNotFound { .. } => Kind::NotFound,
             UserExists { .. }
             | ShareExists { .. }
+            | AdminExists { .. }
+            | AdminsExist
             | ShareMounted { .. }
             | ImportStale
             | NotListening
@@ -184,6 +232,13 @@ impl Reason {
             | InvalidUserName
             | InvalidShareName
             | PasswordTooShort { .. }
+            | PasswordTooSimple
+            | PasswordHasName
+            | InvalidSshKey { .. }
+            | DuplicateSshKey { .. }
+            | KeyOnlyNeedsKey
+            | FirewallRemote { .. }
+            | FirewallShutsYouOut { .. }
             | FolderMissing { .. }
             | NetworkFolderMissing { .. }
             | InvalidMountPath { .. }
@@ -202,7 +257,11 @@ impl Reason {
             | WebTlsPair
             | WebTlsFiles { .. }
             | WebPortIsSftp { .. } => Kind::Invalid,
-            NeedsTerminalRight { .. }
+            NeedsServerRight { .. }
+            | WrongPassword
+            | SetupCodeWrong
+            | OwnRights
+            | WebTerminalOff
             | CsrfMismatch
             | TerminalNotAllowed
             | TerminalCrossOrigin
@@ -225,13 +284,13 @@ mod tests {
         );
         let v = serde_json::to_value(Reason::ImportStale).unwrap();
         assert_eq!(v, serde_json::json!({"reason": "import_stale"}));
-        let v = serde_json::to_value(Reason::NeedsTerminalRight {
+        let v = serde_json::to_value(Reason::NeedsServerRight {
             what: Privilege::Shell,
         })
         .unwrap();
         assert_eq!(
             v,
-            serde_json::json!({"reason": "needs_terminal_right", "params": {"what": "shell"}})
+            serde_json::json!({"reason": "needs_server_right", "params": {"what": "shell"}})
         );
     }
 }

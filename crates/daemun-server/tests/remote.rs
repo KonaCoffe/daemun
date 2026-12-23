@@ -65,6 +65,9 @@ async fn add_user(s: &Server, name: &str, home: &std::path::Path, mounts: Vec<Mo
             shell: false,
             quota: None,
             mounts,
+            agents: Vec::new(),
+            keys: Vec::new(),
+            key_only: false,
         })
         .await
         .unwrap();

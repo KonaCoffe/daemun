@@ -47,13 +47,13 @@ Windows 계정 대신 자체 계정을 쓰고, 계정마다 홈 폴더 밖으로
 | **SFTP** | 업로드, 다운로드, 목록, 이름 변경, 삭제, 폴더 만들기. 요청당 읽기 크기 제한, 이름 변경은 기존 파일을 덮어쓰지 않음 |
 | **계정** | 자체 계정 파일, Argon2id 해시, 사용/중지, 계정별 권한 `r` `w` `d` `m` |
 | **홈 감옥** | 모든 경로를 계정의 폴더 안에서 풀이. `..`, `\`, `C:`, `:stream`, `CON`을 통한 탈출 거부 |
-| **로그인 방어** | 없는 계정도 틀린 비밀번호와 같은 시간이 걸림, 실패마다 지연, 연결당 시도 횟수 제한, 자주 틀리는 주소 일시 거부, 동시 연결 수 제한, 로그인 시간 제한, 해시 동시 실행 수 제한 |
+| **로그인 방어** | 계정별 SSH 공개 키와 키로만 로그인, 비밀번호 규칙, 없는 계정도 틀린 비밀번호와 같은 시간이 걸림, 실패마다 지연, 연결당 시도 횟수 제한, 자주 틀리는 주소 일시 거부, 동시 연결 수 제한, 로그인 시간 제한, 해시 동시 실행 수 제한 |
 | **호스트 키** | 처음 실행할 때 Ed25519 키를 만들고, `daemun hostkey`로 SHA256 지문을 출력 |
 | **감사 기록** | 로그인과 파일 변경을 `audit` 대상으로 로그에 남김 |
 | **Windows 서비스** | `daemun service install`, 부팅 시 시작, 데이터 폴더 권한 잠금 |
 | **실시간 관리** | 실행 중인 서버에 CLI가 바로 요청. 계정을 추가하면 곧바로 로그인 가능, 세션 목록과 끊기 |
 | **포트 변경** | 실행 중에 SFTP 포트를 바꿔도 접속이 끊기지 않음 |
-| **방화벽** | 포트가 아니라 `daemun.exe` 프로세스에 거는 Windows 방화벽 규칙. 어느 포트에서 듣든 그 포트만 열림 |
+| **방화벽** | 포트가 아니라 `daemun.exe` 프로세스에 거는 Windows 방화벽 규칙. 어느 포트에서 듣든 그 포트만 열림. 새로 설치하면 내부망(사설 IP 대역)에서만 접속됨 |
 | **웹 콘솔** | 실행 파일에 들어 있는 관리 화면. 대문, 포트, 계정, 공유 폴더, 접속 중, 기록, 로그, 설정 |
 | **다국어** | 웹 콘솔은 한국어(기본)와 영어. `<데이터 폴더>/i18n/`에 언어팩 JSON을 두면 다시 빌드하지 않고 언어를 더하거나 문구를 고침. CLI와 로그는 영어 |
 | **공유 폴더** | 로컬 폴더나 UNC 폴더를 계정의 원하는 경로(`/공용`, `/teams/a`)에 자기 권한으로 연결. 바꾸면 접속 중인 세션에도 바로 반영 |
@@ -66,7 +66,7 @@ Windows 계정 대신 자체 계정을 쓰고, 계정마다 홈 폴더 밖으로
 | **보관** | 두 기록 모두 기간·용량 기준으로 매시간 자동 정리. 서버 로그는 정한 크기마다 파일을 나눔. 기준은 웹 **설정 › 로그 보관**이나 `daemun log retention`으로 실행 중에 바꾸고, `daemun log prune`으로 바로 정리도 가능 |
 | **셀프 업데이트** | SSH 세션에서 `daemun service update <exe>`로 새 빌드를 넣고, 응답하는지 확인하고, 안 되면 이전 버전과 설정을 되돌림 |
 | **관리자 셸** | `shell` 권한을 준 계정에 `ssh` 명령과 대화형 셸(ConPTY). 서비스 계정으로 실행됨 |
-| **웹 터미널** | `terminal` 권한을 준 웹 콘솔 관리자에게 브라우저 안의 셸. 권한을 빼면 열린 터미널도 몇 초 안에 닫힘 |
+| **웹 터미널** | 기본은 꺼짐. 켜면 `terminal` 권한을 준 웹 콘솔 관리자에게 브라우저 안의 셸. 권한을 빼면 열린 터미널도 몇 초 안에 닫힘 |
 | **에이전트** | NAT 뒤의 서버에 `daemun-agent.exe`를 두면 Daemun으로 먼저 연결해 옴. 그 서버의 폴더를 공유 폴더로 연결하고, `ssh -J`로 셸에 들어가고, 에이전트를 업데이트 |
 
 ## 빠르게 시작하기
@@ -79,7 +79,7 @@ cd daemun
 cd web; npm ci; npm run build; cd ..
 cargo build --release
 
-.\target\release\daemun.exe user add alice --home D:\sftp\alice   # 비밀번호를 두 번 물어요 (8자 이상)
+.\target\release\daemun.exe user add alice --home D:\sftp\alice   # 비밀번호를 두 번 물어요 (10자 이상)
 .\target\release\daemun.exe run                                    # 0.0.0.0:2222에서 대기
 ```
 
@@ -121,25 +121,27 @@ $machine = [Environment]::GetEnvironmentVariable("Path", "Machine")
 ### 설치 프로그램 (setup.exe, MSI)
 
 릴리스의 `daemun-<버전>-x86_64-windows-setup.exe`를 실행하면 위 과정을 화면에서 해요. 한국어와 영어 중에 고를 수 있고,
-SFTP 포트, 웹 콘솔(포트, 다른 컴퓨터 접속 허용 시 TLS 인증서와 키), 첫 웹 콘솔 관리자를 물은 뒤 설치해요.
+SFTP 포트, 웹 콘솔(포트, 다른 컴퓨터 접속 허용 시 TLS 인증서와 키), 접속을 허용할 주소를 물은 뒤 설치해요. 관리자는 설치 중에 만들지 않아요.
+마지막 화면에 나오는 일회용 설정 코드를 웹 콘솔에 넣고 이름과 비밀번호를 직접 정해요.
 `C:\Program Files\Daemun`에 설치하고, 그 폴더를 PATH에 넣고, 서비스를 등록해 시작해요. 다시 실행하면 설정 유지 업데이트,
 설정 변경, 제거 중에 고를 수 있어요. 제거해도 `%ProgramData%\Daemun`(설정, 계정, 호스트 키, 로그)은 남아요.
 
-화면 없이 설치하려면 같은 릴리스의 `.msi`를 써요. 관리자를 만드는 일은 직접 해요.
+화면 없이 설치하려면 같은 릴리스의 `.msi`를 써요.
 
 ```powershell
 msiexec /i daemun-<버전>-x86_64-windows.msi /qn DAEMUN_PORT=2222 DAEMUN_WEB=127.0.0.1:8022
-daemun admin add admin            # 새 관리자 터미널에서. 비밀번호는 프롬프트로
+daemun admin setup-code           # 새 관리자 터미널에서. 나온 코드를 웹 콘솔에 넣어 첫 관리자를 만들어요
 ```
 
 `DAEMUN_WEB`에는 `off`도 쓸 수 있고, 루프백이 아닌 주소에는 `DAEMUN_WEB_CERT`와 `DAEMUN_WEB_KEY`(PEM 경로)가 필요해요.
+`DAEMUN_REMOTE`는 접속을 허용할 주소예요(기본은 사설 IP 대역, 모두 허용은 `any`).
 이미 있는 `config.toml`은 `DAEMUN_UPDATE=1`일 때만 바뀌어요. 자세한 동작은 [docs/DESIGN.md §14.3](docs/DESIGN.md)에 있어요.
 
 ### Linux 패키지 (deb, rpm)
 
 ```bash
 sudo apt install ./daemun_<버전>-1_amd64.deb        # 또는 sudo dnf install ./daemun-<버전>-1.x86_64.rpm
-sudo -u daemun daemun admin add admin               # 첫 웹 콘솔 관리자
+sudo -u daemun daemun admin setup-code              # 웹 콘솔 첫 로그인에 넣을 일회용 코드
 systemctl status daemun
 ```
 
@@ -186,6 +188,15 @@ daemun user del bob
 | `m` | 폴더 만들기 |
 
 비밀번호는 명령 인자로 받지 않아서 셸 기록에 남지 않아요. 스크립트에서는 `--password-stdin`으로 넘겨요.
+10자 이상이고 대문자·소문자·숫자·기호 가운데 두 가지 이상이 섞여야 해요.
+
+SSH 공개 키로도 로그인할 수 있어요. 키를 넣은 뒤 비밀번호 로그인을 막을 수도 있어요.
+
+```powershell
+daemun user key add bob C:\keys\bob.pub
+daemun user set bob --key-only true
+```
+
 서버가 실행 중이면 CLI가 바뀐 내용을 서버에 보내고 바로 반영돼요. 멈춰 있으면 CLI가 파일을 고치고, 서버는 다음에 시작할 때 읽어요.
 
 ## 공유 폴더
@@ -283,6 +294,10 @@ max_attempts_per_conn = 3
 max_failures_per_ip = 20    # 10분 안에 이만큼 틀린 주소는 잠시 거부해요, 0이면 끔
 failure_window_secs = 600
 hash_concurrency = 0        # 0 = CPU 코어 수의 절반
+
+[firewall]
+manage = true
+remote = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10"   # 접속을 허용할 주소. 모두 허용은 "any"
 ```
 
 로그는 `DAEMUN_LOG`를 따라요(기본 `info,russh=warn`). 감사 기록만 보려면 `audit=info,warn`으로 설정하세요.
@@ -290,10 +305,14 @@ hash_concurrency = 0        # 0 = CPU 코어 수의 절반
 ## 웹 콘솔
 
 `daemun.exe`가 관리 콘솔을 `127.0.0.1:8022`에서 직접 제공해서 서버에 따로 설치할 것이 없어요.
-첫 관리자는 `daemun admin add <이름>`으로 만들어요.
+관리자가 없으면 첫 화면에서 직접 만들어요. 서버에서 `daemun admin setup-code`로 받은 일회용 코드가 필요해요.
 
-`terminal` 권한이 있는 웹 콘솔 관리자는 사실상 서버 관리자(LocalSystem) 권한을 가져요. 서비스 계정 셸을 열고,
+웹 터미널은 기본으로 꺼져 있어요. 설정 화면이나 `daemun web terminal on`으로 켜고, `terminal` 권한이 있는 관리자만 쓸 수 있어요.
+새 관리자에게는 이 권한이 없어요.
+
+`server` 권한이 있는 웹 콘솔 관리자는 사실상 서버 관리자(LocalSystem) 권한을 가져요. 다른 관리자와 방화벽을 관리하고,
 계정에 `shell` 권한이나 에이전트를 주고, 홈 폴더와 로컬 공유 폴더를 서버의 어느 경로에나 둘 수 있어요.
+`terminal` 권한은 이것을 포함해요.
 이 권한이 없는 관리자는 이런 변경을 할 수 없고, `shell`이나 에이전트가 있는 계정의 비밀번호를 바꾸거나 그 계정을
 다시 켤 수도 없어요. 다만 홈 폴더가 넓은 계정을 넘겨받으면 그 폴더만큼의 권한을 얻으니, 관리자는 믿을 수 있는
 사람만 만드세요.

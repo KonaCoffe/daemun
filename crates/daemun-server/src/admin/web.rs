@@ -23,12 +23,30 @@ impl AdminService {
             // Config writers take this lock, so a port change and this do not undo each other.
             let _guard = self.port_change.lock().await;
             let mut cfg = self.config();
+            // Not part of how the console is reached, and it may have changed meanwhile.
+            let terminal = cfg.web.terminal;
             cfg.web = web;
+            cfg.web.terminal = terminal;
             cfg.save(&self.dir)
                 .map_err(|e| AdminError::Internal(format!("saving config.toml: {e:#}").into()))?;
             *self.config.write().expect("config lock poisoned") = cfg;
         }
         tracing::info!(target: "audit", user = %by, peer = "admin", op = "web-set", path = %url);
+        Ok(())
+    }
+
+    /// Turns the web terminal on or off (§24). Off, open terminals end within seconds.
+    pub async fn set_web_terminal(&self, on: bool) -> AdminResult<()> {
+        {
+            let _guard = self.port_change.lock().await;
+            let mut cfg = self.config();
+            cfg.web.terminal = on;
+            cfg.save(&self.dir)
+                .map_err(|e| AdminError::Internal(format!("saving config.toml: {e:#}").into()))?;
+            *self.config.write().expect("config lock poisoned") = cfg;
+        }
+        let state = if on { "on" } else { "off" };
+        tracing::info!(target: "audit", user = "", peer = "admin", op = "web-terminal-set", path = state);
         Ok(())
     }
 }

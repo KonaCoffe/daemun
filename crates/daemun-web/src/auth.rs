@@ -6,14 +6,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use axum::Json;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use cookie::{Cookie, SameSite};
 use daemun_core::admins::{Admin, AdminDb};
-use daemun_core::api::AdminError;
+use daemun_core::api::{AdminError, AdminPatch};
+use daemun_core::users::{validate_name, validate_password};
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
@@ -208,8 +209,22 @@ pub struct SessionState {
     pub admins_exist: bool,
     pub admin: Option<String>,
     pub csrf: Option<String>,
-    /// Whether this admin may open the web terminal (§24).
+    /// Whether this admin is a server administrator (§12.4).
+    pub server: bool,
+    /// Whether this admin may open the web terminal now (§24): the right, and the switch.
     pub terminal: bool,
+}
+
+impl SessionState {
+    fn of(state: &AppState, admin: &Admin, csrf: String) -> Self {
+        Self {
+            admins_exist: true,
+            admin: Some(admin.name.clone()),
+            csrf: Some(csrf),
+            server: admin.is_server_admin(),
+            terminal: admin.terminal && crate::terminal::turned_on(state),
+        }
+    }
 }
 
 pub async fn session(
@@ -218,14 +233,18 @@ pub async fn session(
 ) -> Result<Json<SessionState>, ApiError> {
     let admins = state.admins.load().map_err(AdminError::from)?;
     let current = match cookie_token(&state, &headers) {
-        Some(t) => live_session(&state, &t)?.map(|(s, a)| (a.terminal, s)),
+        Some(t) => live_session(&state, &t)?,
         None => None,
     };
-    Ok(Json(SessionState {
-        admins_exist: !admins.is_empty(),
-        admin: current.as_ref().map(|(_, s)| s.admin.clone()),
-        terminal: current.as_ref().is_some_and(|(t, _)| *t),
-        csrf: current.map(|(_, s)| s.csrf),
+    Ok(Json(match current {
+        Some((s, a)) => SessionState::of(&state, &a, s.csrf),
+        None => SessionState {
+            admins_exist: !admins.is_empty(),
+            admin: None,
+            csrf: None,
+            server: false,
+            terminal: false,
+        },
     }))
 }
 
@@ -244,42 +263,132 @@ pub async fn login(
     if !state.limiter.try_attempt(ip) {
         return Err(ApiError::TooManyAttempts);
     }
-    let admins = state.admins.load().map_err(AdminError::from)?;
     let name = body.name.clone();
-    let permit = state
-        .hasher
-        .acquire()
-        .await
-        .map_err(|e| AdminError::Internal(e.to_string().into()))?;
-    let found = tokio::task::spawn_blocking(move || {
-        admins
-            .verify(&body.name, &body.password)
-            .map(|a| (a.name.clone(), a.terminal, a.hash.clone()))
-    })
-    .await
-    .map_err(|e| AdminError::Internal(e.to_string().into()))?;
-    // The hash is done: a failed login's delay below must not hold a slot others wait for.
-    drop(permit);
-
-    let Some((admin, terminal, hash)) = found else {
+    let Some(admin) = verify(&state, body.name, body.password).await? else {
         tracing::warn!(target: "audit", op = "web-login-failed", user = %daemun_core::users::log_name(&name), peer = %ip, path = "");
         tokio::time::sleep(state.fail_delay).await;
         return Err(ApiError::Unauthorized("wrong name or password".into()));
     };
     state.limiter.clear(ip);
-    tracing::info!(target: "audit", op = "web-login", user = %admin, peer = %ip, path = "");
-    let (token, session) = state.sessions.create(admin.clone(), hash, state.ttl);
-    let body = SessionState {
-        admins_exist: true,
-        admin: Some(admin),
-        csrf: Some(session.csrf),
-        terminal,
-    };
-    Ok((
-        [(header::SET_COOKIE, set_cookie(&state, token, state.ttl))],
-        Json(body),
+    tracing::info!(target: "audit", op = "web-login", user = %admin.name, peer = %ip, path = "");
+    Ok(start_session(&state, &admin))
+}
+
+/// The administrator, if the password is right.
+async fn verify(
+    state: &AppState,
+    name: String,
+    password: String,
+) -> Result<Option<Admin>, ApiError> {
+    let admins = state.admins.load().map_err(AdminError::from)?;
+    // Given back when the hash is done: a failed login's delay must not hold a slot others
+    // wait for.
+    let _permit = state
+        .hasher
+        .acquire()
+        .await
+        .map_err(|e| AdminError::Internal(e.to_string().into()))?;
+    tokio::task::spawn_blocking(move || admins.verify(&name, &password).cloned())
+        .await
+        .map_err(|e| AdminError::Internal(e.to_string().into()).into())
+}
+
+/// Logs `admin` in: the answer sets the cookie and carries the CSRF token.
+fn start_session(state: &AppState, admin: &Admin) -> Response {
+    let (token, session) = state
+        .sessions
+        .create(admin.name.clone(), admin.hash.clone(), state.ttl);
+    (
+        [(header::SET_COOKIE, set_cookie(state, token, state.ttl))],
+        Json(SessionState::of(state, admin, session.csrf)),
     )
-        .into_response())
+        .into_response()
+}
+
+fn entry(state: &AppState, name: &str) -> Result<Admin, ApiError> {
+    let admins = state.admins.load().map_err(AdminError::from)?;
+    admins
+        .get(name)
+        .cloned()
+        .ok_or_else(|| AdminError::from(Reason::AdminNotFound { name: name.into() }).into())
+}
+
+#[derive(Deserialize)]
+pub struct Setup {
+    pub code: String,
+    pub name: String,
+    pub password: String,
+}
+
+/// Makes the first administrator with the code of `daemun admin setup-code`, and logs them
+/// in. Guesses count as failed logins.
+pub async fn setup(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    JsonBody(body): JsonBody<Setup>,
+) -> Result<Response, ApiError> {
+    let ip = peer.ip();
+    let name = body.name.trim();
+    // Says nothing about the code, so a refused password is not a guess.
+    validate_name(name).map_err(AdminError::invalid)?;
+    validate_password(name, &body.password).map_err(AdminError::invalid)?;
+    if !state.limiter.try_attempt(ip) {
+        return Err(ApiError::TooManyAttempts);
+    }
+    let made = state
+        .admin
+        .first_admin(&body.code, name, &body.password)
+        .await;
+    if let Err(e) = made {
+        tracing::warn!(target: "audit", op = "web-setup-failed", user = %name, peer = %ip, path = "");
+        tokio::time::sleep(state.fail_delay).await;
+        return Err(e.into());
+    }
+    state.limiter.clear(ip);
+    tracing::info!(target: "audit", op = "web-setup", user = %name, peer = %ip, path = "");
+    Ok(start_session(&state, &entry(&state, name)?))
+}
+
+/// Checks the password of the administrator making a request, for changes a stolen session
+/// must not be enough for. Wrong ones count towards the lockout.
+pub(crate) async fn confirm(
+    state: &AppState,
+    admin: &str,
+    ip: IpAddr,
+    password: String,
+) -> Result<(), ApiError> {
+    if !state.limiter.try_attempt(ip) {
+        return Err(ApiError::TooManyAttempts);
+    }
+    if verify(state, admin.to_string(), password).await?.is_none() {
+        tracing::warn!(target: "audit", op = "web-confirm-failed", user = %admin, peer = %ip, path = "");
+        tokio::time::sleep(state.fail_delay).await;
+        return Err(AdminError::from(Reason::WrongPassword).into());
+    }
+    state.limiter.clear(ip);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct OwnPassword {
+    pub current: String,
+    pub password: String,
+}
+
+/// Any administrator's own password. Ends their sessions, this one too, and starts a new one.
+pub async fn change_password(
+    State(state): State<AppState>,
+    Extension(AdminName(admin)): Extension<AdminName>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    JsonBody(body): JsonBody<OwnPassword>,
+) -> Result<Response, ApiError> {
+    confirm(&state, &admin, peer.ip(), body.current).await?;
+    let patch = AdminPatch {
+        password: Some(body.password),
+        ..Default::default()
+    };
+    state.admin.update_admin(&admin, patch).await?;
+    Ok(start_session(&state, &entry(&state, &admin)?))
 }
 
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -316,8 +425,9 @@ pub async fn require_admin(
             return Err(AdminError::from(Reason::CsrfMismatch).into());
         }
     }
+    let who = session.admin.clone();
     req.extensions_mut().insert(AdminName(session.admin));
     req.extensions_mut().insert(SessionToken(token));
     req.extensions_mut().insert(session.expires);
-    Ok(next.run(req).await)
+    Ok(daemun_server::audit::acting(who, next.run(req)).await)
 }

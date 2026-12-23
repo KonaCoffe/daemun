@@ -1,4 +1,5 @@
-//! What is on this computer, the Windows Installer run, and the first administrator.
+//! What is on this computer, the Windows Installer run, and the code that makes the first
+//! administrator.
 
 use std::ffi::c_void;
 use std::io::{self, Read, Write};
@@ -6,7 +7,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 
 use daemun_core::admins::AdminDb;
@@ -57,11 +58,8 @@ pub fn current_config() -> Result<Option<Config>, String> {
     Config::load(&dir).map(Some).map_err(|e| format!("{e:#}"))
 }
 
-/// Names of the web console administrators already there.
-pub fn admins() -> Vec<String> {
-    AdminDb::load(&data_dir().admins_file())
-        .map(|db| db.admins().iter().map(|a| a.name.clone()).collect())
-        .unwrap_or_default()
+fn has_admins() -> bool {
+    AdminDb::load(&data_dir().admins_file()).is_ok_and(|db| !db.is_empty())
 }
 
 fn triple(v: &str) -> Vec<u64> {
@@ -152,31 +150,33 @@ pub fn report(why: &str) {
     }
 }
 
-/// The first administrator, added with `daemun admin add` once the program is installed.
-#[derive(Clone)]
-pub struct NewAdmin {
-    pub name: String,
-    pub password: String,
-    pub terminal: bool,
-}
-
 #[derive(Clone)]
 pub enum Action {
     Install {
         properties: Vec<(&'static str, String)>,
-        admin: Option<NewAdmin>,
+        /// The web console will be on.
+        console: bool,
     },
     Remove,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    Installed,
+    Installed(FirstAdmin),
     /// Installed, and the service did not stay up.
     NotStarted,
-    /// Installed, and `daemun admin add` failed with this.
-    NoAdmin(String),
     Removed,
+}
+
+/// What the last screen says about the console's first administrator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FirstAdmin {
+    /// The one-time code to enter at the first login.
+    Code(String),
+    /// No code could be made; `daemun admin setup-code` makes one.
+    NoCode,
+    /// There is an administrator already, or no console.
+    NotNeeded,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -184,7 +184,6 @@ pub enum Stage {
     #[default]
     Installing,
     Removing,
-    Admin,
     Starting,
 }
 
@@ -255,51 +254,30 @@ pub fn run(action: Action) -> Result<Outcome, String> {
         return Err("this build carries no MSI (set DAEMUN_MSI when building)".into());
     }
     carried(&action).map_err(|e| e.to_string())?;
-    let Action::Install { admin, .. } = action else {
+    let Action::Install { console, .. } = action else {
         return Ok(Outcome::Removed);
     };
-    if let Some(admin) = admin {
-        stage(Stage::Admin);
-        if let Err(why) = add_admin(&admin) {
-            return Ok(Outcome::NoAdmin(why));
-        }
-    }
     stage(Stage::Starting);
-    Ok(if service_stays_up() {
-        Outcome::Installed
+    if !service_stays_up() {
+        return Ok(Outcome::NotStarted);
+    }
+    Ok(Outcome::Installed(if !console || has_admins() {
+        FirstAdmin::NotNeeded
     } else {
-        Outcome::NotStarted
-    })
+        setup_code().map_or(FirstAdmin::NoCode, FirstAdmin::Code)
+    }))
 }
 
-/// `daemun admin add --password-stdin [--terminal] -- <name>`: the password goes through a
-/// pipe, never on a command line.
-fn add_admin(admin: &NewAdmin) -> Result<(), String> {
-    let mut cmd = Command::new(daemun_exe());
-    cmd.args(["admin", "add", "--password-stdin"]);
-    if admin.terminal {
-        cmd.arg("--terminal");
-    }
-    let mut child = cmd
-        .arg("--")
-        .arg(&admin.name)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+/// `daemun admin setup-code`: setup makes no account itself; whoever installs chooses the
+/// name and password in the console, with this code (docs/DESIGN.md §12.4).
+fn setup_code() -> Option<String> {
+    let out = Command::new(daemun_exe())
+        .args(["admin", "setup-code"])
         .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("{}: {e}", daemun_exe().display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(format!("{}\n", admin.password).as_bytes())
-            .map_err(|e| e.to_string())?;
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
+        .output()
+        .ok()?;
+    let code = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !code.is_empty()).then_some(code)
 }
 
 /// The MSI does not wait for the service, and one that cannot use its settings (a port in

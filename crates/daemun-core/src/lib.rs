@@ -10,11 +10,15 @@ pub mod ipc;
 pub mod lnk;
 pub mod mountcsv;
 pub mod perm;
+#[cfg(windows)]
+pub mod privileges;
 pub mod reason;
 pub mod remote;
 pub mod secret;
+pub mod setup;
 pub mod shares;
 pub mod size;
+pub mod sshkey;
 pub mod term;
 pub mod update;
 pub mod users;

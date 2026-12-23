@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type OptValue, type ShareHealth, type ShareInfo, type ShareKind, type SharePatch, type ShareSecrets, type ShareTestReport } from "../api";
+  import { api, type AgentInfo, type OptValue, type ShareHealth, type ShareInfo, type ShareKind, type SharePatch, type ShareSecrets, type ShareTestReport } from "../api";
   import { app } from "../state.svelte";
   import { limit } from "../lib/format";
   import { say } from "../lib/toast.svelte";
@@ -100,7 +100,7 @@
   }
 
   // ---- add / change ----
-  type Kind = "local" | "ftp" | "sftp";
+  type Kind = "local" | "ftp" | "sftp" | "agent";
   /** Fields of a share listing that are not remote options. */
   const META = new Set(["name", "kind", "path", "quota", "used", "allow_symlink_create", "mounted_by", "has_password", "has_key", "host_key", "health"]);
   /** Options with their own field in the form; the rest go in the options box. */
@@ -108,6 +108,7 @@
     local: [],
     ftp: ["host", "port", "tls", "user", "root", "encoding"],
     sftp: ["host", "port", "user", "auth", "root"],
+    agent: ["agent", "export", "root"],
   };
   const ENCODINGS = ["utf-8", "cp949", "euc-kr", "shift_jis", "euc-jp", "gb18030", "gbk", "big5", "windows-1252", "iso-8859-1"];
 
@@ -131,6 +132,11 @@
   let keyName = $state("");
   let keyPassphrase = $state("");
   let advanced = $state("");
+  // agent
+  let agent = $state("");
+  let exported = $state("");
+  let agents = $state<AgentInfo[]>([]);
+  const exports = $derived(agents.find((a) => a.name === agent)?.exports ?? []);
   let formError: unknown = $state(null);
   let busy = $state(false);
 
@@ -168,10 +174,14 @@
   }
 
   function reset() {
-    host = port = user = root = password = keyText = keyName = keyPassphrase = advanced = "";
+    host = port = user = root = password = keyText = keyName = keyPassphrase = advanced = agent = exported = "";
     tls = "explicit";
     encoding = "utf-8";
     auth = "password";
+    api.agents().then(
+      (list) => (agents = list),
+      () => (agents = []),
+    );
   }
 
   function openAdd() {
@@ -204,6 +214,8 @@
       tls = String(o.tls ?? "explicit");
       encoding = String(o.encoding ?? "utf-8");
       auth = String(o.auth ?? "password");
+      agent = String(o.agent ?? "");
+      exported = String(o.export ?? "");
       advanced = Object.entries(o)
         .filter(([k]) => !BASIC[s.kind].includes(k))
         .map(([k, v]) => `${k} = ${formatValue(v)}`)
@@ -225,12 +237,17 @@
     const set = (k: string, v: string, dflt = "") => {
       if (v.trim() !== "" && v.trim() !== dflt) o[k] = v.trim();
     };
+    set("root", root, "/");
+    if (kind === "agent") {
+      set("agent", agent);
+      set("export", exported);
+      return o;
+    }
     set("host", host);
     // `bind:value` on a number input hands back a number (or null when empty), not a string.
     const p = String(port ?? "").trim();
     if (p !== "") o.port = Number(p);
     set("user", user);
-    set("root", root, "/");
     if (kind === "ftp") {
       set("tls", tls, "explicit");
       set("encoding", encoding, "utf-8");
@@ -242,6 +259,7 @@
 
   function secrets(): ShareSecrets {
     const out: ShareSecrets = {};
+    if (kind === "agent") return out;
     if (password !== "") out.password = password;
     if (kind === "sftp" && keyText) out.key = keyText;
     if (kind === "sftp" && keyPassphrase !== "") out.key_passphrase = keyPassphrase;
@@ -292,6 +310,7 @@
   function where(s: ShareInfo): string {
     if (s.kind === "local") return s.path;
     const o = options(s);
+    if (s.kind === "agent") return `agent://${o.agent}/${o.export}${o.root ?? ""}`;
     const scheme = s.kind === "sftp" ? "sftp" : o.tls === "none" ? "ftp" : o.tls === "implicit" ? "ftps" : "ftpes";
     const p = o.port ?? (s.kind === "sftp" ? 22 : o.tls === "implicit" ? 990 : 21);
     const u = o.user ?? (s.kind === "ftp" ? "anonymous" : "");
@@ -455,6 +474,7 @@
           <label><input type="radio" name="kind" value="local" bind:group={kind} />{t("이 서버")}</label>
           <label><input type="radio" name="kind" value="ftp" bind:group={kind} />{t("FTP 서버")}</label>
           <label><input type="radio" name="kind" value="sftp" bind:group={kind} />{t("SFTP 서버")}</label>
+          <label><input type="radio" name="kind" value="agent" bind:group={kind} />{t("에이전트")}</label>
         </div>
       </fieldset>
     {/if}
@@ -477,6 +497,27 @@
         <label class="row-check"><input type="checkbox" bind:checked={allowLinks} />{t("사용자가 이 폴더 안에 심볼릭 링크를 만들 수 있음")}</label>
         <p class="hint">{isWindows() ? t("기존 링크와 바로가기는 이 설정과 상관없이 따라갑니다.") : t("기존 심볼릭 링크는 이 설정과 상관없이 따라갑니다.")}</p>
       </div>
+    {:else if kind === "agent"}
+      <div class="pair">
+        <div class="field">
+          <label for="ga">{t("에이전트")}</label>
+          <select id="ga" required bind:value={agent}>
+            {#if agent && !agents.some((a) => a.name === agent)}<option value={agent}>{agent}</option>{/if}
+            {#each agents as a (a.name)}<option value={a.name}>{a.name}{a.online ? "" : ` (${t("꺼져 있음")})`}</option>{/each}
+          </select>
+        </div>
+        <div class="field">
+          <label for="ge">{t("내보낸 폴더")}</label>
+          <input id="ge" type="text" class="mono" list="agent-exports" autocomplete="off" required bind:value={exported} />
+          <datalist id="agent-exports">{#each exports as x (x.name)}<option value={x.name}></option>{/each}</datalist>
+        </div>
+      </div>
+      <div class="field">
+        <label for="gr">{t("그 안의 폴더")}</label>
+        <input id="gr" type="text" class="mono" placeholder="/" bind:value={root} />
+        <p class="hint">{t("에이전트를 등록할 때 --export로 내보낸 폴더만 쓸 수 있습니다.")}</p>
+      </div>
+      {@render options_box()}
     {:else}
       <div class="pair">
         <div class="field">
@@ -555,6 +596,9 @@
           <p class="mono">{editing.host_key ?? t("아직 신뢰하지 않음: 점검에서 서버의 키를 확인하세요")}</p>
         </div>
       {/if}
+      {@render options_box()}
+    {/if}
+    {#snippet options_box()}
       <details class="field" open={advanced !== ""}>
         <summary>{t("고급 설정")}</summary>
         <textarea id="radv" class="mono" rows="6" spellcheck="false" placeholder={kind === "ftp" ? "passive_host = reply\nserver_timezone = +09:00\nmax_connections = 2" : "max_connections = 2\nrename = plain"} bind:value={advanced}></textarea>
@@ -567,7 +611,7 @@
           {/if}
         </p>
       </details>
-    {/if}
+    {/snippet}
     <ErrorBox error={formError} />
     <div class="row">
       <button type="button" class="btn btn-quiet" onclick={() => dialog.close()}>{t("취소")}</button>

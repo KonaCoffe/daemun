@@ -47,14 +47,14 @@ The name reads like the English word *daemon*, and it also means the main gate i
 | **SFTP** | Upload, download, list, rename, delete, create folder. Per-request read size limit; rename never overwrites an existing file |
 | **Accounts** | Own account file, Argon2id hashes, enable/disable, per-account permissions `r` `w` `d` `m` |
 | **Home jail** | Every path is resolved inside the account's folder. Escapes through `..`, `\`, `C:`, `:stream` and `CON` are rejected |
-| **Login defense** | Unknown accounts take as long as wrong passwords, delay after each failure, attempt limit per connection, temporary block for addresses that fail often, concurrent connection limit, login time limit, limit on concurrent hashing |
+| **Login defense** | SSH public keys per account and key-only login, password rules, unknown accounts take as long as wrong passwords, delay after each failure, attempt limit per connection, temporary block for addresses that fail often, concurrent connection limit, login time limit, limit on concurrent hashing |
 | **Host key** | Creates an Ed25519 key on first run; `daemun hostkey` prints its SHA256 fingerprint |
 | **Audit records** | Logins and file changes are logged under the `audit` target |
 | **Windows service** | `daemun service install`, starts at boot, locks down data folder permissions |
 | **Live administration** | The CLI talks directly to the running server. A new account can log in right away; list and disconnect sessions |
 | **Port change** | Change the SFTP port while running without dropping connections |
-| **Firewall** | A Windows Firewall rule bound to the `daemun.exe` process, not to a port. Only the port it is listening on is open, whichever that is |
-| **Web console** | An admin UI built into the executable. Gate, port, accounts, shared folders, connected, records, logs, settings |
+| **Firewall** | A Windows Firewall rule bound to the `daemun.exe` process, not to a port. Only the port it is listening on is open, whichever that is. New installations let in only the internal network (private IP ranges) |
+| **Web console** | An admin UI built into the executable. Gate, port, accounts, shared folders, agents, connected, records, logs, settings |
 | **Languages** | The web console speaks Korean (default) and English. Put a language pack JSON in `<data folder>/i18n/` to add a language or change wording without rebuilding. The CLI and logs are in English |
 | **Shared folders** | Attach a local or UNC folder at any path in an account (`/공용`, `/teams/a`) with its own permissions. Changes apply immediately, even to connected sessions |
 | **Links and shortcuts** | Symbolic links, junctions and `.lnk` shortcuts are followed only when they point inside the account's folders; otherwise they show as broken links |
@@ -66,7 +66,7 @@ The name reads like the English word *daemon*, and it also means the main gate i
 | **Retention** | Both records are pruned hourly by age and size. The server log is split into files of a set size. Change the limits while running from **Settings › Log retention** on the web or with `daemun log retention`, and prune right away with `daemun log prune` |
 | **Self-update** | From an SSH session, `daemun service update <exe>` installs a new build, checks that it responds, and rolls back to the previous version and settings if it doesn't |
 | **Admin shell** | `ssh` commands and an interactive shell (ConPTY) for accounts given the `shell` right. Runs as the service account |
-| **Web terminal** | A shell in the browser for web console admins given the `terminal` right. Removing the right closes open terminals within seconds |
+| **Web terminal** | Off by default. When on, a shell in the browser for web console admins given the `terminal` right. Removing the right closes open terminals within seconds |
 | **Agent** | Put `daemun-agent.exe` on a server behind NAT and it connects out to Daemun. Attach that server's folders as shared folders, get a shell with `ssh -J`, and update the agent |
 
 ## Quick start
@@ -79,7 +79,7 @@ cd daemun
 cd web; npm ci; npm run build; cd ..
 cargo build --release
 
-.\target\release\daemun.exe user add alice --home D:\sftp\alice   # asks for the password twice (8+ characters)
+.\target\release\daemun.exe user add alice --home D:\sftp\alice   # asks for the password twice (10+ characters)
 .\target\release\daemun.exe run                                    # listens on 0.0.0.0:2222
 ```
 
@@ -121,26 +121,28 @@ $machine = [Environment]::GetEnvironmentVariable("Path", "Machine")
 ### Installers (setup.exe, MSI)
 
 Running the release's `daemun-<version>-x86_64-windows-setup.exe` does the above on screen. In Korean or English, it asks for the
-SFTP port, the web console (port, and a TLS certificate and key when other computers may connect) and the first web console
-administrator, then installs. It installs to `C:\Program Files\Daemun`, adds that folder to PATH, and registers and starts the
+SFTP port, the web console (port, and a TLS certificate and key when other computers may connect) and the addresses that
+may connect, then installs. Setup creates no administrator: enter the one-time setup code from its last screen in the web console, and
+choose the name and password there. It installs to `C:\Program Files\Daemun`, adds that folder to PATH, and registers and starts the
 service. Run again, it offers an update that keeps the settings, a change of settings, or removal. Removal keeps
 `%ProgramData%\Daemun` (settings, accounts, host keys, logs).
 
-To install without screens, use the `.msi` of the same release, and create the administrator yourself.
+To install without screens, use the `.msi` of the same release.
 
 ```powershell
 msiexec /i daemun-<version>-x86_64-windows.msi /qn DAEMUN_PORT=2222 DAEMUN_WEB=127.0.0.1:8022
-daemun admin add admin            # in a new elevated terminal; the password is prompted for
+daemun admin setup-code           # in a new elevated terminal; enter the code in the web console to create the first administrator
 ```
 
 `DAEMUN_WEB` also takes `off`, and an address other than loopback needs `DAEMUN_WEB_CERT` and `DAEMUN_WEB_KEY` (PEM paths).
+`DAEMUN_REMOTE` is who may connect (private IP ranges by default, `any` for everyone).
 An existing `config.toml` changes only with `DAEMUN_UPDATE=1`. The details are in [docs/DESIGN.en.md §14.3](docs/DESIGN.en.md).
 
 ### Linux packages (deb, rpm)
 
 ```bash
 sudo apt install ./daemun_<version>-1_amd64.deb     # or sudo dnf install ./daemun-<version>-1.x86_64.rpm
-sudo -u daemun daemun admin add admin               # first web console administrator
+sudo -u daemun daemun admin setup-code              # one-time code for the first web console login
 systemctl status daemun
 ```
 
@@ -188,6 +190,15 @@ daemun user del bob
 | `m` | Create folders |
 
 Passwords are never taken as command arguments, so they don't end up in shell history. In scripts, pass them with `--password-stdin`.
+They need at least 10 characters, mixing two or more of upper case, lower case, digits and symbols.
+
+SSH public keys work too. Once a key is registered, password login can be turned off.
+
+```powershell
+daemun user key add bob C:\keys\bob.pub
+daemun user set bob --key-only true
+```
+
 If the server is running, the CLI sends the change to the server and it takes effect immediately. If it is stopped, the CLI edits the files and the server reads them on its next start.
 
 ## Shared folders
@@ -285,6 +296,10 @@ max_attempts_per_conn = 3
 max_failures_per_ip = 20    # addresses failing this many times within 10 minutes are blocked for a while, 0 turns it off
 failure_window_secs = 600
 hash_concurrency = 0        # 0 = half the number of CPU cores
+
+[firewall]
+manage = true
+remote = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10"   # who may connect; "any" lets everyone in
 ```
 
 Logging follows `DAEMUN_LOG` (default `info,russh=warn`). To see only audit records, set it to `audit=info,warn`.
@@ -292,10 +307,14 @@ Logging follows `DAEMUN_LOG` (default `info,russh=warn`). To see only audit reco
 ## Web console
 
 `daemun.exe` serves the admin console itself at `127.0.0.1:8022`, so there is nothing extra to install on the server.
-Create the first admin with `daemun admin add <name>`.
+With no admin yet, the first page creates one. It takes the one-time code from `daemun admin setup-code` on the server.
 
-A web console admin with the `terminal` right effectively holds server administrator (LocalSystem) rights. They can open a service account shell,
+The web terminal is off by default. Turn it on in Settings or with `daemun web terminal on`; only admins with the `terminal` right can use it,
+and new admins do not have it.
+
+A web console admin with the `server` right effectively holds server administrator (LocalSystem) rights. They can manage other admins and the firewall,
 give accounts the `shell` right or an agent, and place home folders and local shared folders at any path on the server.
+The `terminal` right includes this.
 Admins without this right can't make these changes, and they can't change the password of, or re-enable, an account that has `shell` or an agent.
 However, taking over an account with a broad home folder grants rights over that folder, so only create admins you trust.
 

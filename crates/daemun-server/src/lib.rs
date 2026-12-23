@@ -243,17 +243,24 @@ pub const ALGORITHMS: Preferred = Preferred {
     compression: Cow::Borrowed(&[compression::NONE]),
 };
 
+/// Keys a client may offer on one connection before it is cut off.
+const KEY_OFFERS: usize = 10;
+
 pub fn ssh_config(cfg: &Config, host_key: PrivateKey) -> russh::server::Config {
     let idle = cfg.server.idle_timeout_secs;
     russh::server::Config {
         server_id: russh::SshId::Standard(
             format!("SSH-2.0-Daemun_{}", env!("CARGO_PKG_VERSION")).into(),
         ),
-        // Public keys are for agents only (`agent:<name>`, §18.3); accounts use passwords.
         methods: (&[MethodKind::Password, MethodKind::PublicKey][..]).into(),
         auth_rejection_time: Duration::from_secs(1),
         auth_rejection_time_initial: Some(Duration::ZERO),
-        max_auth_attempts: cfg.auth.max_attempts_per_conn,
+        // russh counts the opening `none` and every key the client offers and we do not know
+        // too; the handler counts wrong passwords itself (`max_attempts_per_conn`).
+        max_auth_attempts: match cfg.auth.max_attempts_per_conn {
+            0 => 0,
+            n => n + KEY_OFFERS,
+        },
         inactivity_timeout: (idle > 0).then(|| Duration::from_secs(idle)),
         // No SSH keepalives: russh sends them before authentication too, and an OpenSSH
         // client that is still waiting for its password then drops the connection

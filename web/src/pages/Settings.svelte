@@ -1,6 +1,8 @@
 <script lang="ts">
   import { app } from "../state.svelte";
   import { isWindows, restartHint } from "../lib/platform";
+  import Admins from "../lib/Admins.svelte";
+  import WebTerminalSwitch from "../lib/WebTerminalSwitch.svelte";
   import WebForm from "../lib/WebForm.svelte";
   import RetentionForm from "../lib/RetentionForm.svelte";
   import { t, parts } from "../i18n/index.svelte";
@@ -17,7 +19,7 @@
 </div>
 <div class="narrow">
   <p class="notice">
-    {#each parts("웹 관리와 로그 보관 외의 설정을 바꾸려면 서버의 데이터 폴더{where}에 있는 {file}을 고친 뒤 {restart}", { restart: restartHint() }) as p, i (i)}{#if p.slot === "where"}{#if s?.data_dir}&#32;(<code>{s.data_dir}</code>){:else if isWindows()}&#32;({t("기본")} <code>%ProgramData%\Daemun</code>){/if}{:else if p.slot === "file"}<code>config.toml</code>{:else}{p.text}{/if}{/each}
+    {#each parts("이 화면과 포트 화면에 없는 설정을 바꾸려면 서버의 데이터 폴더{where}에 있는 {file}을 고친 뒤 {restart}", { restart: restartHint() }) as p, i (i)}{#if p.slot === "where"}{#if s?.data_dir}&#32;(<code>{s.data_dir}</code>){:else if isWindows()}&#32;({t("기본")} <code>%ProgramData%\Daemun</code>){/if}{:else if p.slot === "file"}<code>config.toml</code>{:else}{p.text}{/if}{/each}
   </p>
 
   <section>
@@ -39,6 +41,10 @@
     {/if}
     <WebForm />
   </section>
+
+  <WebTerminalSwitch />
+
+  <Admins />
 
   <section>
     <h2>{t("호스트 키")}</h2>

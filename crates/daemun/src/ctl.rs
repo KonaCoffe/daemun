@@ -54,6 +54,14 @@ pub fn status() -> anyhow::Result<()> {
     println!("  uptime      {}", human_duration(s.uptime_secs));
     println!("  host key    {}", s.host_key_fingerprint);
     println!("  firewall    {firewall}");
+    if s.firewall != FirewallState::Unmanaged {
+        let note = if daemun_core::config::remote_is_any(&s.firewall_remote) {
+            " (every address; limit it with `daemun firewall set --remote private`)"
+        } else {
+            ""
+        };
+        println!("  lets in     {}{note}", s.firewall_remote);
+    }
     if let Some(u) = &s.last_update {
         println!("  last update {u}");
     }

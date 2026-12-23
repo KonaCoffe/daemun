@@ -328,6 +328,10 @@ pub(crate) mod win {
             Duration::from_secs(30),
         );
         tracing::info!(data_dir = %dir.path().display(), "starting as a Windows service");
+        match daemun_core::privileges::drop_unused() {
+            Ok(removed) => tracing::debug!(?removed, "privileges the service does not use"),
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "keeping unused privileges"),
+        }
 
         // Locked at install, so normally only checked; refusing beats serving keys or
         // accounts that others could read or have placed.

@@ -1,12 +1,15 @@
 //! SFTP account management. The running server is the only writer of users.toml.
 
-use daemun_core::api::{AdminError, AdminResult, Event, MountImport, NewUser, UserInfo, UserPatch};
+use daemun_core::api::{
+    AdminError, AdminResult, Event, MountImport, NewUser, SshKeyInfo, UserInfo, UserPatch,
+};
 use daemun_core::config::Config;
 use daemun_core::mountcsv::{self, ImportReport};
 use daemun_core::reason::Reason;
 use daemun_core::shares::ShareDb;
 use daemun_core::size::ByteSize;
-use daemun_core::users::{self, Mount, UserDb};
+use daemun_core::sshkey::SshKey;
+use daemun_core::users::{self, Mount, User, UserDb};
 
 use crate::fs::quota::user_key;
 
@@ -28,16 +31,26 @@ impl AdminService {
                 used: self.state.quota.get(&user_key(&u.name)).map(|q| q.used()),
                 mounts: u.mounts.clone(),
                 agents: u.agents.clone(),
+                keys: SshKeyInfo::list(&u.keys),
+                key_only: u.key_only,
             })
             .collect()
     }
 
     pub async fn add_user(&self, user: NewUser) -> AdminResult<()> {
         users::validate_name(&user.name).map_err(invalid)?;
-        users::validate_password(&user.password).map_err(invalid)?;
+        users::validate_password(&user.name, &user.password).map_err(invalid)?;
         let home = users::normalize_home(&user.home).map_err(invalid)?;
         let mounts = check_mounts(&self.state.shares(), &user.mounts)?;
         let name = user.name.clone();
+        let detail = format!(
+            "home={} perm={} shell={} keys={} agents={}",
+            home.display(),
+            user.perm,
+            user.shell,
+            user.keys.len(),
+            user.agents.join(",")
+        );
         self.edit_users(move |db| {
             if db.get(&user.name).is_some() {
                 return Err(Reason::UserExists {
@@ -49,16 +62,20 @@ impl AdminService {
             db.set_shell(&user.name, user.shell)?;
             db.set_quota(&user.name, quota_setting(user.quota))?;
             db.set_mounts(&user.name, &mounts)?;
+            db.set_agents(&user.name, &user.agents).map_err(invalid)?;
+            db.set_keys(&user.name, &user.keys).map_err(invalid)?;
+            db.set_key_only(&user.name, user.key_only)
+                .map_err(invalid)?;
             Ok(())
         })
         .await?;
-        audit("user-add", &name);
+        audit("user-add", &name, &detail);
         Ok(())
     }
 
     pub async fn update_user(&self, name: &str, patch: UserPatch) -> AdminResult<()> {
         if let Some(pw) = &patch.password {
-            users::validate_password(pw).map_err(invalid)?;
+            users::validate_password(name, pw).map_err(invalid)?;
         }
         let home = match &patch.home {
             Some(h) => Some(users::normalize_home(h).map_err(invalid)?),
@@ -68,8 +85,9 @@ impl AdminService {
         // goes too, as do `ssh -J` hops made under agent rights that changed.
         let disable =
             patch.enabled == Some(false) || patch.password.is_some() || patch.agents.is_some();
-        // Taking shell rights away also ends the shells already open. Only a change
-        // counts: forms send `shell: false` on every save.
+        let detail = changes(&patch);
+        // Taking shell rights or a key away, or the password as a way in, also ends the
+        // sessions already open. Only a change counts: forms send `shell: false` on every save.
         let revoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let revoked_in = revoked.clone();
         let target = name.to_string();
@@ -103,10 +121,27 @@ impl AdminService {
             if let Some(agents) = &patch.agents {
                 db.set_agents(&target, agents).map_err(invalid)?;
             }
+            let before = db
+                .get(&target)
+                .map(|u| (u.keys.clone(), u.key_only))
+                .unwrap_or_default();
+            // Turned off before keys go and on after they come, so both fit in one change.
+            if patch.key_only == Some(false) {
+                db.set_key_only(&target, false).map_err(invalid)?;
+            }
+            if let Some(keys) = &patch.keys {
+                db.set_keys(&target, keys).map_err(invalid)?;
+            }
+            if patch.key_only == Some(true) {
+                db.set_key_only(&target, true).map_err(invalid)?;
+            }
+            if db.get(&target).is_some_and(|u| login_narrowed(&before, u)) {
+                revoked_in.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             Ok(())
         })
         .await?;
-        audit("user-update", name);
+        audit("user-update", name, &detail);
         if disable || revoked.load(std::sync::atomic::Ordering::Relaxed) {
             self.kick_user(name);
         }
@@ -212,7 +247,7 @@ impl AdminService {
             Ok(())
         })
         .await?;
-        audit("user-del", name);
+        audit("user-del", name, "");
         self.kick_user(name);
         Ok(())
     }
@@ -244,7 +279,11 @@ impl AdminService {
             .filter(|u| match db.get(&u.name) {
                 None => true,
                 Some(n) => {
-                    !n.enabled || (u.shell && !n.shell) || n.hash != u.hash || n.agents != u.agents
+                    !n.enabled
+                        || (u.shell && !n.shell)
+                        || n.hash != u.hash
+                        || n.agents != u.agents
+                        || login_narrowed(&(u.keys.clone(), u.key_only), n)
                 }
             })
             .map(|u| u.name.clone())
@@ -312,6 +351,51 @@ pub(super) fn invalid(e: anyhow::Error) -> AdminError {
     AdminError::invalid(e)
 }
 
-fn audit(op: &str, user: &str) {
-    tracing::info!(target: "audit", user = %user, peer = "admin", op, path = "");
+/// Whether a way to log in is gone: a key, or the password.
+fn login_narrowed((keys, key_only): &(Vec<String>, bool), now: &User) -> bool {
+    let kept = |line: &String| {
+        now.keys.contains(line) || SshKey::parse(line).is_ok_and(|k| now.has_key(&k.blob))
+    };
+    (now.key_only && !key_only) || !keys.iter().all(kept)
+}
+
+/// What a patch changes, for the audit log. The password only by name.
+fn changes(p: &UserPatch) -> String {
+    let mut out = Vec::new();
+    if p.password.is_some() {
+        out.push("password".to_string());
+    }
+    if let Some(home) = &p.home {
+        out.push(format!("home={}", home.display()));
+    }
+    if let Some(perm) = p.perm {
+        out.push(format!("perm={perm}"));
+    }
+    for (name, value) in [
+        ("enabled", p.enabled),
+        ("shell", p.shell),
+        ("key_only", p.key_only),
+    ] {
+        if let Some(value) = value {
+            out.push(format!("{name}={value}"));
+        }
+    }
+    if let Some(quota) = p.quota {
+        out.push(format!("quota={quota}"));
+    }
+    if let Some(agents) = &p.agents {
+        out.push(format!("agents={}", agents.join(",")));
+    }
+    if let Some(keys) = &p.keys {
+        let list: Vec<String> = SshKeyInfo::list(keys)
+            .into_iter()
+            .map(|k| k.fingerprint)
+            .collect();
+        out.push(format!("keys={}", list.join(",")));
+    }
+    out.join(" ")
+}
+
+fn audit(op: &str, user: &str, detail: &str) {
+    tracing::info!(target: "audit", user = %user, peer = "admin", op, path = "", detail);
 }

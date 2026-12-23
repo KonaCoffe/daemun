@@ -121,6 +121,9 @@ fn bob(home: &std::path::Path) -> NewUser {
         shell: false,
         quota: None,
         mounts: Vec::new(),
+        agents: Vec::new(),
+        keys: Vec::new(),
+        key_only: false,
     }
 }
 
@@ -659,4 +662,65 @@ fn ymd(z: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn administrators_the_firewall_and_the_web_terminal_over_the_pipe() {
+    use daemun_core::api::{AdminPatch, FirewallPatch, NewAdmin};
+    let h = start().await;
+    let admin = |name: &str| NewAdmin {
+        name: name.into(),
+        password: "long-enough-pw".into(),
+        server: false,
+        terminal: false,
+    };
+    let add = Request::AdminAdd {
+        admin: admin("root"),
+    };
+    assert!(matches!(call(&h, add).await, Response::Ok));
+    let again = Request::AdminAdd {
+        admin: admin("ROOT"),
+    };
+    assert!(matches!(call(&h, again).await, Response::Error { .. }));
+    let patch = AdminPatch {
+        terminal: Some(true),
+        ..Default::default()
+    };
+    let req = Request::AdminUpdate {
+        name: "root".into(),
+        patch,
+    };
+    assert!(matches!(call(&h, req).await, Response::Ok));
+    let Response::Admins(list) = call(&h, Request::AdminList).await else {
+        panic!("no list");
+    };
+    assert_eq!(list.len(), 1);
+    assert!(list[0].server && list[0].terminal, "one includes the other");
+    let req = Request::AdminDel {
+        name: "root".into(),
+    };
+    assert!(matches!(call(&h, req).await, Response::Ok));
+
+    let get = Request::WebTerminal { set: None };
+    assert!(matches!(call(&h, get).await, Response::WebTerminal(false)));
+    let on = Request::WebTerminal { set: Some(true) };
+    assert!(matches!(call(&h, on).await, Response::WebTerminal(true)));
+    assert!(h.admin.config().web.terminal);
+
+    // `manage` stays off: tests must not touch this computer's firewall.
+    let set = |remote: &str| Request::FirewallSet {
+        patch: FirewallPatch {
+            manage: None,
+            remote: Some(remote.into()),
+        },
+    };
+    assert!(matches!(
+        call(&h, set("nonsense")).await,
+        Response::Error { .. }
+    ));
+    assert!(!matches!(
+        call(&h, set("10.0.0.0/8")).await,
+        Response::Error { .. }
+    ));
+    assert_eq!(h.admin.config().firewall.remote, "10.0.0.0/8");
 }

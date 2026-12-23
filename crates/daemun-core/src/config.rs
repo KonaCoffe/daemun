@@ -1,9 +1,11 @@
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::fsutil::write_atomic;
+use crate::reason::Reason;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -52,8 +54,93 @@ pub struct FirewallConfig {
     /// Keep a Windows Firewall rule for daemun.exe in step with the port.
     pub manage: bool,
     pub rule_name: String,
-    /// `any`, or addresses/ranges allowed to connect, comma-separated.
+    /// Who may connect: `any`, or addresses and ranges, comma-separated. Private networks
+    /// unless changed (§10).
     pub remote: String,
+}
+
+/// The private networks: RFC 1918, and their IPv6 counterparts with link-local.
+pub const PRIVATE_NETWORKS: &str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10";
+
+/// Whether `remote` lets every address in.
+pub fn remote_is_any(remote: &str) -> bool {
+    remote
+        .split(',')
+        .any(|a| matches!(a.trim(), "*") || a.trim().eq_ignore_ascii_case("any"))
+}
+
+/// The first and last address of one entry of `[firewall].remote`: an address, a prefix
+/// (`10.0.0.0/8`) or a range (`10.0.0.5-10.0.0.9`).
+pub(crate) fn remote_range(entry: &str) -> Option<(IpAddr, IpAddr)> {
+    if let Some((from, to)) = entry.split_once('-') {
+        let (from, to): (IpAddr, IpAddr) = (from.trim().parse().ok()?, to.trim().parse().ok()?);
+        return (from.is_ipv4() == to.is_ipv4() && from <= to).then_some((from, to));
+    }
+    let Some((addr, len)) = entry.split_once('/') else {
+        let ip = entry.parse().ok()?;
+        return Some((ip, ip));
+    };
+    let len: u32 = len.parse().ok()?;
+    match addr.parse().ok()? {
+        IpAddr::V4(a) if (1..=32).contains(&len) => {
+            let host = u32::MAX.checked_shr(len).unwrap_or(0);
+            let net = u32::from(a) & !host;
+            Some((IpAddr::V4(net.into()), IpAddr::V4((net | host).into())))
+        }
+        IpAddr::V6(a) if (1..=128).contains(&len) => {
+            let host = u128::MAX.checked_shr(len).unwrap_or(0);
+            let net = u128::from(a) & !host;
+            Some((IpAddr::V6(net.into()), IpAddr::V6((net | host).into())))
+        }
+        _ => None,
+    }
+}
+
+/// `[firewall].remote` as typed, checked and without spaces. Windows' own `LocalSubnet` is
+/// accepted too.
+pub fn check_remote(text: &str) -> Result<String, Reason> {
+    let bad = |value: &str| Reason::FirewallRemote {
+        value: value.into(),
+    };
+    if remote_is_any(text) {
+        return if text.trim().contains(',') {
+            Err(bad(text))
+        } else {
+            Ok("any".into())
+        };
+    }
+    let mut out = Vec::new();
+    for entry in text.split(',').map(str::trim) {
+        if entry.eq_ignore_ascii_case("localsubnet") {
+            out.push("LocalSubnet");
+        } else if remote_range(entry).is_some() {
+            out.push(entry);
+        } else {
+            return Err(bad(entry));
+        }
+    }
+    Ok(out.join(","))
+}
+
+/// Whether the rule lets `ip` in. `None` when that depends on this computer's networks
+/// (`LocalSubnet`). Loopback never passes the firewall.
+pub fn remote_allows(remote: &str, ip: IpAddr) -> Option<bool> {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() || remote_is_any(remote) {
+        return Some(true);
+    }
+    let mut unsure = false;
+    for entry in remote.split(',').map(str::trim) {
+        if entry.eq_ignore_ascii_case("localsubnet") {
+            unsure = true;
+        } else if let Some((from, to)) = remote_range(entry)
+            && from.is_ipv4() == ip.is_ipv4()
+            && (from..=to).contains(&ip)
+        {
+            return Some(true);
+        }
+    }
+    (!unsure).then_some(false)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +156,9 @@ pub struct WebConfig {
     pub tls_cert: Option<std::path::PathBuf>,
     pub tls_key: Option<std::path::PathBuf>,
     pub session_ttl_secs: u64,
+    /// The web terminal (§24): a shell as the service account, in the browser. Off unless
+    /// turned on, and then only for administrators with the terminal right.
+    pub terminal: bool,
 }
 
 impl Default for FirewallConfig {
@@ -76,7 +166,7 @@ impl Default for FirewallConfig {
         Self {
             manage: true,
             rule_name: "Daemun SSH".into(),
-            remote: "any".into(),
+            remote: PRIVATE_NETWORKS.into(),
         }
     }
 }
@@ -101,6 +191,7 @@ impl Default for WebConfig {
             tls_cert: None,
             tls_key: None,
             session_ttl_secs: 8 * 3600,
+            terminal: false,
         }
     }
 }
@@ -214,6 +305,10 @@ impl DataDir {
     pub fn admins_file(&self) -> PathBuf {
         self.0.join("admins.toml")
     }
+    /// The code for the first administrator, while there is none (`setup.rs`).
+    pub fn setup_file(&self) -> PathBuf {
+        self.0.join("admin-setup.toml")
+    }
     /// Shared folders mounted into users' trees.
     pub fn shares_file(&self) -> PathBuf {
         self.0.join("shares.toml")
@@ -285,6 +380,9 @@ impl Config {
         if let Some(key) = &s.tls_key {
             self.web.tls_key = Some(key.clone());
         }
+        if let Some(remote) = &s.remote {
+            self.firewall.remote = check_remote(remote)?;
+        }
         self.check_install()
     }
 
@@ -332,6 +430,8 @@ pub struct InstallSettings {
     pub web: Option<String>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// `[firewall].remote`.
+    pub remote: Option<String>,
 }
 
 /// A port typed into an installer: 1-65535.
@@ -396,6 +496,58 @@ mod install_tests {
         };
         cfg.apply_install(&off).unwrap();
         assert!(!cfg.web.enabled);
+    }
+
+    #[test]
+    fn only_private_networks_may_connect_unless_changed() {
+        let remote = FirewallConfig::default().remote;
+        assert_eq!(check_remote(&remote).unwrap(), remote);
+        let allows = |ip: &str| remote_allows(&remote, ip.parse().unwrap());
+        for ip in [
+            "10.1.2.3",
+            "172.31.0.1",
+            "192.168.0.9",
+            "fd00::1",
+            "::ffff:10.0.0.1",
+            "127.0.0.1",
+        ] {
+            assert_eq!(allows(ip), Some(true), "{ip}");
+        }
+        for ip in ["8.8.8.8", "172.32.0.1", "2001:db8::1"] {
+            assert_eq!(allows(ip), Some(false), "{ip}");
+        }
+        // Old files keep what they say; the web terminal is off in them too.
+        let old: Config = toml::from_str("[firewall]\nremote = \"any\"\n[web]\n").unwrap();
+        assert!(remote_is_any(&old.firewall.remote) && !old.web.terminal);
+    }
+
+    #[test]
+    fn firewall_addresses_are_checked() {
+        assert_eq!(check_remote(" ANY ").unwrap(), "any");
+        assert_eq!(check_remote("*").unwrap(), "any");
+        assert_eq!(
+            check_remote("10.0.0.5, 10.0.1.1-10.0.1.9 ,localsubnet").unwrap(),
+            "10.0.0.5,10.0.1.1-10.0.1.9,LocalSubnet"
+        );
+        for bad in [
+            "",
+            "10.0.0.0/33",
+            "0.0.0.0/0",
+            "10.0.0.9-10.0.0.1",
+            "office",
+            "10.0.0.1,any",
+            "10.0.0.1,",
+        ] {
+            assert!(check_remote(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            remote_allows("LocalSubnet", "8.8.8.8".parse().unwrap()),
+            None
+        );
+        assert_eq!(
+            remote_allows("10.0.1.1-10.0.1.9", "10.0.1.5".parse().unwrap()),
+            Some(true)
+        );
     }
 
     #[test]

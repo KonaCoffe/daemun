@@ -147,6 +147,8 @@ impl Agent {
                 ..Perm::default()
             }),
             agents: Vec::new(),
+            keys: Vec::new(),
+            key_only: false,
             mounts: self
                 .cfg
                 .exports

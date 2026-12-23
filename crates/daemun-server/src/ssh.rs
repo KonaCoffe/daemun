@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use daemun_core::agents::{EnrollRequest, FORWARD_ADDRESS, Hello, SERVICE_IDENTITY, USER_PREFIX};
 use daemun_core::api::Event;
 use daemun_core::users::{User, log_name};
-use russh::keys::PublicKey;
+use russh::keys::{HashAlg, PublicKey};
 use russh::server::{Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
 
@@ -28,6 +28,10 @@ pub struct SshHandler {
     state: Arc<State>,
     peer: SocketAddr,
     user: Option<User>,
+    /// How the account logged in, for the audit log.
+    login_with: String,
+    /// Wrong passwords on this connection.
+    wrong: usize,
     /// Set once authenticated; removed from the registry when the connection drops.
     entry: Option<Arc<SessionEntry>>,
     channels: HashMap<ChannelId, Channel<Msg>>,
@@ -94,6 +98,8 @@ impl SshHandler {
             state,
             peer,
             user: None,
+            login_with: String::new(),
+            wrong: 0,
             entry: None,
             channels: HashMap::new(),
             ptys: HashMap::new(),
@@ -243,8 +249,32 @@ impl SshHandler {
             home: user.home.clone(),
             user: user.name.clone(),
         };
-        tokio::spawn(shell::run(channel, spec));
+        let (name, peer, started) = (user.name, self.peer, std::time::Instant::now());
+        tokio::spawn(async move {
+            let end = match shell::run(channel, spec).await {
+                Some(code) => format!("exit {code}"),
+                None => "ended".into(),
+            };
+            let secs = started.elapsed().as_secs();
+            tracing::info!(target: "audit", user = %name, peer = %peer, op = "shell-end", path = %format!("{op} {secs}s {end}"));
+        });
         Ok(())
+    }
+
+    /// The enabled account `name` with `key` among its keys.
+    fn account_with_key(&self, name: &str, key: &PublicKey) -> Option<User> {
+        let blob = key.to_bytes().ok()?;
+        self.state
+            .users()
+            .get(name)
+            .filter(|u| u.enabled && u.has_key(&blob))
+            .cloned()
+    }
+
+    /// Counts a wrong password; `auth_password` ends the connection after too many.
+    fn wrong_password(&mut self) -> anyhow::Result<Auth> {
+        self.wrong += 1;
+        Ok(Self::reject())
     }
 
     fn reject() -> Auth {
@@ -280,6 +310,10 @@ impl russh::server::Handler for SshHandler {
         if self.tunneled.is_some() {
             return Ok(Self::reject());
         }
+        let max = self.state.limits.max_attempts;
+        if max > 0 && self.wrong >= max {
+            anyhow::bail!("too many wrong passwords on this connection");
+        }
         let ip = self.peer.ip();
         if self.state.limits.blocked(ip) {
             tracing::warn!(target: "audit", user = %log_name(name), peer = %self.peer, op = "login-failed", path = "too many failed logins from this address");
@@ -302,9 +336,10 @@ impl russh::server::Handler for SshHandler {
                 user: log_name(name).to_string(),
                 peer: self.peer.to_string(),
             });
-            return Ok(Self::reject());
+            return self.wrong_password();
         }
-        let _permit = self.state.hasher.acquire().await?;
+        let state = self.state.clone();
+        let _permit = state.hasher.acquire().await?;
         let db = self.state.users();
         let (name, password) = (name.to_string(), password.to_string());
         let lookup = name.clone();
@@ -318,12 +353,13 @@ impl russh::server::Handler for SshHandler {
                 user: log_name(&name).to_string(),
                 peer: self.peer.to_string(),
             });
-            return Ok(Self::reject());
+            return self.wrong_password();
         };
         if !user.home.is_dir() {
             tracing::error!(user = %user.name, home = %user.home.display(), "home directory missing; refusing login");
             return Ok(Self::reject());
         }
+        self.login_with = "password".into();
         self.user = Some(user);
         Ok(Auth::Accept)
     }
@@ -333,13 +369,12 @@ impl russh::server::Handler for SshHandler {
         user: &str,
         offer: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        Ok(
-            if self.tunneled.is_none() && self.agent_key_ok(user, offer.public_key) {
-                Auth::Accept
-            } else {
-                Self::reject()
-            },
-        )
+        // An unknown key is no failed login: clients offer each one they have.
+        let known = self.tunneled.is_none()
+            && !self.state.limits.blocked(self.peer.ip())
+            && (self.agent_key_ok(user, offer.public_key)
+                || self.account_with_key(user, offer.public_key).is_some());
+        Ok(if known { Auth::Accept } else { Self::reject() })
     }
 
     async fn auth_publickey(
@@ -347,7 +382,19 @@ impl russh::server::Handler for SshHandler {
         user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        if self.tunneled.is_some() || !self.agent_key_ok(user, key.public_key) {
+        if self.tunneled.is_some() || self.state.limits.blocked(self.peer.ip()) {
+            return Ok(Self::reject());
+        }
+        if let Some(account) = self.account_with_key(user, key.public_key) {
+            if !account.home.is_dir() {
+                tracing::error!(user = %account.name, home = %account.home.display(), "home directory missing; refusing login");
+                return Ok(Self::reject());
+            }
+            self.login_with = format!("key {}", key.public_key.fingerprint(HashAlg::Sha256));
+            self.user = Some(account);
+            return Ok(Auth::Accept);
+        }
+        if !self.agent_key_ok(user, key.public_key) {
             tracing::warn!(target: "audit", user = %log_name(user), peer = %self.peer, op = "login-failed", path = "");
             return Ok(Self::reject());
         }
@@ -378,7 +425,7 @@ impl russh::server::Handler for SshHandler {
                 .state
                 .sessions
                 .register(&user.name, self.peer, session.handle());
-            tracing::info!(target: "audit", user = %user.name, peer = %self.peer, op = "login", path = "");
+            tracing::info!(target: "audit", user = %user.name, peer = %self.peer, op = "login", path = "", detail = %self.login_with);
             self.state.emit(Event::SessionOpened {
                 session: entry.info(),
             });
