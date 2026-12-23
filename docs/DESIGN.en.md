@@ -810,11 +810,11 @@ Library: `suppaftp` (MIT OR Apache-2.0) with the `tokio` + `tokio-rustls-ring` f
 - On borrowing, liveness is checked with `NOOP`; if the connection was dropped, it logs in again. Idle connections are closed after `idle_timeout`.
 
 **Mode**
-- Only passive is supported. `EPSV` is tried first, then `PASV` if that fails. `mode = "active"` is refused when saved.
+- Only passive is supported. `EPSV` is tried first, then `PASV` if that fails (500 to 504, or a 425 to the next command after `EPSV` was answered). `mode = "active"` is refused when saved.
 - If the IP in the `PASV` reply differs from the control connection address, the control connection address is used by default. This is a common problem with equipment behind NAT, and it also blocks FTP bounce.
 
 **TLS**
-- The default is explicit (`AUTH TLS`) with certificate verification, and `PROT P` for the data channel. `data_protection = "clear"` is refused (if the control connection is protected, the data connection is always protected too).
+- The default is explicit (`AUTH TLS`) with certificate verification, and `PROT P` for the data channel. With implicit TLS `PBSZ 0` and `PROT P` are sent after login too, and a server that refuses them as unknown still gets TLS. `data_protection = "clear"` is refused (if the control connection is protected, the data connection is always protected too).
 - Self-signed equipment certificates are allowed with a `ca` file or a `pin_sha256` fingerprint pin (only one of the two). There is no option to turn verification off entirely.
 - When a certificate is refused, `share test` fails at the `certificate` step and shows the cause and the SHA-256 fingerprint of the server's certificate. It disconnects before logging in, so no password is sent. After comparing it with the equipment's own fingerprint, the administrator confirms it with `daemun share trust <name> <AB:CD:...>` or "Trust this certificate" on the web, which saves it as `pin_sha256` and removes `ca`. If the certificate changes, it must be confirmed again. The state is `failed`, not `needs_trust` (the share reconnects by itself once the server renews its certificate).
 - `tls = "none"` (plaintext FTP) is also allowed as is.
