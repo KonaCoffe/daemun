@@ -823,6 +823,7 @@ Library: `suppaftp` (MIT OR Apache-2.0) with the `tokio` + `tokio-rustls-ring` f
 
 **Listings and stat**
 - Listings use `MLSD`/`MLST` (RFC 3659) first, and parse `LIST` if they are not in `FEAT`. Unix `ls -l` format and DOS/IIS format are supported; lines that cannot be parsed are skipped with a warning log.
+- When a listing is answered with 450 or 550, `CWD` tells whether the folder exists. If not, it is "not found". If it does, it counts as empty only when the reply says there are no files (`No files found` and the like); otherwise it fails with the server's reply, so that a folder that could not be read never looks empty. The reply goes to the server log.
 - stat uses `MLST`; without it, `SIZE`+`MDTM` (in binary transfer mode); if those are also missing or the entry is not a file, it looks the entry up in the parent listing. Listings are cached, so when `SIZE` is available but the listing is used, a growing log shows up late by up to `list_cache`.
 - Listings are cached briefly within a session (5 seconds by default), because SFTP clients call stat again for every entry after receiving a listing.
 

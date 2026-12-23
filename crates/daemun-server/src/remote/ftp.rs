@@ -146,6 +146,21 @@ async fn listing_lines(
     Ok(lines)
 }
 
+/// Whether a refused listing of a folder that exists says that nothing is in it, rather than
+/// that it could not be read.
+fn says_nothing_there(reply: &str) -> bool {
+    let reply = reply.to_lowercase();
+    [
+        "no such file",
+        "no file",
+        "not found",
+        "cannot find",
+        "empty",
+    ]
+    .iter()
+    .any(|s| reply.contains(s))
+}
+
 fn status_code(e: &FtpError) -> Option<u32> {
     match e {
         FtpError::UnexpectedResponse(r) => Some(r.status.code()),
@@ -668,7 +683,37 @@ impl Pool {
             format!("LIST {path}")
         };
         let enc = self.encoding;
-        let lines = data!(self, &mut lease, |f| listing_lines(f, cmd.clone(), enc))?;
+        let listed = data!(self, &mut lease, |f| async {
+            match listing_lines(f, cmd.clone(), enc).await {
+                Err(FtpError::UnexpectedResponse(r)) if matches!(r.status.code(), 450 | 550) => {
+                    Ok(Err(r))
+                }
+                r => r.map(Ok),
+            }
+        })?;
+        let lines = match listed {
+            Ok(lines) => lines,
+            Err(r) => {
+                let text = enc
+                    .decode_without_bom_handling(&r.body)
+                    .0
+                    .trim()
+                    .to_string();
+                tracing::info!(host = %self.cfg.host, path = %path, reply = %text, "the remote server refused a listing");
+                let refused = map_err(FtpError::UnexpectedResponse(r), &mut lease.broken);
+                if !matches!(refused, FsError::NotFound) {
+                    return Err(refused);
+                }
+                // Some servers answer this for an empty folder too. Every path sent is
+                // absolute, so the connection may stay in the folder.
+                let cwd = format!("CWD {path}");
+                run!(&mut lease, |f| f.custom_command(cwd.as_str(), &positive()))?;
+                if !says_nothing_there(&text) {
+                    return Err(FsError::Failure(format!("remote server: {text}")));
+                }
+                Vec::new()
+            }
+        };
         drop(lease);
         let offset = self.cfg.tz_offset_minutes().unwrap_or(0);
         let mut entries = Vec::new();
