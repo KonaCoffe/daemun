@@ -839,3 +839,96 @@ async fn plain_ftp_only_from_a_server_without_tls() {
     let msg = r.steps[0].message.clone().unwrap();
     assert!(msg.contains("no longer offers"), "{msg}");
 }
+
+/// A plain FTP server that answers a listing of `/empty` and `/locked` with 550, as some do for
+/// a folder without files and for one they cannot read. `CWD` works for both.
+async fn refusing_ftp() -> u16 {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (from, mut to) = tcp.split();
+                let mut commands = BufReader::new(from).lines();
+                to.write_all(b"220 ready\r\n").await?;
+                let mut data: Option<tokio::net::TcpListener> = None;
+                while let Some(line) = commands.next_line().await? {
+                    let (verb, arg) = line.split_once(' ').unwrap_or((&line, ""));
+                    let reply = match (verb, arg) {
+                        ("USER", _) => "331 password".into(),
+                        ("PASS", _) => "230 in".into(),
+                        ("FEAT", _) => "211-Features:\r\n UTF8\r\n211 End".into(),
+                        ("PASV", _) => {
+                            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                            let p = l.local_addr()?.port();
+                            data = Some(l);
+                            format!("227 ok (127,0,0,1,{},{})", p >> 8, p & 255)
+                        }
+                        ("LIST", "/") => {
+                            to.write_all(b"150 here\r\n").await?;
+                            let (mut d, _) = data.take().unwrap().accept().await?;
+                            for name in ["empty", "locked"] {
+                                let line = format!("drwxr-xr-x 2 a a 0 Dec 01 10:00 {name}\r\n");
+                                d.write_all(line.as_bytes()).await?;
+                            }
+                            d.shutdown().await?;
+                            "226 done".into()
+                        }
+                        ("LIST", "/empty") => "550 No files found".into(),
+                        ("LIST", "/locked") => "550 Failed to open directory".into(),
+                        ("LIST", _) => "550 No such file or directory".into(),
+                        ("CWD", "/" | "/empty" | "/locked") => "250 ok".into(),
+                        ("TYPE" | "NOOP" | "OPTS", _) => "200 ok".into(),
+                        _ => "550 no".to_string(),
+                    };
+                    to.write_all(format!("{reply}\r\n").as_bytes()).await?;
+                }
+                std::io::Result::Ok(())
+            });
+        }
+    });
+    port
+}
+
+/// A folder the server calls empty with an error is empty, one it cannot read says why, and
+/// only one that is not there is missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_ftp_listing_is_not_always_a_missing_folder() {
+    let port = refusing_ftp().await;
+    let s = start().await;
+    let add = async |name: &str, root: &str| {
+        s.admin
+            .add_share(NewShare {
+                name: name.into(),
+                kind: ShareKind::Ftp(opts(&[
+                    ("host", toml::Value::from("127.0.0.1")),
+                    ("port", i64::from(port).into()),
+                    ("tls", "none".into()),
+                    ("passive_cmd", "pasv".into()),
+                    ("root", root.into()),
+                ])),
+                quota: None,
+                allow_symlink_create: false,
+                secrets: Default::default(),
+            })
+            .await
+            .unwrap();
+    };
+    add("picky", "/").await;
+    let home = tempfile::tempdir().unwrap();
+    add_user(&s, "bob", home.path(), vec![mount("/r", "picky")]).await;
+    let (_ssh, client) = sftp(s.port, "bob").await;
+    assert_eq!(client.read_dir("/r").await.unwrap().count(), 2);
+    assert_eq!(client.read_dir("/r/empty").await.unwrap().count(), 0);
+    let e = client.read_dir("/r/locked").await.err().unwrap();
+    assert!(e.to_string().contains("Failed to open directory"), "{e}");
+    let e = client.read_dir("/r/missing").await.err().unwrap();
+    assert!(e.to_string().contains("no such file or folder"), "{e}");
+
+    add("astray", "/nowhere").await;
+    let r = s.admin.test_share("astray").await.unwrap();
+    let list = r.steps.iter().find(|s| s.step == "list").unwrap();
+    let msg = list.message.clone().unwrap();
+    assert!(msg.contains("no folder '/nowhere'"), "{msg}");
+}
