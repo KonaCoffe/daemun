@@ -259,6 +259,8 @@ pub struct FtpShare {
     pub ca: Option<PathBuf>,
     /// SHA-256 of the server certificate, `AB:CD:...`, instead of a CA.
     pub pin_sha256: Option<String>,
+    /// Replaces the pin by itself whenever the server's certificate changes.
+    pub pin_renew: bool,
     /// Name to check in the certificate when `host` is an address.
     pub server_name: Option<String>,
     pub data_protection: DataProtection,
@@ -304,6 +306,7 @@ impl Default for FtpShare {
             tls_min: TlsMin::V12,
             ca: None,
             pin_sha256: None,
+            pin_renew: false,
             server_name: None,
             data_protection: DataProtection::Private,
             user: "anonymous".into(),
@@ -548,9 +551,14 @@ impl Options for FtpShare {
             return Err("max_connections must be at least 1".into());
         }
         if self.tls == FtpTls::None
-            && (self.ca.is_some() || self.pin_sha256.is_some() || self.server_name.is_some())
+            && (self.ca.is_some()
+                || self.pin_sha256.is_some()
+                || self.pin_renew
+                || self.server_name.is_some())
         {
-            return Err("ca, pin_sha256 and server_name mean nothing with tls = none".into());
+            return Err(
+                "ca, pin_sha256, pin_renew and server_name mean nothing with tls = none".into(),
+            );
         }
         if let Some(pin) = &self.pin_sha256 {
             parse_pin(pin)?;

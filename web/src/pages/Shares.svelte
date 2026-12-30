@@ -106,7 +106,7 @@
   /** Options with their own field in the form; the rest go in the options box. */
   const BASIC: Record<Kind, string[]> = {
     local: [],
-    ftp: ["host", "port", "tls", "user", "root", "encoding"],
+    ftp: ["host", "port", "tls", "pin_renew", "user", "root", "encoding"],
     sftp: ["host", "port", "user", "auth", "root"],
     agent: ["agent", "export", "root"],
   };
@@ -123,6 +123,7 @@
   let host = $state("");
   let port = $state("");
   let tls = $state("explicit");
+  let pinRenew = $state(false);
   let user = $state("");
   let root = $state("");
   let encoding = $state("utf-8");
@@ -176,6 +177,7 @@
   function reset() {
     host = port = user = root = password = keyText = keyName = keyPassphrase = advanced = agent = exported = "";
     tls = "explicit";
+    pinRenew = false;
     encoding = "utf-8";
     auth = "password";
     api.agents().then(
@@ -212,6 +214,7 @@
       user = String(o.user ?? "");
       root = String(o.root ?? "");
       tls = String(o.tls ?? "explicit");
+      pinRenew = o.pin_renew === true;
       encoding = String(o.encoding ?? "utf-8");
       auth = String(o.auth ?? "password");
       agent = String(o.agent ?? "");
@@ -250,6 +253,7 @@
     set("user", user);
     if (kind === "ftp") {
       set("tls", tls, "explicit");
+      if (pinRenew && tls !== "none") o.pin_renew = true;
       set("encoding", encoding, "utf-8");
     } else {
       set("auth", auth, "password");
@@ -574,6 +578,10 @@
             <p class="hint">{t("비밀번호와 파일을 암호화하지 않고 보냅니다.")}</p>
           {/if}
           <p class="hint">{t("인증서는 항상 확인합니다. 신뢰할 수 없는 인증서면 저장할 때 지문을 보여 드리니, 맞는지 확인하고 신뢰하세요. 고급 설정의 ca로 신뢰할 수도 있습니다.")}</p>
+          {#if tls !== "none"}
+            <label class="row-check"><input type="checkbox" bind:checked={pinRenew} />{t("서버 인증서가 바뀌면 자동으로 신뢰")}</label>
+            <p class="hint">{t("다른 컴퓨터가 이 서버인 척하면 비밀번호가 넘어갈 수 있습니다. 내부망에서만 켜세요.")}</p>
+          {/if}
         </div>
       {/if}
       <div class="pair">

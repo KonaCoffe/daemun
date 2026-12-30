@@ -69,6 +69,7 @@
     "share-update": () => tx("event", "공유 폴더 변경"),
     "share-del": () => tx("event", "공유 폴더 삭제"),
     "share-trust": () => tx("event", "원격 호스트 키·인증서 신뢰"),
+    "share-pin-renew": () => tx("event", "원격 인증서 자동 신뢰"),
     "share-host-key-changed": () => tx("event", "원격 호스트 키 바뀜(연결 거부)"),
     shell: () => tx("event", "SSH 셸 열기"),
     exec: () => tx("event", "SSH 명령 실행"),

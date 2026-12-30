@@ -337,6 +337,11 @@ impl Pool {
         self.refused.fingerprint()
     }
 
+    /// The same, once for each refusal.
+    pub fn take_refused(&self) -> Option<String> {
+        self.refused.take()
+    }
+
     pub fn health(&self) -> &Arc<super::health::Health> {
         &self.health
     }
@@ -440,11 +445,13 @@ impl Pool {
     async fn connect_with_retries(&self) -> FsResult<Conn> {
         let mut delay: Duration = self.cfg.retry_delay.into();
         let mut tries = 0;
+        let refused = self.refused.count();
         loop {
             match self.connect().await {
                 Ok(c) => return Ok(c),
-                // A refused login will not get better by trying again.
+                // A refused login or certificate will not get better by trying again.
                 Err(e @ FsError::Denied(_)) => return Err(e),
+                Err(e) if self.refused.count() != refused => return Err(e),
                 Err(e) if tries >= self.cfg.retries => return Err(e),
                 Err(e) => {
                     tracing::debug!(error = %e, host = %self.cfg.host, "ftp connect failed; retrying");
