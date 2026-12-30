@@ -7,6 +7,7 @@
 mod admins;
 mod agents;
 mod audit;
+mod pins;
 mod port;
 mod sessions;
 mod shares;
@@ -161,6 +162,7 @@ impl AdminService {
         }
         service.refresh_firewall_state().await;
         service.spawn_retention();
+        service.spawn_pin_renewal();
         Ok(service)
     }
 

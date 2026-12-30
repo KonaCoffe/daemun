@@ -730,6 +730,201 @@ async fn implicit_front(backend: u16, cert: &rcgen::CertifiedKey<rcgen::KeyPair>
     port
 }
 
+/// A certificate for `localhost` that began and ends this many days from now.
+fn cert_for(from: i64, to: i64) -> (rcgen::Certificate, rcgen::KeyPair) {
+    let day = |d: i64| {
+        let span = std::time::Duration::from_secs(d.unsigned_abs() * 24 * 3600);
+        let now = std::time::SystemTime::now();
+        if d < 0 { now - span } else { now + span }
+    };
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    params.not_before = day(from).into();
+    params.not_after = day(to).into();
+    let key = rcgen::KeyPair::generate().unwrap();
+    (params.self_signed(&key).unwrap(), key)
+}
+
+/// An FTPS server with that certificate; `port` 0 picks one.
+async fn ftps_server(
+    root: &std::path::Path,
+    port: u16,
+    (cert, key): &(rcgen::Certificate, rcgen::KeyPair),
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let files = tempfile::tempdir().unwrap();
+    let (c, k) = (files.path().join("c.pem"), files.path().join("k.pem"));
+    std::fs::write(&c, cert.pem()).unwrap();
+    std::fs::write(&k, key.serialize_pem()).unwrap();
+    let root = root.to_path_buf();
+    let server = libunftp::ServerBuilder::new(Box::new(move || {
+        unftp_sbe_fs::Filesystem::new(root.clone()).unwrap()
+    }))
+    .ftps(c, k)
+    .passive_ports(50401..=50500)
+    .build()
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let _files = files;
+        let _ = server.listen_with_listener(listener).await;
+    });
+    (port, task)
+}
+
+/// `pin_renew` follows the server to a new certificate, however long the pinned one had left;
+/// without it, or before a first one is pinned, a certificate waits for an administrator.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_renews_itself_only_when_asked() {
+    use daemun_server::remote::tls::cert_fingerprint;
+    let ftp_root = tempfile::tempdir().unwrap();
+    let s = start().await;
+    let pin_of = |name: &str| {
+        let list = s.admin.list_shares();
+        let share = list.iter().find(|x| x.name == name).unwrap();
+        match &share.kind {
+            ShareKind::Ftp(f) => f.pin_sha256.clone().unwrap(),
+            _ => unreachable!(),
+        }
+    };
+    let ending = cert_for(-360, 5);
+    let lasting = cert_for(-10, 300);
+    let renewed = cert_for(-1, 400);
+    let new = cert_fingerprint(renewed.0.der());
+
+    for (name, old, renew, follows) in [
+        ("ending", &ending, true, true),
+        ("lasting", &lasting, true, true),
+        ("not-asked", &ending, false, false),
+    ] {
+        let pin = cert_fingerprint(old.0.der());
+        let (port, server) = ftps_server(ftp_root.path(), 0, old).await;
+        s.admin
+            .add_share(NewShare {
+                name: name.into(),
+                kind: ShareKind::Ftp(opts(&[
+                    ("host", toml::Value::from("127.0.0.1")),
+                    ("port", i64::from(port).into()),
+                    ("pin_sha256", pin.clone().into()),
+                    ("pin_renew", renew.into()),
+                ])),
+                quota: None,
+                allow_symlink_create: false,
+                secrets: Default::default(),
+            })
+            .await
+            .unwrap();
+        let report = s.admin.test_share(name).await.unwrap();
+        assert!(report.ok, "{name}: {report:?}");
+        server.abort();
+        let _ = server.await;
+
+        let (_, server) = ftps_server(ftp_root.path(), port, &renewed).await;
+        let health = s.admin.reconnect_share(name).await.unwrap();
+        if follows {
+            use daemun_core::api::HealthState::Connected;
+            assert_eq!(health.state, Connected, "{name}: {health:?}");
+            assert_eq!(pin_of(name), new);
+            // Nothing still trying the old pin reports the share down afterwards.
+            let mut events = s.admin.subscribe();
+            let late = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                loop {
+                    if let Ok(daemun_core::api::Event::ShareHealth { health, .. }) =
+                        events.recv().await
+                        && health.state != Connected
+                    {
+                        break health;
+                    }
+                }
+            });
+            assert!(late.await.is_err(), "{name}");
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            assert_eq!(pin_of(name), pin, "{name}");
+            let report = s.admin.test_share(name).await.unwrap();
+            assert!(!report.ok);
+            assert_eq!(report.certificate.as_deref(), Some(new.as_str()), "{name}");
+        }
+        server.abort();
+        let _ = server.await;
+    }
+
+    // Nothing pinned yet: the first certificate is never trusted by itself.
+    let (port, server) = ftps_server(ftp_root.path(), 0, &ending).await;
+    s.admin
+        .add_share(NewShare {
+            name: "first".into(),
+            kind: ShareKind::Ftp(opts(&[
+                ("host", toml::Value::from("127.0.0.1")),
+                ("port", i64::from(port).into()),
+                ("pin_renew", true.into()),
+                ("retries", 0.into()),
+            ])),
+            quota: None,
+            allow_symlink_create: false,
+            secrets: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert!(!s.admin.test_share("first").await.unwrap().ok);
+    server.abort();
+    let _ = server.await;
+
+    // Nobody asks: a user's request meets the new certificate, and the share follows by itself.
+    let home = tempfile::tempdir().unwrap();
+    add_user(&s, "u", home.path(), vec![mount("plant", "ending")]).await;
+    let again = cert_for(-1, 500);
+    let port = match &s
+        .admin
+        .list_shares()
+        .iter()
+        .find(|x| x.name == "ending")
+        .unwrap()
+        .kind
+    {
+        ShareKind::Ftp(f) => f.port(),
+        _ => unreachable!(),
+    };
+    let (_, server) = ftps_server(ftp_root.path(), port, &again).await;
+    let (_session, client) = sftp(s.port, "u").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while client.read_dir("/plant").await.is_err() {
+        assert!(std::time::Instant::now() < deadline, "never followed");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    assert_eq!(pin_of("ending"), cert_fingerprint(again.0.der()));
+    server.abort();
+    let _ = server.await;
+
+    // `share test` follows too, and says so by passing.
+    let (port, server) = ftps_server(ftp_root.path(), 0, &ending).await;
+    s.admin
+        .add_share(NewShare {
+            name: "tested".into(),
+            kind: ShareKind::Ftp(opts(&[
+                ("host", toml::Value::from("127.0.0.1")),
+                ("port", i64::from(port).into()),
+                ("pin_sha256", cert_fingerprint(ending.0.der()).into()),
+                ("pin_renew", true.into()),
+                ("retries", 0.into()),
+            ])),
+            quota: None,
+            allow_symlink_create: false,
+            secrets: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert!(s.admin.test_share("tested").await.unwrap().ok);
+    server.abort();
+    let _ = server.await;
+    let (_, server) = ftps_server(ftp_root.path(), port, &renewed).await;
+    let report = s.admin.test_share("tested").await.unwrap();
+    assert!(report.ok, "{report:?}");
+    assert_eq!(pin_of("tested"), new);
+    server.abort();
+}
+
 /// The data connections of an implicit FTPS server are protected only once asked for, and
 /// `EPSV` gives way to `PASV`.
 #[tokio::test(flavor = "multi_thread")]

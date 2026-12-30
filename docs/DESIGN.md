@@ -726,6 +726,7 @@ port     = 21
 tls      = "explicit"         # explicit(AUTH TLS, 기본) | explicit_if_available | implicit(990) | none(평문)
 # ca         = 'C:\certs\equip-ca.pem'   # 자체 서명 장비: CA 파일 또는
 # pin_sha256 = "AB:CD:..."               # 인증서 지문 고정
+# pin_renew  = true                      # 바뀐 인증서를 자동으로 신뢰
 user     = "relay"
 password = "dpapi:AQAAANCMnd8B..."       # 저장할 때 암호화(§16.9). API·CLI로는 돌려주지 않음
 root     = "/out"
@@ -817,7 +818,8 @@ perm  = "rw"
 - 기본은 explicit(`AUTH TLS`)에 인증서 검증, 데이터 채널은 `PROT P`다. implicit에서도 로그인 뒤 `PBSZ 0`·`PROT P`를 보내고, 모르는 명령이라고 거부하면 그대로 TLS로 잇는다. `data_protection = "clear"`는 거부한다(제어 연결이 보호되면 데이터 연결도 항상 보호).
 - `explicit_if_available`은 중간에서 `AUTH TLS`를 막으면 비밀번호가 평문으로 나가므로 기본값이 아니다. 평문으로 가는 것은 서버가 `AUTH TLS`를 거부할 때뿐이고 경고를 남긴다. 인증서나 `PROT P`가 문제면 실패하고, `ca`나 `pin_sha256`이 있는 공유(전에 TLS로 접속한 서버)는 거부해도 평문으로 가지 않는다.
 - 장비의 자체 서명 인증서는 `ca` 파일이나 `pin_sha256` 지문 고정으로 허용한다(둘 중 하나만). 검증을 아예 끄는 옵션은 두지 않는다.
-- 인증서를 거부하면 `share test`가 `certificate` 단계 실패로 원인과 서버 인증서의 SHA-256 지문을 보여 준다. 로그인 전에 끊으므로 비밀번호는 보내지 않는다. 관리자가 장비 쪽 지문과 비교한 뒤 `daemun share trust <name> <AB:CD:...>` 또는 웹의 "이 인증서를 신뢰"로 확정하면 `pin_sha256`에 저장하고 `ca`는 지운다. 인증서가 바뀌면 다시 확인해야 한다. 상태는 `needs_trust`가 아니라 `failed`다(서버가 인증서를 갱신하면 저절로 다시 연결된다). 웹 콘솔은 원격 공유 폴더를 저장한 직후(추가, 또는 옵션·비밀 변경) 같은 점검을 스스로 하고, 실패했을 때만 이 화면을 띄운다. 지문 확인 없이 신뢰하지는 않는다.
+- 인증서를 거부하면 `share test`가 `certificate` 단계 실패로 원인과 서버 인증서의 SHA-256 지문을 보여 준다. 로그인 전에 끊으므로 비밀번호는 보내지 않는다. 관리자가 장비 쪽 지문과 비교한 뒤 `daemun share trust <name> <AB:CD:...>` 또는 웹의 "이 인증서를 신뢰"로 확정하면 `pin_sha256`에 저장하고 `ca`는 지운다. 인증서가 바뀌면 다시 확인해야 한다. 상태는 `needs_trust`가 아니라 `failed`다(서버가 인증서를 갱신하면 저절로 다시 연결된다). 웹 콘솔은 원격 공유 폴더를 저장한 직후(추가, 또는 옵션·비밀 변경) 같은 점검을 스스로 하고, 실패했을 때만 이 화면을 띄운다. 지문 확인 없이 신뢰하지는 않는다(예외는 아래의 `pin_renew`).
+- **바뀐 인증서 자동 신뢰** (`pin_renew = true`, 기본 `false`): 서버 인증서가 바뀌면 Daemun이 새 지문으로 접속하고 로그인해 본다. 성공하면 새 지문을 `pin_sha256`에 저장하고, 옛 지문과 새 지문을 감사 기록 `share-pin-renew`에 남긴다. 만료일은 보지 않는다. 첫 지문은 관리자가 확정한다. 다른 컴퓨터가 서버인 척하면 비밀번호가 넘어갈 수 있으므로 내부망에서만 켠다. SFTP 호스트 키에는 적용하지 않는다. 코드는 `daemun-server/src/admin/pins.rs`.
 - `tls = "none"`(평문 FTP)도 그대로 허용한다.
 - TLS 세션 캐시는 연결마다 따로 둔다. 데이터 연결은 자기 제어 연결의 세션을 재개해야 하고(vsftpd `require_ssl_reuse` 기본값 등이 확인), 풀이 함께 쓰는 캐시는 다른 연결의 세션을 줄 수 있다.
 
@@ -863,6 +865,7 @@ perm  = "rw"
 | TLS | `tls` | `explicit` | `explicit`(AUTH TLS) \| `explicit_if_available`(서버가 `AUTH TLS`를 5xx로 거부하면 평문) \| `implicit` \| `none` |
 | | `tls_min` | `1.2` | `1.2` \| `1.3` |
 | | `ca`, `pin_sha256` | 시스템 신뢰 저장소 | 자체 서명 장비: CA 파일 또는 인증서 지문 고정 |
+| | `pin_renew` | `false` | 바뀐 인증서를 자동으로 신뢰 |
 | | `server_name` | `host` | 인증서 이름 확인에 쓸 이름(IP로 접속할 때) |
 | | `data_protection` | `private` | `private`(PROT P)만 |
 | 데이터 연결 | `mode` | `passive` | `passive`만 |
@@ -1175,7 +1178,7 @@ perm  = "rw"
 
 ### 20.3 재연결
 - 옵션 `reconnect = "auto" | "manual"`(기본 `auto`), `retry_max = "5m"`. 첫 대기는 `retry_delay`(기본 2초)이고, 실패할 때마다 두 배로 늘린다.
-- 연결된 상태에서 끊기면 `retries`만큼 다시 시도한 뒤 `failed`가 된다(순간적인 끊김 흡수). `failed`에서 다음 시도 시각이 되면 연산 **하나**만 한 번 연결해 보고, 나머지는 그동안 바로 실패한다.
+- 연결된 상태에서 끊기면 `retries`만큼 다시 시도한 뒤 `failed`가 된다(순간적인 끊김 흡수). 서버가 로그인을 거부하거나 Daemun이 FTPS 인증서를 거부하면 다시 시도하지 않고 바로 `failed`가 된다. `failed`에서 다음 시도 시각이 되면 연산 **하나**만 한 번 연결해 보고, 나머지는 그동안 바로 실패한다.
 - 상태는 연결·로그인·점검 결과로만 바뀐다. 파일 하나가 없거나 거부된 것은 서버 상태와 무관하다.
 - 이 옵션들을 바꾸면 공유 폴더 설정이 바뀐 것이므로 풀과 상태가 새로 시작된다(`idle`).
 - `manual`이면 실패 후 `disabled`가 되고, 관리자가 "다시 연결"할 때까지 시도하지 않는다.

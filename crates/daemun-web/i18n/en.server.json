@@ -30,6 +30,7 @@
     "event|세션 끊기": "Session disconnected",
     "event|원격 공유 폴더 다시 연결": "Remote shared folder reconnected",
     "event|원격 호스트 키 바뀜(연결 거부)": "Remote host key changed (connection refused)",
+    "event|원격 인증서 자동 신뢰": "Remote certificate trusted automatically",
     "event|원격 호스트 키·인증서 신뢰": "Remote host key or certificate trusted",
     "event|웹 관리 로그인": "Web console sign-in",
     "event|웹 관리 로그인 실패": "Web console sign-in failed",
