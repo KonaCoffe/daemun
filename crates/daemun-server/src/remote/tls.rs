@@ -26,14 +26,37 @@ pub fn cert_fingerprint(der: &[u8]) -> String {
         .join(":")
 }
 
-/// The last certificate a connection refused, so `share test` can show it (§16.6).
+/// The last certificate a connection refused: `share test` shows it, and `pin_renew` pins it
+/// (§16.6).
 #[derive(Debug, Clone, Default)]
-pub struct Refused(Arc<Mutex<Option<String>>>);
+pub struct Refused(Arc<Mutex<Noted>>);
+
+#[derive(Debug, Default)]
+struct Noted {
+    fingerprint: Option<String>,
+    /// Refused since the last `take`.
+    fresh: bool,
+    count: u64,
+}
 
 impl Refused {
     /// Its SHA-256, as `AB:CD:...`.
     pub fn fingerprint(&self) -> Option<String> {
-        self.0.lock().expect("refused lock").clone()
+        let noted = self.0.lock().expect("refused lock");
+        noted.fingerprint.clone()
+    }
+
+    /// How many times a certificate was refused.
+    pub fn count(&self) -> u64 {
+        self.0.lock().expect("refused lock").count
+    }
+
+    /// The same as `fingerprint`, once for each refusal.
+    pub fn take(&self) -> Option<String> {
+        let mut noted = self.0.lock().expect("refused lock");
+        std::mem::take(&mut noted.fresh)
+            .then(|| noted.fingerprint.clone())
+            .flatten()
     }
 }
 
@@ -110,8 +133,10 @@ impl ServerCertVerifier for Noting {
         self.inner
             .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
             .inspect_err(|_| {
-                *self.refused.0.lock().expect("refused lock") =
-                    Some(cert_fingerprint(end_entity.as_ref()));
+                let mut noted = self.refused.0.lock().expect("refused lock");
+                noted.fingerprint = Some(cert_fingerprint(end_entity.as_ref()));
+                noted.fresh = true;
+                noted.count += 1;
             })
     }
 

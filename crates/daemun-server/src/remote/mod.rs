@@ -117,6 +117,27 @@ impl Remotes {
         }
     }
 
+    /// The certificate a share last refused.
+    pub fn refused(&self, share: &str) -> Option<String> {
+        let pools = self.pools.lock().expect("pool lock poisoned");
+        match pools.get(&share.to_lowercase()) {
+            Some((_, Pool::Ftp(p))) => p.refused_certificate(),
+            _ => None,
+        }
+    }
+
+    /// Certificates refused since the last call, by share.
+    pub fn take_refused(&self) -> Vec<(String, String)> {
+        let pools = self.pools.lock().expect("pool lock poisoned");
+        pools
+            .values()
+            .filter_map(|(_, p)| match p {
+                Pool::Ftp(p) => Some((p.health().share().to_string(), p.take_refused()?)),
+                Pool::Sftp(_) => None,
+            })
+            .collect()
+    }
+
     /// "Reconnect now" for a share: tries at once and reports the state it ends in.
     pub async fn reconnect(&self, share: &str, kind: &ShareKind, fingerprint: &str) -> ShareHealth {
         match self.pool(share, kind, fingerprint) {
@@ -344,6 +365,16 @@ pub struct TestOutcome {
     pub steps: Vec<(&'static str, Result<(), String>)>,
     pub host_key: Option<String>,
     pub certificate: Option<String>,
+}
+
+/// Whether an FTP share can connect and log in as `kind` says, on a pool of its own.
+pub async fn connects(kind: &ShareKind) -> FsResult<()> {
+    let ShareKind::Ftp(f) = kind else {
+        return Err(FsError::Failure("not an FTP share".into()));
+    };
+    let health = health::Health::new("share test", f.health_opts(), None);
+    let pool = Arc::new(ftp::Pool::new((**f).clone(), health)?);
+    pool.lease().await.map(drop)
 }
 
 /// `share test` for a remote share: connect and log in, list its folder, and write and

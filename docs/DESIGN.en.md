@@ -726,6 +726,7 @@ port     = 21
 tls      = "explicit"         # explicit(AUTH TLS, default) | implicit(990) | none(plaintext)
 # ca         = 'C:\certs\equip-ca.pem'   # self-signed equipment: a CA file, or
 # pin_sha256 = "AB:CD:..."               # pin the certificate fingerprint
+# pin_renew  = true                      # trust a changed certificate automatically
 user     = "relay"
 password = "dpapi:AQAAANCMnd8B..."       # encrypted when saved (§16.9). Never returned by the API or CLI
 root     = "/out"
@@ -817,7 +818,8 @@ Library: `suppaftp` (MIT OR Apache-2.0) with the `tokio` + `tokio-rustls-ring` f
 - The default is explicit (`AUTH TLS`) with certificate verification, and `PROT P` for the data channel. With implicit TLS `PBSZ 0` and `PROT P` are sent after login too, and a server that refuses them as unknown still gets TLS. `data_protection = "clear"` is refused (if the control connection is protected, the data connection is always protected too).
 - `explicit_if_available` is not the default, because someone in between who blocks `AUTH TLS` gets the password in the clear. It goes without TLS only when the server refuses `AUTH TLS`, with a warning. A certificate or `PROT P` problem is a failure, and a share with `ca` or `pin_sha256` (a server reached over TLS before) never goes without TLS.
 - Self-signed equipment certificates are allowed with a `ca` file or a `pin_sha256` fingerprint pin (only one of the two). There is no option to turn verification off entirely.
-- When a certificate is refused, `share test` fails at the `certificate` step and shows the cause and the SHA-256 fingerprint of the server's certificate. It disconnects before logging in, so no password is sent. After comparing it with the equipment's own fingerprint, the administrator confirms it with `daemun share trust <name> <AB:CD:...>` or "Trust this certificate" on the web, which saves it as `pin_sha256` and removes `ca`. If the certificate changes, it must be confirmed again. The state is `failed`, not `needs_trust` (the share reconnects by itself once the server renews its certificate). The console runs the same test by itself right after a remote share is saved (added, or its options or secrets changed) and shows this only when it fails. It never trusts without the fingerprint being confirmed.
+- When a certificate is refused, `share test` fails at the `certificate` step and shows the cause and the SHA-256 fingerprint of the server's certificate. It disconnects before logging in, so no password is sent. After comparing it with the equipment's own fingerprint, the administrator confirms it with `daemun share trust <name> <AB:CD:...>` or "Trust this certificate" on the web, which saves it as `pin_sha256` and removes `ca`. If the certificate changes, it must be confirmed again. The state is `failed`, not `needs_trust` (the share reconnects by itself once the server renews its certificate). The console runs the same test by itself right after a remote share is saved (added, or its options or secrets changed) and shows this only when it fails. It never trusts without the fingerprint being confirmed (the exception is `pin_renew`, below).
+- **Trusting a changed certificate automatically** (`pin_renew = true`, default `false`): when the server's certificate changes, Daemun connects and logs in with the new fingerprint. If that works, it saves the new fingerprint to `pin_sha256` and writes the old and new fingerprints to the audit log as `share-pin-renew`. It does not look at the expiry date. An administrator confirms the first fingerprint. Another computer posing as the server could get the password, so turn this on only on an internal network. It does not apply to SFTP host keys. The code is `daemun-server/src/admin/pins.rs`.
 - `tls = "none"` (plaintext FTP) is also allowed as is.
 - The TLS session cache is kept per connection. A data connection must resume the session of its own control connection (required by, for example, vsftpd's `require_ssl_reuse` default), and a cache shared by the pool could hand out another connection's session.
 
@@ -863,6 +865,7 @@ Library: `suppaftp` (MIT OR Apache-2.0) with the `tokio` + `tokio-rustls-ring` f
 | TLS | `tls` | `explicit` | `explicit`(AUTH TLS) \| `explicit_if_available`(plain if the server refuses `AUTH TLS` with 5xx) \| `implicit` \| `none` |
 | | `tls_min` | `1.2` | `1.2` \| `1.3` |
 | | `ca`, `pin_sha256` | System trust store | Self-signed equipment: a CA file or a certificate fingerprint pin |
+| | `pin_renew` | `false` | Trusts a changed certificate automatically |
 | | `server_name` | `host` | Name used for certificate name verification (when connecting by IP) |
 | | `data_protection` | `private` | `private`(PROT P) only |
 | Data connection | `mode` | `passive` | `passive` only |
@@ -1175,7 +1178,7 @@ Each remote shared folder (ftp, sftp, agent) has a state. Agents show their conn
 
 ### 20.3 Reconnection
 - Options `reconnect = "auto" | "manual"` (default `auto`), `retry_max = "5m"`. The first wait is `retry_delay` (2 seconds by default), doubling on every failure.
-- If disconnected while connected, it retries `retries` times and then becomes `failed` (absorbing momentary disconnects). In `failed`, when the next attempt time arrives, **only one** operation tries to connect once, and the rest fail immediately in the meantime.
+- If disconnected while connected, it retries `retries` times and then becomes `failed` (absorbing momentary disconnects). If the server refuses the login or Daemun refuses the FTPS certificate, it becomes `failed` at once without retrying. In `failed`, when the next attempt time arrives, **only one** operation tries to connect once, and the rest fail immediately in the meantime.
 - The state changes only from connection, login and check results. One file being missing or refused has nothing to do with the server's state.
 - Changing these options counts as a change to the shared folder settings, so the pool and state start anew (`idle`).
 - With `manual`, it becomes `disabled` after a failure, and does not try until an administrator does "Reconnect".
