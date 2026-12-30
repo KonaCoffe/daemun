@@ -4,7 +4,8 @@
 use std::path::Path;
 
 use daemun_core::api::{
-    AdminError, AdminResult, Event, NewShare, ShareInfo, SharePatch, ShareTestReport, ShareTestStep,
+    AdminError, AdminResult, Event, HealthState, NewShare, ShareInfo, SharePatch, ShareTestReport,
+    ShareTestStep,
 };
 use daemun_core::reason::Reason;
 use daemun_core::shares::{self, Share, ShareDb, ShareKind};
@@ -142,18 +143,26 @@ impl AdminService {
     /// Checks that the share's folder exists and can be listed and written; for a remote
     /// share, also the connection, the login and (SFTP) the host key.
     pub async fn test_share(&self, name: &str) -> AdminResult<ShareTestReport> {
-        let share = self.state.shares().get(name).cloned().ok_or_else(|| {
-            AdminError::from(Reason::ShareNotFound {
-                name: name.to_string(),
+        let find = || {
+            self.state.shares().get(name).cloned().ok_or_else(|| {
+                AdminError::from(Reason::ShareNotFound {
+                    name: name.to_string(),
+                })
             })
-        })?;
+        };
+        let share = find()?;
         if let ShareKind::Local { path } = &share.kind {
             let path = path.clone();
             return tokio::task::spawn_blocking(move || test_local(&path))
                 .await
                 .map_err(|e| AdminError::Internal(e.to_string().into()));
         }
-        let outcome = crate::remote::test(&self.state.remotes, &share.kind).await;
+        let mut outcome = crate::remote::test(&self.state.remotes, &share.kind).await;
+        if let Some(refused) = &outcome.certificate
+            && self.renew_pin(name, refused).await
+        {
+            outcome = crate::remote::test(&self.state.remotes, &find()?.kind).await;
+        }
         let steps: Vec<_> = outcome
             .steps
             .into_iter()
@@ -206,11 +215,19 @@ impl AdminService {
             }
             .into());
         }
-        let health = self
-            .state
-            .remotes
+        let remotes = &self.state.remotes;
+        let mut health = remotes
             .reconnect(&s.name, &s.kind, &s.kind.fingerprint())
             .await;
+        if health.state != HealthState::Connected
+            && let Some(refused) = remotes.refused(&s.name)
+            && self.renew_pin(&s.name, &refused).await
+            && let Some(s) = self.state.shares().get(name)
+        {
+            health = remotes
+                .reconnect(&s.name, &s.kind, &s.kind.fingerprint())
+                .await;
+        }
         tracing::info!(target: "audit", user = "", peer = "admin", op = "share-reconnect", path = %s.name, state = ?health.state);
         Ok(health)
     }
@@ -222,7 +239,7 @@ impl AdminService {
 
     /// Applies `change` to copies of the shares and the accounts (mounts refer to shares),
     /// saves whichever changed, and swaps them in.
-    async fn edit_shares<F>(&self, change: F) -> AdminResult<()>
+    pub(super) async fn edit_shares<F>(&self, change: F) -> AdminResult<()>
     where
         F: FnOnce(&mut ShareDb, &mut users::UserDb) -> AdminResult<()> + Send + 'static,
     {

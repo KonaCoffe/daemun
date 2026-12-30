@@ -179,6 +179,8 @@
     "이름": "Name",
     "이름 = 값": "name = value",
     "인증서 확인": "Certificate check",
+    "서버 인증서가 바뀌면 자동으로 신뢰": "Trust the server's certificate automatically when it changes",
+    "다른 컴퓨터가 이 서버인 척하면 비밀번호가 넘어갈 수 있습니다. 내부망에서만 켜세요.": "Another computer posing as this server could get the password. Turn this on only on an internal network.",
     "인증서는 항상 확인합니다. 신뢰할 수 없는 인증서면 저장할 때 지문을 보여 드리니, 맞는지 확인하고 신뢰하세요. 고급 설정의 ca로 신뢰할 수도 있습니다.": "Certificates are always verified. If one is not trusted, saving shows its fingerprint: check that it is right and trust it. Or set ca in Advanced settings.",
     "읽을 수 없는 키": "Unreadable key",
     "자동 재연결이 꺼져 있습니다. 다시 연결을 누르세요": "Automatic reconnect is off. Click Reconnect",
